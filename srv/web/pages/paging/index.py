@@ -236,6 +236,7 @@ async function startPaging() {
         const message = JSON.parse(event.data);
         if (message.type === 'ready') {
           paging = true;
+          document.getElementById('pagingDeveloperWarning').hidden = false;
           micButton.classList.add('live');
           micButton.disabled = false;
           micButton.setAttribute('aria-label', 'End page');
@@ -452,6 +453,7 @@ def handle_request():
                         <i class="fa-solid fa-microphone"></i>
                     </button>
                     <div class="meter"><span id="meterBar"></span></div>
+                    <div id="pagingDeveloperWarning" hidden>{developer_mode_banner()}</div>
                     <div class="status" id="statusText">Select recipients, then press the microphone.</div>
                 </div>
             </div>

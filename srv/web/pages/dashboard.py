@@ -702,7 +702,7 @@ def handle_request():
         heading = "Welcome"
     records = _active_records_for(user_id)
     digest = _records_digest(records)
-    cards = _cards_html(records)
+    cards = (developer_mode_banner() if records else "") + _cards_html(records)
     mark_immediate_broadcasts_seen(
         [record.get("id") for record in records],
         user_id,
@@ -717,4 +717,6 @@ def handle_request():
         or bool(session.get("desktop_client"))
     )
     script = ("window.__OPS_DESKTOP_CLIENT__ = true;" if desktop_mode else "") + f'window.__DASH_HASH__ = "{digest}";' + DASHBOARD_SCRIPT
+    if developer_mode_enabled():
+        script = f"window.alert({json.dumps(DASHBOARD_WARNING)});" + script
     return legacy_page("Dashboard", ctx, "dashboard", DASHBOARD_STYLE, content, script)

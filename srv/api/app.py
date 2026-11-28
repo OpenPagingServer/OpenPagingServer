@@ -28,7 +28,10 @@ from srv.web.app import (
 )
 
 
+from srv import filter_developer_log
+
 app = Flask(__name__)
+app.logger.addFilter(filter_developer_log)
 app.config.update(JSON_SORT_KEYS=False)
 
 API_RATE_LIMIT_BUCKETS = {}

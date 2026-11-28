@@ -1,3 +1,5 @@
+from srv import print_developer_log
+
 import importlib
 import math
 import os
@@ -27,7 +29,7 @@ DEBUG = os.getenv("DEBUG", "").strip().lower() == "true"
 
 def page_debug(message):
     if DEBUG:
-        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] sip.triggers.paging {message}")
+        print_developer_log(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] sip.triggers.paging {message}")
 
 
 def socket_name(sock):

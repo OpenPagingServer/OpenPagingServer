@@ -4,6 +4,8 @@ import os
 import time
 from pathlib import Path
 
+from srv import developer_log_message
+
 import pymysql
 from dotenv import load_dotenv
 from active_broadcast_store import expire_active_broadcasts
@@ -30,6 +32,7 @@ def db():
 
 
 def log(message):
+    message = developer_log_message(message)
     if not DEBUG:
         return
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")

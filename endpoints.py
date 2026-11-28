@@ -4,6 +4,7 @@ import html
 import importlib.util
 import ipaddress
 import io
+import contextlib
 import itertools
 import json
 import math
@@ -62,7 +63,8 @@ from group_features import (
     record_is_immediate,
     regular_group_targets,
 )
-from tts import decode_tts_token, iter_tts_ffmpeg_chunks, split_audio_entries
+from srv import developer_log_message, developer_mode_enabled, developer_short_message
+from tts import available_tts_voices, decode_tts_token, encode_tts_token, iter_tts_ffmpeg_chunks, split_audio_entries
 from multicastgatewayd import encode_local_source_packet
 
 INTERNAL_STREAMING_CODEC_SETTING = "internal_streaming_codec"
@@ -176,6 +178,7 @@ def read_ops_version():
 
 OPS_VERSION = read_ops_version()
 MODULE_STORE_DIR = Path(os.getenv("ENDPOINT_MODULES_PATH", "/var/lib/openpagingserver/endpointmodules"))
+DEVELOPER_MODULE_DIR = Path("/var/lib/openpagingserver/devepm")
 MODULE_CACHE_DIR = Path(os.getenv("ENDPOINT_MODULE_CACHE_PATH", str(MODULE_STORE_DIR / ".cache")))
 TRUSTED_CA_DIR = Path(os.getenv("OPS_TRUSTED_CA_DIR", "/etc/openpagingserver/trustedca"))
 MODULE_LOG_DIR = Path(os.getenv("OPS_ENDPOINT_MODULE_LOG_DIR", "/var/log/openpagingserver/endpointmodules"))
@@ -273,6 +276,7 @@ def init(core_obj):
 
 
 def log(msg):
+    msg = developer_log_message(msg)
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if DEBUG:
         try:
@@ -919,11 +923,59 @@ def discover_endpoint_packages(extract_if_trusted=False):
                 "trusted": False,
                 "load_error": f"This module is unsigned and cannot be verified ({exc})",
             }
-        modules[info["module"]] = info
+        name = info["module"]
+        if info.get("trusted") or not modules.get(name, {}).get("trusted"):
+            modules[name] = info
     cached_modules = {name: dict(info) for name, info in modules.items()}
     with endpoint_package_cache_lock:
         endpoint_package_list_cache[cache_key] = cached_modules
     return modules
+
+
+def discover_endpoint_modules(extract_if_trusted=False):
+    modules = discover_endpoint_packages(extract_if_trusted=extract_if_trusted)
+    if not developer_mode_enabled() or not DEVELOPER_MODULE_DIR.is_dir():
+        return modules
+
+    reserved = {"siptrunks", MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE}
+    reserved.update(name.casefold() for name, info in modules.items() if info.get("trusted"))
+    for folder in sorted(DEVELOPER_MODULE_DIR.iterdir()):
+        name = folder.name
+        if not safe_module_name(name) or name.casefold() in reserved:
+            continue
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        payload = folder / "payload" if (folder / "payload" / "index.py").is_file() else folder
+        entry = payload / "index.py"
+        if not entry.is_file():
+            continue
+        manifest = {}
+        try:
+            manifest_path = folder / "manifest.json"
+            if manifest_path.is_file():
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if not isinstance(manifest, dict):
+                    raise ValueError("manifest.json must contain an object")
+            module_type = normalize_module_type(manifest.get("input_type") or manifest.get("type"))
+        except (OSError, ValueError) as exc:
+            log(f"Developer endpoint module {name}: {exc}")
+            continue
+        reserved.add(name.casefold())
+        modules[name] = {
+            "module": name,
+            "bundle_path": folder,
+            "payload_path": payload,
+            "web_path": folder / "web" if (folder / "web").is_dir() else folder,
+            "manifest": {"module": name, "name": name, "input_type": module_type},
+            "verification": {"signature_state": "unpacked"},
+            "can_load": True,
+            "trusted": False,
+        }
+    return modules
+
+
+def endpoint_module_can_load(info):
+    return bool(info and (info.get("trusted") or info.get("can_load")))
 
 
 def get_db_connection():
@@ -9275,8 +9327,8 @@ def load_endpoint_web_module(module, missing_ok=False):
         if missing_ok:
             return None
         raise FileNotFoundError("invalid endpoint module")
-    package = discover_endpoint_packages(extract_if_trusted=True).get(module)
-    if not package or not package.get("trusted"):
+    package = discover_endpoint_modules(extract_if_trusted=True).get(module)
+    if not endpoint_module_can_load(package):
         if missing_ok:
             return None
         raise FileNotFoundError("endpoint module is not loadable")
@@ -9301,8 +9353,8 @@ def endpoint_module_web_root(module):
         return None
     if module == HTTP_REQUEST_MODULE:
         return None
-    package = discover_endpoint_packages(extract_if_trusted=True).get(module)
-    if not package or not package.get("trusted"):
+    package = discover_endpoint_modules(extract_if_trusted=True).get(module)
+    if not endpoint_module_can_load(package):
         return None
     return Path(package.get("web_path") or "")
 
@@ -9490,6 +9542,43 @@ def internal_stream_audio_frames(audio_files_str, internal_codec=None):
         yield from endpoint_pcm_audio_frames(audio_files_str)
     else:
         yield from audio_frames(audio_files_str)
+
+
+def developer_audio_frames(internal_codec):
+    if not developer_mode_enabled():
+        return
+    try:
+        voices = available_tts_voices()
+    except Exception as exc:
+        log(f"Developer audio voice discovery failed: {exc}")
+        return
+    local = [voice for voice in voices if voice.get("engine") in {"festival", "swift", "piper"}]
+    local.sort(key=lambda voice: not (
+        voice["engine"] == "festival" and voice["voice"] in {"kal_diphone", "kal"}
+    ))
+    for voice in local:
+        token = encode_tts_token({
+            "engine": voice["engine"],
+            "voice": voice["voice"],
+            "text": "Development mode enabled",
+        })
+        with contextlib.closing(internal_stream_audio_frames(token, internal_codec)) as frames:
+            try:
+                first = next(frames)
+            except StopIteration:
+                continue
+            except Exception as exc:
+                log(f"Developer audio synthesis failed for {voice['voice']}: {exc}")
+                continue
+            yield first
+            yield from frames
+            return
+    log("Developer audio warning could not be synthesized by an installed TTS voice")
+
+
+def broadcast_audio_frames(audio_files, internal_codec):
+    yield from internal_stream_audio_frames(audio_files, internal_codec)
+    yield from developer_audio_frames(internal_codec)
 
 
 def fetch_broadcast(broadcast_id):
@@ -9724,8 +9813,8 @@ def module_info_type(module_name):
         return "Output"
     if module_name == SERVICE_MONITOR_MODULE:
         return "Input"
-    package = discover_endpoint_packages(extract_if_trusted=False).get(module_name)
-    if package and package.get("trusted"):
+    package = discover_endpoint_modules(extract_if_trusted=False).get(module_name)
+    if endpoint_module_can_load(package):
         manifest = package.get("manifest") or {}
         try:
             return normalize_module_type(manifest.get("input_type") or manifest.get("type"))
@@ -9781,8 +9870,8 @@ def output_module_names():
 
 def discover_modules():
     discovered = {}
-    for module_name, package in discover_endpoint_packages(extract_if_trusted=True).items():
-        if not package.get("trusted"):
+    for module_name, package in discover_endpoint_modules(extract_if_trusted=True).items():
+        if not endpoint_module_can_load(package):
             continue
         entry = Path(package["payload_path"]) / "index.py"
         if entry.is_file():
@@ -9835,7 +9924,7 @@ def ensure_module_registry_table():
 
 
 def upsert_module_package_registry(packages=None):
-    packages = packages or discover_endpoint_packages(extract_if_trusted=False)
+    packages = packages or discover_endpoint_modules(extract_if_trusted=False)
     ensure_module_registry_table()
     conn = get_db_connection()
     try:
@@ -9845,7 +9934,7 @@ def upsert_module_package_registry(packages=None):
                 verification = package.get("verification") or {}
                 cur.execute("SELECT enabled, `tables` FROM endpointmodulesloaded WHERE `dir`=%s", (module_name,))
                 existing = cur.fetchone()
-                enabled = existing[0] if existing else ("true" if package.get("trusted") else "false")
+                enabled = existing[0] if existing else ("true" if endpoint_module_can_load(package) else "false")
                 tables = existing[1] if existing else ""
                 cur.execute(
                     "INSERT INTO endpointmodulesloaded "
@@ -10408,8 +10497,16 @@ def sync_modules():
     log(f"sync_modules enabled={sorted(enabled)} discovered={sorted(discovered)}")
     for module_dir in enabled:
         with loaded_modules_lock:
-            already_loaded = module_dir in loaded_modules
-        if not already_loaded and module_dir in discovered:
+            loaded = loaded_modules.get(module_dir)
+        if module_dir in discovered and loaded is not None:
+            if getattr(loaded, "__file__", None) != str(discovered[module_dir]):
+                try:
+                    unload_module(module_dir)
+                except Exception as exc:
+                    log(f"unload_module error {module_dir}: {exc}")
+                    continue
+                loaded = None
+        if loaded is None and module_dir in discovered:
             try:
                 load_module(module_dir, discovered[module_dir])
             except Exception as exc:
@@ -10718,6 +10815,11 @@ def handle_prepare(conn, parts, frame_size=ULAW_FRAME_BYTES):
         f"handle_prepare stream_end stream={stream_id} chunks={chunk_count} bytes={byte_count} "
         f"frames={frame_count} partial_flushed={partial_flushed}"
     )
+    warning_codec = INTERNAL_STREAMING_CODEC_PCM if frame_size == ENDPOINT_PCM_FRAME_BYTES else INTERNAL_STREAMING_CODEC_PCMU
+    if byte_count:
+        for frame in developer_audio_frames(warning_codec):
+            deliver_frame(frame)
+            time.sleep(0.02)
     finish_stream(stream_id)
 
 
@@ -10869,6 +10971,7 @@ def deliver_broadcast(stream_id, broadcast_id):
     if not targets:
         log(f"handle_broadcast no_targets stream={stream_id} broadcast={broadcast_id} groups={broadcast.get('groups')}")
         return "failed"
+    broadcast["shortmessage"] = developer_short_message(broadcast.get("shortmessage") or "")
     msg_type = broadcast.get("type")
     audio_files = broadcast.get("audio") or ""
     metadata = {
@@ -10890,7 +10993,7 @@ def deliver_broadcast(stream_id, broadcast_id):
         internal_codec = configured_internal_streaming_codec()
         use_pcm = internal_streaming_uses_pcm(internal_codec)
         metadata.update(internal_stream_audio_metadata(internal_codec))
-        gen = internal_stream_audio_frames(audio_files, internal_codec)
+        gen = broadcast_audio_frames(audio_files, internal_codec)
         try:
             first_frame = next(gen)
             has_audio = True
@@ -11445,7 +11548,7 @@ def handle_list_endpoint_modules(conn):
     except Exception as exc:
         sync_error = str(exc)
         log(f"list_endpoint_modules sync error: {exc}")
-    packages = discover_endpoint_packages(extract_if_trusted=True)
+    packages = discover_endpoint_modules(extract_if_trusted=True)
     upsert_module_package_registry(packages)
     discovered = discover_modules()
     states = module_enabled_states(discovered)
@@ -11457,7 +11560,12 @@ def handle_list_endpoint_modules(conn):
         manifest = package.get("manifest") or {}
         verification = package.get("verification") or {}
         trusted = bool(package.get("trusted"))
-        if module_name in discovered:
+        can_load = endpoint_module_can_load(package)
+        if can_load and not trusted:
+            info = default_module_info(module_name)
+            info.update(manifest)
+            web_path = Path(package["web_path"])
+        elif module_name in discovered:
             info = module_info_from_entry(module_name, discovered[module_name])
             web_path = Path(package.get("web_path") or "")
         else:
@@ -11474,18 +11582,18 @@ def handle_list_endpoint_modules(conn):
                 }
             )
             web_path = Path()
-        info["enabled"] = bool(states.get(module_name)) if trusted else False
+        info["enabled"] = bool(states.get(module_name)) if can_load else False
         info["loaded"] = module_name in loaded_names
         info["trusted"] = trusted
         info["signature_state"] = verification.get("signature_state") or "unsigned"
         info["signature_label"] = verification.get("signature_label") or ""
         info["signer"] = verification.get("organization") or ""
-        info["load_error"] = "" if trusted else package.get("load_error") or "This module is unsigned and cannot be verified"
-        info["can_load"] = trusted
+        info["load_error"] = "" if can_load else package.get("load_error") or "This module is unsigned and cannot be verified"
+        info["can_load"] = can_load
         info["input_capable"] = module_type_has_input(info.get("input_type"))
         info["output_capable"] = module_type_has_output(info.get("input_type"))
         web_mod = None
-        if trusted and (web_path / "web.py").is_file():
+        if can_load and (web_path / "web.py").is_file():
             try:
                 web_mod = load_endpoint_web_module(module_name, missing_ok=True)
             except Exception:

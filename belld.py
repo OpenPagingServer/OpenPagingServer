@@ -10,6 +10,8 @@ import wave
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
+
+from srv import developer_log_message, developer_short_message
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pymysql
@@ -98,6 +100,7 @@ def bell_audio_cache_key(audio_value):
 
 
 def log(message):
+    message = developer_log_message(message)
     if not DEBUG:
         return
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -610,6 +613,7 @@ def prepare_upcoming_clusters(schedule, now):
 
 
 def insert_broadcast(record):
+    record["shortmessage"] = developer_short_message(record.get("shortmessage", ""))
     conn = db()
     try:
         with conn.cursor() as cur:

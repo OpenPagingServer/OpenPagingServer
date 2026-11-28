@@ -16,6 +16,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from srv import developer_log_message
+
 try:
     import pymysql
 except Exception:
@@ -871,6 +873,7 @@ class GatewayRuntime:
 
 
 def log(message):
+    message = developer_log_message(message)
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{timestamp}] {message}", flush=True)
 

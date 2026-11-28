@@ -1,3 +1,5 @@
+from srv import print_developer_log
+
 import math
 import os
 import struct
@@ -54,7 +56,7 @@ def generate_wav(filepath):
     script_dir = os.path.dirname(os.path.abspath(__file__))
     full_path = os.path.normpath(os.path.join(script_dir, filepath) if not os.path.isabs(filepath) else filepath)
     if not os.path.exists(full_path):
-        print(f"[Warning] Audio file not found: {full_path}")
+        print_developer_log(f"[Warning] Audio file not found: {full_path}")
         return
 
     try:
@@ -94,7 +96,7 @@ def generate_wav(filepath):
 
                 yield bytes(payload)
     except Exception as e:
-        print(f"[Warning] Error reading WAV {full_path}: {e}")
+        print_developer_log(f"[Warning] Error reading WAV {full_path}: {e}")
 
 def chain_generators(*generators):
     for gen in generators:
@@ -200,7 +202,7 @@ class EchoRTPSession:
             now = time.time()
             if now - self.last_dtmf_time > 0.5:
                 self.last_dtmf_time = now
-                print("[EchoRTPSession] DTMF '#' detected, ending session.")
+                print_developer_log("[EchoRTPSession] DTMF '#' detected, ending session.")
                 return True
             self.last_dtmf_time = now
         return False

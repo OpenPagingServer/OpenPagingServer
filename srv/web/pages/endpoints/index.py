@@ -12,7 +12,7 @@ def handle_request():
 
     The path is relative to ``/endpoints/<module>/`` and the return value may
     be anything Flask accepts as a view response. The hook owns authentication
-    and authorization for its route; loading remains limited to trusted module
+    and authorization for its route; loading remains limited to configured module
     packages by ``load_endpoint_web``.
     """
     view_args = request.view_args or {}

@@ -145,7 +145,8 @@ def handle_request():
     ctx = legacy_user_context(user)
     debug_url = f"/messages/send-status?{'bid=' + h(bid) if bid else 'fail=' + h(fail_key)}&debug=1"
     initial_failed = "true" if (fail_key and not bid) else "false"
-    content = f"""    <div class="status-wrap">
+    content = f"""{developer_mode_banner()}
+    <div class="status-wrap">
     <div class="status-card">
         <div id="status-icon">{ICON_SPINNER}</div>
         <p class="status-title" id="status-title">Sending broadcast...</p>

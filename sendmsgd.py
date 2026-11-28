@@ -9,6 +9,8 @@ import wave
 import subprocess
 import uuid
 from pathlib import Path
+
+from srv import developer_log_message, print_developer_log
 import xml.etree.ElementTree as ET
 import pymysql
 from dotenv import load_dotenv
@@ -74,6 +76,7 @@ def get_db_connection():
     )
 
 def debug_log(message):
+    message = developer_log_message(message)
     if not DEBUG:
         return
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -341,7 +344,7 @@ def send_legacy_ipc(stream_id, broadcast, dispatch_message_id=None):
 
 def main():
     if len(sys.argv) < 3:
-        print("sendmsgd.py requires group_id and message_id", file=sys.stderr)
+        print_developer_log("sendmsgd.py requires group_id and message_id", file=sys.stderr)
         sys.exit(1)
 
     group_id = sys.argv[1]
@@ -357,7 +360,7 @@ def main():
                 return
             template = fetch_template(cur, message_id)
             if not template:
-                print(f"Message '{message_id}' was not found", file=sys.stderr)
+                print_developer_log(f"Message '{message_id}' was not found", file=sys.stderr)
                 sys.exit(1)
             broadcast_id, expires_rule = create_broadcast_from_template(cur, template, group_id, sender="sendmsgd")
             trigger_priority = template.get("priority")
@@ -386,14 +389,14 @@ def main():
     broadcast = fetch_broadcast(broadcast_id)
     if not broadcast:
         debug_log(f"fallback missing_broadcast broadcast={broadcast_id}")
-        print(f"Broadcast '{broadcast_id}' was not found after insert", file=sys.stderr)
+        print_developer_log(f"Broadcast '{broadcast_id}' was not found after insert", file=sys.stderr)
         sys.exit(1)
 
     debug_log(f"using legacy fallback stream={stream_id} broadcast={broadcast_id}")
     if not send_legacy_ipc(stream_id, broadcast, broadcast_id):
         mark_history_delivery(broadcast_id, "failed")
         mark_active_broadcast_delivery(broadcast_id, "failed")
-        print(f"IPC send failed for broadcast '{broadcast_id}'", file=sys.stderr)
+        print_developer_log(f"IPC send failed for broadcast '{broadcast_id}'", file=sys.stderr)
         sys.exit(1)
     mark_history_delivery(broadcast_id, "sent")
     mark_active_broadcast_delivery(broadcast_id, "sent")

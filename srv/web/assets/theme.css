@@ -117,3 +117,13 @@
         border-bottom-color: rgba(255, 255, 255, 0.1);
     }
 }
+
+.developer-mode-warning {
+    margin: 0 0 1rem;
+    padding: .75rem 1rem;
+    border: 1px solid #d49b23;
+    border-radius: .5rem;
+    background: #fff3cd;
+    color: #592d00;
+    font-weight: 600;
+}

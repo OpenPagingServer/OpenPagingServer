@@ -81,6 +81,12 @@ from clientd import (
     verify_desktop_token,
 )
 from dotenv import load_dotenv
+from srv import (
+    DASHBOARD_WARNING,
+    PRODUCTION_WARNING,
+    developer_mode_enabled,
+    filter_developer_log,
+)
 from group_features import all_recipients_disabled, ensure_group_feature_schema, record_is_active_emergency, suspended_bell_groups
 from flask import (
     Flask,
@@ -206,6 +212,8 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     MAX_CONTENT_LENGTH=128 * 1024 * 1024,
 )
+app.logger.addFilter(filter_developer_log)
+
 DEMO_MODE = str(os.getenv("DEMO_MODE", "")).strip().lower() in {"1", "true", "yes", "on"}
 DEMO_MODE_MAINTENANCE_USER = str(os.getenv("DEMOMODE_MAINTENANCE_USER", "") or "").strip()
 DEMO_MODE_MAINTENANCE_SESSION_KEY = "demo_mode_maintenance"
@@ -4253,6 +4261,8 @@ def ops_sidebar_brand_html(data, product_name, theme="system"):
     demo_badge = ""
     if demo_mode_active():
         demo_badge = '<span class="sidebar-demo-mode"><i class="fa-solid fa-bag-shopping"></i> Demo Mode</span>'
+    if developer_mode_enabled():
+        demo_badge += '<span class="sidebar-demo-mode"><i class="fa-solid fa-hammer"></i> Developer Mode</span>'
     if not use_logo or not light_logo:
         return f'<div class="sidebar-brand"><div class="sidebar-brand-inner"><span>{h(product_name)}</span>{demo_badge}</div></div>'
     if theme == "dark" and dark_logo:
@@ -4282,6 +4292,18 @@ def demo_mode_page(title, ctx, active, topic):
         <iframe src="{h(iframe_src)}" style="width:100%; min-height:260px; border:0; border-radius:12px; display:block;" title="Demo Mode"></iframe>
     </div>"""
     return legacy_page(title, ctx, active, LEGACY_GENERIC_STYLE, content)
+
+
+def developer_mode_login_badge():
+    if not developer_mode_enabled():
+        return ""
+    return '<div class="demo-mode-login"><i class="fa-solid fa-hammer"></i><span>Developer Mode</span></div>'
+
+
+def developer_mode_banner():
+    if not developer_mode_enabled():
+        return ""
+    return f'<div class="developer-mode-warning" role="alert">{h(PRODUCTION_WARNING)}</div>'
 
 
 def demo_mode_inline_notice(topic):
@@ -5322,11 +5344,12 @@ def safe_load_endpoint_web_module(module_name, trusted=False):
 
 def discovered_endpoint_modules():
     modules = {}
-    for module_name, package in endpoints.discover_endpoint_packages(extract_if_trusted=True).items():
+    for module_name, package in endpoints.discover_endpoint_modules(extract_if_trusted=True).items():
         manifest = package.get("manifest") or {}
         verification = package.get("verification") or {}
         trusted = bool(package.get("trusted"))
-        web_mod, web_load_error = safe_load_endpoint_web_module(module_name, trusted=trusted)
+        can_load = endpoints.endpoint_module_can_load(package)
+        web_mod, web_load_error = safe_load_endpoint_web_module(module_name, trusted=can_load)
         modules[module_name] = {
             "module": module_name,
             "name": manifest.get("name") or module_name,
@@ -5337,13 +5360,13 @@ def discovered_endpoint_modules():
             "minimum_ops_version": manifest.get("minimum_ops_version") or endpoints.OPS_VERSION,
             "requirements": manifest.get("requirements") or [],
             "trusted": trusted,
-            "can_load": trusted,
+            "can_load": can_load,
             "input_capable": endpoints.module_type_has_input(manifest.get("input_type") or manifest.get("type") or "Output"),
             "output_capable": endpoints.module_type_has_output(manifest.get("input_type") or manifest.get("type") or "Output"),
             "signature_state": verification.get("signature_state") or "unsigned",
             "signature_label": verification.get("signature_label") or "",
             "signer": verification.get("organization") or "",
-            "load_error": "" if trusted else package.get("load_error") or endpoints.UNSIGNED_ERROR,
+            "load_error": "" if can_load else package.get("load_error") or endpoints.UNSIGNED_ERROR,
             "web_load_error": web_load_error,
             "has_settings_page": bool(getattr(web_mod, "render_settings", None)) if web_mod else False,
             "has_forms": bool(getattr(web_mod, "forms", None)) if web_mod else False,
@@ -6080,6 +6103,7 @@ def desktop_sso_complete():
         <p class="sso-status-message">{h(detail)}</p>
       </div>
       {demo_mode_html}
+      {developer_mode_login_badge()}
     </div>
     <script>
       function rectsOverlap(a, b) {{

@@ -24,6 +24,11 @@ import ipaddress
 import json
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from srv import developer_log_message, print_developer_log
+
 import pymysql
 from dotenv import load_dotenv
 try:
@@ -40,8 +45,6 @@ try:
     import dns.resolver
 except Exception:
     dns = None
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import auth
 from audio_utils import generate_wav, chain_generators
@@ -100,6 +103,7 @@ def sip_abuse_override_enabled():
     return str(os.getenv("ALLOW_SIP_ABUSE", "") or "").strip().lower() == "true"
 
 def sip_debug(message):
+    message = developer_log_message(message)
     if DEBUG:
         print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] DEBUG sip {message}", flush=True)
 
@@ -1837,7 +1841,7 @@ class SipServer:
             if not text.strip():
                 return
             timestamp = time.strftime("%H:%M:%S")
-            print(f"\n[{timestamp}] {direction} {transport.upper()} {addr[0]}:{addr[1]}")
+            print_developer_log(f"\n[{timestamp}] {direction} {transport.upper()} {addr[0]}:{addr[1]}")
             print("-" * 60)
             print(text.strip())
             print("-" * 60)
@@ -2389,7 +2393,7 @@ class SipServer:
             try:
                 call["on_start"]()
             except Exception as e:
-                print(f"Error in trigger on_start: {e}")
+                print_developer_log(f"Error in trigger on_start: {e}")
             call["on_start_ran"] = True
 
     def schedule_finish_call(self, call_id, delay=0.2):
@@ -4968,7 +4972,7 @@ class SipServer:
             try:
                 self.handle_packet(data, addr, sock, False)
             except Exception as e:
-                print(f"[ERROR] Exception in handle_packet: {e}")
+                print_developer_log(f"[ERROR] Exception in handle_packet: {e}")
                 traceback.print_exc()
 
     def tcp_message(self, conn):
@@ -5027,7 +5031,7 @@ class SipServer:
                     if response is not None:
                         conn.sendall(response)
                 except Exception as e:
-                    print(f"[ERROR] Exception in TCP handle_packet: {e}")
+                    print_developer_log(f"[ERROR] Exception in TCP handle_packet: {e}")
                     traceback.print_exc()
         except:
             pass

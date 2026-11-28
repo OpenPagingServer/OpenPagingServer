@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pymysql
 from dotenv import load_dotenv
-from active_broadcast_store import put_active_broadcast
 from audio_utils import generate_wav
 from broadcasts import (
+    insert_broadcast_record,
     expand_broadcast_record_variables,
     expire_broadcasts_triggered_by_template as shared_expire_broadcasts_triggered_by_template,
     expire_message_rule_broadcasts as shared_expire_message_rule_broadcasts,
@@ -260,16 +260,7 @@ def insert_broadcast(cursor, template, groups, sender):
         "delivery": "pending",
     }
     expand_broadcast_record_variables(cursor, values, source_values={"sender": sender or ""})
-    columns = table_columns(cursor, "broadcasts")
-    insert_columns = [column for column in values if column in columns]
-    placeholders = ", ".join(["%s"] * len(insert_columns))
-    column_sql = ", ".join(f"`{column}`" for column in insert_columns)
-    cursor.execute(
-        f"INSERT INTO broadcasts ({column_sql}) VALUES ({placeholders})",
-        tuple(values[column] for column in insert_columns),
-    )
-    put_active_broadcast(values)
-    return values["id"], expires_rule
+    return insert_broadcast_record(cursor, values)
 
 
 def _create_broadcast(arg, sender=""):

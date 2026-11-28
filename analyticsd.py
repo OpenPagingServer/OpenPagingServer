@@ -17,6 +17,8 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from srv import developer_log_message
+
 import pymysql
 from dotenv import load_dotenv
 
@@ -40,6 +42,7 @@ def db():
 
 
 def log(message):
+    message = developer_log_message(message)
     print(f"[analyticsd] {message}", flush=True)
 
 

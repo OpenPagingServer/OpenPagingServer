@@ -1,4 +1,5 @@
 from srv.web.app import *
+from broadcasts import insert_broadcast_record
 from broadcasts import (
     expand_broadcast_record_variables,
     expire_any_message_rule_broadcasts,
@@ -97,13 +98,7 @@ def create_custom_broadcast(values, expires_rule):
             excluded_targets, monitor_children = build_monitor_message_child_records(cur, record)
             if excluded_targets:
                 record["exclude_targets"] = list(excluded_targets)
-            columns = table_columns("broadcasts")
-            insert_columns = [column for column in record if column in columns]
-            cur.execute(
-                f"INSERT INTO broadcasts ({', '.join('`'+column+'`' for column in insert_columns)}) VALUES ({', '.join(['%s'] * len(insert_columns))})",
-                tuple(record[column] for column in insert_columns),
-            )
-            put_active_broadcast(record)
+            insert_broadcast_record(cur, record)
             for child in monitor_children:
                 put_active_broadcast(child)
             trigger_priority = record.get("priority")
