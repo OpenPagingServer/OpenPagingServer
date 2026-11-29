@@ -13,6 +13,8 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
+from srv import developer_log_message, developer_mode_enabled
+
 import pymysql
 from dotenv import load_dotenv
 from active_broadcast_store import (
@@ -73,6 +75,7 @@ def endpoint_stream_prepare_command(stream_id, group_id, targets, internal_codec
 
 
 def page_debug(message):
+    message = developer_log_message(message)
     if DEBUG:
         print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] livepaged {message}")
 
@@ -714,12 +717,21 @@ class LivePageSession:
                 self.stop_event.set()
 
     def play_post_tones(self):
-        if self.skip_post_tones or not self.post_tones:
+        if self.skip_post_tones or (not self.post_tones and not developer_mode_enabled()):
             return
+        from endpoints import developer_audio_frames
+
         paused = self.rtp_paused
         self.rtp_paused = True
         try:
             self.play_tone_sequence(self.post_tones)
+            if self.control_sock is not None or self.desktop_stream_sock is not None:
+                codec = INTERNAL_STREAMING_CODEC_PCM if self.endpoint_stream_pcm else INTERNAL_STREAMING_CODEC_PCMU
+                forward = self.forward_pcm_payload if self.endpoint_stream_pcm else self.forward_payload
+                for frame in developer_audio_frames(codec):
+                    if not forward(frame, ignore_pause=True, ignore_stop=True):
+                        break
+                    time.sleep(0.02)
         finally:
             self.rtp_paused = paused
 

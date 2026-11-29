@@ -20,6 +20,7 @@ from active_broadcast_store import (
     put_active_broadcast,
 )
 from group_features import build_monitor_message_child_records, selected_group_ids
+from srv import developer_short_message
 from tts import decode_tts_token, encode_tts_token, join_audio_entries, split_audio_entries
 
 
@@ -889,6 +890,7 @@ def fetch_template(cursor, message_id):
 
 
 def insert_broadcast_record(cursor, values):
+    values["shortmessage"] = developer_short_message(values.get("shortmessage", ""))
     columns = table_columns(cursor, "broadcasts")
     insert_columns = [column for column in values if column in columns]
     placeholders = ", ".join(["%s"] * len(insert_columns))

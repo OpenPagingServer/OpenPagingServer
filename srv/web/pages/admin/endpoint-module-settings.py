@@ -242,7 +242,9 @@ def handle_request():
                             <i class="fa-solid fa-sliders"></i> Module Settings
                         </a>"""
         signature_state = str(module_info.get("signature_state") or "").lower()
-        if module_info.get("trusted"):
+        if signature_state == "unpacked":
+            signature_html = ""
+        elif module_info.get("trusted"):
             signature_html = f'<span class="status-pill signed"><i class="fa-solid fa-circle-check"></i>{h(module_info.get("signature_label") or "Signed by CA")}</span>'
         elif signature_state == "untrusted":
             signature_html = f'<span class="status-pill error"><i class="fa-solid fa-circle-question"></i>{h(module_info.get("load_error") or "No installed CA trusts this module. Refer to the developer for information.")}</span>'
@@ -256,6 +258,8 @@ def handle_request():
         description = f'<div class="module-meta">{h(module_info.get("description") or "")}</div>' if module_info.get("description") else ""
         version = f' - Version {h(module_info.get("version"))}' if module_info.get("version") else ""
         developer = h(module_info.get("developer") or module_info.get("author") or module_info.get("maintainer") or "Unknown Developer")
+        if signature_state == "unpacked":
+            developer = ""
         controls = ""
         if can_load:
             controls = f"""{settings_link}
@@ -273,7 +277,7 @@ def handle_request():
             <div class="module-head">
                 <div>
                     <div class="module-title">{h(module_info.get("name") or module)}</div>
-                    <div class="module-meta">{developer}{f' - {h(module_info.get("input_type"))}' if module_info.get("input_type") else ''}{version}</div>
+                    <div class="module-meta">{developer}{f' - {h(module_info.get("input_type"))}' if developer and module_info.get("input_type") else ''}{version}</div>
                     {description}
                     {status_html}
                 </div>

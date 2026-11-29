@@ -1,3 +1,5 @@
+from srv import print_developer_log
+
 import random
 import socket
 import struct
@@ -20,7 +22,7 @@ DTMF_MAP = {
 
 def rtp_debug(message):
     if os.getenv("DEBUG", "").strip().lower() == "true":
-        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] DEBUG sip.rtp {message}", flush=True)
+        print_developer_log(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] DEBUG sip.rtp {message}", flush=True)
 
 def rtp_sockname(sock):
     try:

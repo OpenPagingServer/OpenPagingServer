@@ -1,3 +1,5 @@
+from srv import print_developer_log
+
 import ctypes
 import ctypes.util
 import os
@@ -362,7 +364,7 @@ class SipCodecEncoder:
             else:
                 self.failed = True
         except Exception as exc:
-            print(f"sip codec encoder init failed codec={self.codec_name}: {exc}", flush=True)
+            print_developer_log(f"sip codec encoder init failed codec={self.codec_name}: {exc}", flush=True)
             self.failed = True
             self._encoder = None
 
@@ -377,7 +379,7 @@ class SipCodecEncoder:
         try:
             packets = self._encoder.feed(frame)
         except Exception as exc:
-            print(f"sip codec encode failed codec={self.codec_name}: {exc}", flush=True)
+            print_developer_log(f"sip codec encode failed codec={self.codec_name}: {exc}", flush=True)
             self.failed = True
             return b""
         if self.codec_name == "G722":
@@ -526,7 +528,7 @@ class SipCodecDecoder:
             else:
                 self.failed = True
         except Exception as exc:
-            print(f"sip codec decoder init failed codec={self.codec_name}: {exc}", flush=True)
+            print_developer_log(f"sip codec decoder init failed codec={self.codec_name}: {exc}", flush=True)
             self.failed = True
             self._decoder = None
 

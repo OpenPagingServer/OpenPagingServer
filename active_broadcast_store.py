@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from srv import developer_short_message
+
 
 BASE_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = Path("/tmp/openpagingserver-runtime") if os.name != "nt" else (BASE_DIR / "runtime")
@@ -276,6 +278,8 @@ def _prune_expired_records(conn):
 
 def put_active_broadcast(record):
     normalized = _normalize_record(record)
+    if "shortmessage" in normalized:
+        normalized["shortmessage"] = developer_short_message(normalized["shortmessage"])
     if not normalized["id"]:
         raise ValueError("Active broadcast record requires an id")
     payload = json.dumps(normalized, sort_keys=True)

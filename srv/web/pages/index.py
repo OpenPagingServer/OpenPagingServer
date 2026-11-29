@@ -635,6 +635,7 @@ def handle_request():
         {login_box_inner}
       </div>
       {demo_mode_html}
+      {developer_mode_login_badge()}
     </div>
     {maintenance_popup_html}
     {desktop_settings_login_html}

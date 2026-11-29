@@ -1,3 +1,5 @@
+from srv import print_developer_log
+
 import ipaddress
 import json
 import os
@@ -124,7 +126,7 @@ def read_web_settings():
         try:
             conn = db()
         except Exception as exc:
-            print(f"webd database connection failed, using defaults: {exc}", flush=True)
+            print_developer_log(f"webd database connection failed, using defaults: {exc}", flush=True)
         else:
             try:
                 with conn.cursor() as cur:
@@ -196,7 +198,7 @@ def parse_proxy_allowlist(raw_value):
             else:
                 allowlist.append(ipaddress.ip_address(token))
         except ValueError:
-            print(f"webd ignoring invalid reverse proxy allowlist entry: {token}", flush=True)
+            print_developer_log(f"webd ignoring invalid reverse proxy allowlist entry: {token}", flush=True)
     return tuple(allowlist)
 
 
@@ -649,7 +651,7 @@ def create_ssl_context(certificates, certificate_loader=None):
                 # certificate when the authoritative store cannot be read.
                 context_state["contexts"] = []
                 context_state["signature"] = None
-                print(f"TLS certificate store refresh failed; refusing stale certificates: {exc}", flush=True)
+                print_developer_log(f"TLS certificate store refresh failed; refusing stale certificates: {exc}", flush=True)
                 return context_state["contexts"]
             signature = store_signature(records)
             if signature != context_state["signature"]:
@@ -938,7 +940,7 @@ class FrontServer:
         if int(status_code) == 401:
             banned, _banned_until = multicast_gateway_ban_store.note_failure(client_ip)
             if banned:
-                print(f"webd banned {client_ip} after repeated multicast gateway provisioning failures", flush=True)
+                print_developer_log(f"webd banned {client_ip} after repeated multicast gateway provisioning failures", flush=True)
         elif int(status_code) < 400:
             multicast_gateway_ban_store.note_success(client_ip)
         send_json_response(client, status_code, response_payload)
@@ -1052,7 +1054,7 @@ def main():
     settings = read_web_settings()
     specs = build_servers(settings)
     if not specs:
-        print("webd disabled because both web and API listeners are off", flush=True)
+        print_developer_log("webd disabled because both web and API listeners are off", flush=True)
         return 0
 
     last_errors = {}
@@ -1065,11 +1067,11 @@ def main():
                 for port in ports:
                     try:
                         server = create_front_server(app, port, **options)
-                        print(f"webd serving {title} on {options.get('scheme', 'http')}://{server.bind_host}:{server.effective_port}", flush=True)
+                        print_developer_log(f"webd serving {title} on {options.get('scheme', 'http')}://{server.bind_host}:{server.effective_port}", flush=True)
                         break
                     except (OSError, socket.error, ssl.SSLError, ValueError) as exc:
                         last_errors[label] = exc
-                        print(f"webd {label} port {port} unavailable: {exc}", flush=True)
+                        print_developer_log(f"webd {label} port {port} unavailable: {exc}", flush=True)
                 if server is None:
                     failed = True
                     break
@@ -1087,7 +1089,7 @@ def main():
         for label, _title, _app, ports, _options in specs:
             last_error = last_errors.get(label)
             wait_bits.append(f"{label} ports {', '.join(map(str, ports))}: {last_error}")
-        print("webd waiting for ports to become available; " + "; ".join(wait_bits), flush=True)
+        print_developer_log("webd waiting for ports to become available; " + "; ".join(wait_bits), flush=True)
         time.sleep(5)
 
 

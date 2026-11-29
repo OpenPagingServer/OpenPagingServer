@@ -17,6 +17,8 @@ from datetime import datetime
 import importlib.util
 from pathlib import Path
 
+from srv import developer_log_message
+
 import endpoints
 
 try:
@@ -54,7 +56,7 @@ sip_server = None
 
 class Core:
     def log(self, msg):
-        print(msg)
+        print(developer_log_message(msg))
 
 
 core = Core()

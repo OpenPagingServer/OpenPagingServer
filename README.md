@@ -43,3 +43,12 @@ Please note that this install script is still in beta and may have issues.
 ### Identity settings
 
 Set `PROHIBIT_IDENTITY_DISABLE=true` in the server’s `.env` and restart the web service to prevent disabling LDAP sync once enabled, turning off single sign-on, or resetting Identity settings.
+
+
+## Developer mode
+
+Set `DEV_MODE=true` in the server's `.env` and restart OpenPagingServer. Developer mode is intended for development systems.
+
+Place an unpacked endpoint module in `/var/lib/openpagingserver/devepm/<module-id>/`. Add an `index.py` at the folder root or in `payload/`. The folder name is the module ID and display name. Use letters, digits, underscores, or hyphens for the folder name. Optionally add a root `manifest.json` with an `input_type` of `Input`, `Output`, or `Input+Output` (default `Output`) and put `web.py` at the root or in `web/`. A trusted signed package takes priority for the same module ID. Package uploads still require a trusted signature.
+
+Developer mode adds visual and log warnings, appends `DEVMODE` to outgoing short messages, and adds a spoken warning to outgoing audio. Install Festival with the KAL voice, or another supported local TTS voice, for the spoken warning.
