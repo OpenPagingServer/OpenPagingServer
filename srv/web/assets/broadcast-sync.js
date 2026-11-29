@@ -121,7 +121,7 @@
       output.fill(0);
       if (sync.livePaused || !sync.liveQueue.length) return;
       if (!sync.livePrimed) {
-        if (sync.liveQueue.length < 3) return;
+        if (sync.liveQueue.length < 2) return;
         sync.livePrimed = true;
       }
       var offset = 0;
@@ -170,7 +170,7 @@
     if (!sync.audioCtx) return;
     if (sync.audioCtx.state === "suspended") sync.audioCtx.resume().catch(function () {});
     sync.liveQueue.push(decodeLiveFrame(payload));
-    if (sync.liveQueue.length > 12) sync.liveQueue.splice(0, sync.liveQueue.length - 5);
+    if (sync.liveQueue.length > 6) sync.liveQueue.splice(0, sync.liveQueue.length - 2);
   }
 
   function notificationBody(payload) {

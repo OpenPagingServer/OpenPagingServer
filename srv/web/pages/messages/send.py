@@ -107,6 +107,7 @@ def handle_request():
     finally:
         conn.close()
     groups = filter_group_rows_for_user(user, groups)
+    groups = filter_group_rows_for_user_interface(user, groups)
     allowed_group_ids = {str(group.get("id") or "").strip() for group in groups if str(group.get("id") or "").strip()}
     if request.method == "POST":
         if request.form.get("send_all") and not disable_all_recipients:

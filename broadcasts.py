@@ -54,7 +54,7 @@ def legacy_type(value):
 
 
 def is_audio_type(value):
-    return legacy_type(value) in ("audio", "text+audio", "liveaudio", "liveaudio+text")
+    return str(value or "").strip().lower() == "line-in" or legacy_type(value) in ("audio", "text+audio", "liveaudio", "liveaudio+text")
 
 
 def is_text_type(value):

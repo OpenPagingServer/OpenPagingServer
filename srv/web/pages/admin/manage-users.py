@@ -1,5 +1,6 @@
 
 from srv.web.app import *
+from group_features import ensure_group_feature_schema
 
 USERS_STYLE = r"""
 body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:300; background-color:#FFF; height:100%; }
@@ -521,7 +522,8 @@ def format_account_expiration_display(value):
 
 def fetch_group_options():
     ensure_identity_access_schema()
-    return query_all("SELECT id, name FROM `groups` ORDER BY name ASC, id ASC")
+    ensure_group_feature_schema()
+    return [row for row in query_all("SELECT * FROM `groups` ORDER BY name ASC, id ASC") if not row.get("hidden_from_users")]
 
 
 def fetch_message_options():
@@ -757,6 +759,11 @@ def handle_request():
                 valid_message_ids = {str(row.get("messageid") or "").strip() for row in fetch_message_options() if str(row.get("messageid") or "").strip()}
                 valid_schedule_ids = {str(row.get("id") or "").strip() for row in fetch_bell_schedule_options() if str(row.get("id") or "").strip()}
                 allowed_group_ids = [token for token in request.form.getlist("allowed_groups[]") if str(token or "").strip() in valid_group_ids] if role_mode == "user" else []
+                if role_mode == "user" and user_id:
+                    hidden_group_ids = {str(row.get("id") or "").strip() for row in query_all("SELECT id FROM `groups` WHERE hidden_from_users=1") if str(row.get("id") or "").strip()}
+                    for group_id in fetch_user_group_access_ids(user_id):
+                        if str(group_id) in hidden_group_ids and str(group_id) not in allowed_group_ids:
+                            allowed_group_ids.append(str(group_id))
                 allowed_message_ids = [token for token in request.form.getlist("allowed_messages[]") if str(token or "").strip() in valid_message_ids] if role_mode == "user" else []
                 allowed_bell_schedule_ids = [token for token in request.form.getlist("allowed_bell_schedules[]") if str(token or "").strip() in valid_schedule_ids] if role_mode == "user" else []
                 require_password_change = "1" if request.form.get("require_password_change") else "0"

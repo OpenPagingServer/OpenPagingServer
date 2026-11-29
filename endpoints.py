@@ -195,6 +195,8 @@ loaded_modules_lock = threading.Lock()
 module_status_lock = threading.Lock()
 module_status_cache = {}
 module_status_tasks = {}
+module_sync_task_lock = threading.Lock()
+module_sync_thread = None
 endpoint_package_cache_lock = threading.Lock()
 endpoint_package_info_cache = {}
 endpoint_package_list_cache = {}
@@ -213,6 +215,11 @@ siptrunks_runtime = None
 multicast_rtp_runtime = None
 http_request_runtime = None
 service_monitor_runtime = None
+sound_card_runtime = None
+sound_card_input_frame_lock = threading.Lock()
+sound_card_input_frames = {}
+sound_card_capture_lock = threading.Lock()
+sound_card_captures = {}
 multicast_gateway_source_sock = None
 multicast_gateway_source_lock = threading.Lock()
 multicast_gateway_source_next_retry = 0.0
@@ -267,7 +274,12 @@ def init(core_obj):
         ensure_servicemonitor_schema()
     except Exception as exc:
         log(f"service monitor schema init error: {exc}")
+    try:
+        ensure_sound_card_schema()
+    except Exception as exc:
+        log(f"sound card schema init error: {exc}")
     ensure_builtin_modules_loaded()
+    schedule_module_sync()
     threading.Thread(target=start_ipc_server, daemon=True).start()
     threading.Thread(target=broadcast_watcher_loop, daemon=True).start()
 
@@ -957,8 +969,8 @@ SIP_OUTPUT_AMD_ACTIONS = {"hangup", "redial"}
 SIP_OUTPUT_NAT_MODES = {"auto", "yes", "no"}
 SIP_OUTPUT_FRAME_BYTES = ENDPOINT_PCM_FRAME_BYTES
 SIP_OUTPUT_SILENCE_FRAME = ENDPOINT_PCM_SILENCE_FRAME
-LIVE_AUDIO_MAX_BUFFER_FRAMES = 12
-LIVE_AUDIO_TARGET_BUFFER_FRAMES = 5
+LIVE_AUDIO_MAX_BUFFER_FRAMES = 5
+LIVE_AUDIO_TARGET_BUFFER_FRAMES = 2
 SIP_AMD_FRAME_MS = 20
 SIP_AMD_LISTEN_SECONDS = 4.5
 SIP_AMD_TIMEOUT_STEP_MS = 250
@@ -978,7 +990,7 @@ SIP_AMD_BEEP_MS = 100
 MULTICAST_RTP_MODULE = "multicastrtp"
 MULTICAST_RTP_TABLE = "endpoints-output-multicastrtp"
 MULTICAST_RTP_NAME = "Multicast RTP"
-MULTICAST_RTP_DESCRIPTION = "Send a plain old multicast RTP stream. The vast majority of SME VoIP phones and speakers can subscribe to and accept to these."
+MULTICAST_RTP_DESCRIPTION = "Send multicast audio to IP phones and speakers or receive audio from another server or device"
 MULTICAST_RTP_WARNING = "Open Paging Server is unable to guarantee the delivery of audio to endpoints. Ensure that every single device subscribed to a multicast stream is able to reliably receive audio before beginning production use. Multicast packets are not transmitted over WAN and most VPN tunnels. In such a case you will need a multicast gateway."
 MULTICAST_RTP_COMPRESSED_CODECS = {
     "PCMU": 0,
@@ -1062,6 +1074,7 @@ MULTICAST_RTP_AMP_DEFAULTS = {
     "amp_bell": "0",
     "amp_message": "mute",
 }
+MULTICAST_RTP_LINEIN_AMP_DEFAULT = "-10"
 MESSAGE_PRIORITY_ORDER = {"Low": 0, "Normal": 1, "High": 2, "Emergency": 3}
 MULTICAST_GATEWAY_HOST = os.getenv("OPS_MULTICAST_GATEWAY_HOST", "127.0.0.1")
 MULTICAST_GATEWAY_PORT = int(os.getenv("OPS_MULTICAST_GATEWAY_PORT", "8710"))
@@ -1078,6 +1091,10 @@ SERVICE_MONITOR_MODULE = "servicemonitor"
 SERVICE_MONITOR_TABLE = "endpoints-input-servicemonitor"
 SERVICE_MONITOR_NAME = "Service Monitor"
 SERVICE_MONITOR_DESCRIPTION = "Get notified when a service goes down"
+SOUND_CARD_MODULE = "soundcard"
+SOUND_CARD_TABLE = "endpoints-output-soundcard"
+SOUND_CARD_NAME = "Sound card"
+SOUND_CARD_DESCRIPTION = "Send and receive audio through local sound cards on this server"
 SERVICE_MONITOR_TYPES = ("ping", "tcp", "http", "sip", "uptimekuma")
 SERVICE_MONITOR_TYPE_LABELS = {
     "ping": "Ping",
@@ -1347,6 +1364,20 @@ def mix_endpoint_pcm_frames(frames):
     return bytes(mixed)
 
 
+def mix_endpoint_pcm_background_with_foreground(background_frame, foreground_frame):
+    background = normalize_endpoint_pcm_frame(background_frame, accept_legacy_ulaw=False)
+    foreground = normalize_endpoint_pcm_frame(foreground_frame, accept_legacy_ulaw=False)
+    mixed = bytearray(ENDPOINT_PCM_FRAME_BYTES)
+    for index, (background_sample, foreground_sample) in enumerate(
+        zip(struct.unpack("<1920h", background), struct.unpack("<1920h", foreground))
+    ):
+        background_min = -32768 - foreground_sample
+        background_max = 32767 - foreground_sample
+        background_sample = max(background_min, min(background_max, background_sample))
+        struct.pack_into("<h", mixed, index * 2, foreground_sample + background_sample)
+    return bytes(mixed)
+
+
 def endpoint_module_audio_frame(module_name, audio_frame, internal_codec=None):
     """Normalize a delivery to the configured endpoint-module contract.
 
@@ -1386,12 +1417,27 @@ def multicast_priority_value(metadata):
     return priority if priority in VALID_MESSAGE_PRIORITIES else "Normal"
 
 
-def multicast_broadcast_class(action, metadata):
-    """Classify a dispatch as 'page', 'bell' or 'message' so standby background
+def multicast_broadcast_class(action, metadata, broadcast_id=None):
+    """Classify a dispatch as 'page', 'linein', 'bell' or 'message' so standby background
     ducking can pick the matching amplify setting."""
     if action == "prepare_livepage":
-        return "page"
-    meta = metadata if isinstance(metadata, dict) else {}
+        return "linein" if multicast_broadcast_is_linein(action, metadata, broadcast_id) else "page"
+    meta = dict(metadata) if isinstance(metadata, dict) else {}
+    record = None
+    if broadcast_id:
+        try:
+            record = fetch_active_broadcast(str(broadcast_id).strip())
+        except Exception:
+            record = None
+    if isinstance(record, dict):
+        meta = {**record, **meta}
+        runtime_kind = str(record.get("runtime_kind") or "").strip().lower()
+        if runtime_kind in {"linein", "multicast_linein"}:
+            return "linein"
+        if runtime_kind == "livepage":
+            return "page"
+        if record_is_bell(record):
+            return "bell"
     msg_type = str(meta.get("type") or "").strip().lower()
     if msg_type in ("page", "liveaudio"):
         return "page"
@@ -1400,6 +1446,23 @@ def multicast_broadcast_class(action, metadata):
     if sender == "belld" or template_id.startswith("bell-"):
         return "bell"
     return "message"
+
+
+def multicast_broadcast_is_linein(action, metadata, broadcast_id=None):
+    if action != "prepare_livepage":
+        return False
+    meta = dict(metadata) if isinstance(metadata, dict) else {}
+    runtime_kind = str(meta.get("runtime_kind") or "").strip().lower()
+    if runtime_kind in {"linein", "multicast_linein"}:
+        return True
+    if broadcast_id:
+        try:
+            record = fetch_active_broadcast(str(broadcast_id).strip())
+        except Exception:
+            record = None
+        if isinstance(record, dict):
+            return str(record.get("runtime_kind") or "").strip().lower() in {"linein", "multicast_linein"}
+    return str(meta.get("broadcast_type") or meta.get("type") or "").strip().lower() in {"line-in", "linein", "multicast line-in"}
 
 
 def default_ipv4_multicast_interface():
@@ -1604,6 +1667,7 @@ def ensure_multicast_rtp_schema():
                 f"CREATE TABLE IF NOT EXISTS `{MULTICAST_RTP_TABLE}` ("
                 "`id` INT NOT NULL AUTO_INCREMENT, "
                 "`name` VARCHAR(255) NOT NULL DEFAULT '', "
+                "`direction` VARCHAR(16) NOT NULL DEFAULT 'output', "
                 "`address` VARCHAR(100) NOT NULL DEFAULT '', "
                 "`port` INT NOT NULL DEFAULT 0, "
                 "`codec` VARCHAR(8) NOT NULL DEFAULT 'PCMU', "
@@ -1618,14 +1682,20 @@ def ensure_multicast_rtp_schema():
                 "`amp_page` VARCHAR(8) NOT NULL DEFAULT '-10', "
                 "`amp_bell` VARCHAR(8) NOT NULL DEFAULT '0', "
                 "`amp_message` VARCHAR(8) NOT NULL DEFAULT 'mute', "
+                "`amp_linein_broadcast` VARCHAR(8) NOT NULL DEFAULT '-10', "
                 "`mute_priority_enabled` TINYINT(1) NOT NULL DEFAULT 0, "
                 "`mute_priority` VARCHAR(12) NOT NULL DEFAULT 'High', "
-                "PRIMARY KEY (`id`), UNIQUE KEY `address_port_unique` (`address`, `port`)"
+                "`source_ips` TEXT NULL, "
+                "`recipients` TEXT NULL, "
+                "`broadcast_name` VARCHAR(255) NOT NULL DEFAULT '', "
+                "`maximum_duration` INT NOT NULL DEFAULT 0, "
+                "PRIMARY KEY (`id`), UNIQUE KEY `direction_address_port_unique` (`direction`, `address`, `port`)"
                 ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"
             )
             columns = sip_table_columns(cur, MULTICAST_RTP_TABLE)
             additions = {
                 "name": "`name` VARCHAR(255) NOT NULL DEFAULT ''",
+                "direction": "`direction` VARCHAR(16) NOT NULL DEFAULT 'output'",
                 "address": "`address` VARCHAR(100) NOT NULL DEFAULT ''",
                 "port": "`port` INT NOT NULL DEFAULT 0",
                 "codec": "`codec` VARCHAR(8) NOT NULL DEFAULT 'PCMU'",
@@ -1640,12 +1710,23 @@ def ensure_multicast_rtp_schema():
                 "amp_page": "`amp_page` VARCHAR(8) NOT NULL DEFAULT '-10'",
                 "amp_bell": "`amp_bell` VARCHAR(8) NOT NULL DEFAULT '0'",
                 "amp_message": "`amp_message` VARCHAR(8) NOT NULL DEFAULT 'mute'",
+                "amp_linein_broadcast": "`amp_linein_broadcast` VARCHAR(8) NOT NULL DEFAULT '-10'",
                 "mute_priority_enabled": "`mute_priority_enabled` TINYINT(1) NOT NULL DEFAULT 0",
                 "mute_priority": "`mute_priority` VARCHAR(12) NOT NULL DEFAULT 'High'",
+                "source_ips": "`source_ips` TEXT NULL",
+                "recipients": "`recipients` TEXT NULL",
+                "broadcast_name": "`broadcast_name` VARCHAR(255) NOT NULL DEFAULT ''",
+                "maximum_duration": "`maximum_duration` INT NOT NULL DEFAULT 0",
             }
             for column, sql in additions.items():
                 if column not in columns:
                     cur.execute(f"ALTER TABLE `{MULTICAST_RTP_TABLE}` ADD COLUMN {sql}")
+            cur.execute(f"SHOW INDEX FROM `{MULTICAST_RTP_TABLE}` WHERE Key_name='address_port_unique'")
+            if cur.fetchone():
+                cur.execute(f"ALTER TABLE `{MULTICAST_RTP_TABLE}` DROP INDEX `address_port_unique`")
+            cur.execute(f"SHOW INDEX FROM `{MULTICAST_RTP_TABLE}` WHERE Key_name='direction_address_port_unique'")
+            if not cur.fetchone():
+                cur.execute(f"ALTER TABLE `{MULTICAST_RTP_TABLE}` ADD UNIQUE KEY `direction_address_port_unique` (`direction`,`address`,`port`)")
         conn.commit()
     finally:
         conn.close()
@@ -2129,8 +2210,7 @@ def multicast_rtp_parse_source(url):
 
 
 def multicast_rtp_clean_source_list(value):
-    """Normalize a background source list (JSON array or newline text) into a
-    validated list of source URL strings (highest priority first)."""
+    """Normalize a background source list into validated network and Line-in sources."""
     items = []
     if isinstance(value, (list, tuple)):
         items = list(value)
@@ -2147,8 +2227,39 @@ def multicast_rtp_clean_source_list(value):
                 items = [line for line in text.splitlines()]
     cleaned = []
     for item in items:
+        if isinstance(item, dict) and str(item.get("kind") or "network").strip().lower() == "linein":
+            input_id = str(item.get("input_id") or "").strip()
+            if not input_id:
+                raise ValueError("Select a Line-in source.")
+            system_source = next((source for source in sound_card_input_sources() if source["id"] == input_id), None)
+            if system_source:
+                device_id = system_source["device_id"]
+            elif input_id.isdigit():
+                input_row = sound_card_row(input_id)
+                if not input_row or str(input_row.get("direction") or "output").strip().lower() != "input":
+                    raise ValueError("Select an available Line-in source.")
+                input_config = sound_card_input_config(input_row)
+                if not input_config.get("enabled", True):
+                    raise ValueError("Select an available Line-in source.")
+                input_is_running = sound_card_input_worker_active(input_id)
+                device_id = "" if input_is_running else str(input_config.get("device_id") or "")
+            else:
+                raise ValueError("Select an available Line-in source.")
+            fallback = str(item.get("fallback") or "unplugged").strip().lower()
+            if fallback not in {"unplugged", "silence"}:
+                raise ValueError("Choose a valid Line-in failover option.")
+            try:
+                silence_seconds = int(item.get("silence_seconds", 30))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Enter a valid minimum silence threshold.") from exc
+            if silence_seconds < 1 or silence_seconds > 86400:
+                raise ValueError("Minimum silence threshold must be between 1 and 86400 seconds.")
+            cleaned.append({"kind": "linein", "input_id": input_id, "device_id": device_id, "fallback": fallback, "silence_seconds": silence_seconds})
+            if len(cleaned) >= MULTICAST_RTP_MAX_STANDBY_SOURCES:
+                break
+            continue
         if isinstance(item, dict):
-            item = item.get("url")
+            item = item.get("address", item.get("url"))
         url = str(item or "").strip()
         if not url:
             continue
@@ -2181,9 +2292,13 @@ def multicast_rtp_unicast_port_in_use(port):
 
 def multicast_rtp_standby_port_conflicts(source_urls):
     conflicts = []
-    for url in source_urls or []:
+    for source in source_urls or []:
+        if isinstance(source, dict):
+            if str(source.get("kind") or "network").lower() != "network":
+                continue
+            source = source.get("address") or source.get("url")
         try:
-            parsed = multicast_rtp_parse_source(url)
+            parsed = multicast_rtp_parse_source(source)
         except ValueError:
             continue
         if parsed["kind"] == "unicast" and multicast_rtp_unicast_port_in_use(parsed["port"]):
@@ -2211,6 +2326,7 @@ def multicast_rtp_clean_values(values):
         raise ValueError("Add at least one emergency stream.")
     return {
         "name": name,
+        "direction": "output",
         "address": multicast_rtp_normalize_address(values.get("address")),
         "port": multicast_rtp_clean_port(values.get("port"), require_even=True),
         "codec": codec,
@@ -2225,8 +2341,48 @@ def multicast_rtp_clean_values(values):
         "amp_page": multicast_rtp_clean_gain(values.get("amp_page"), MULTICAST_RTP_AMP_DEFAULTS["amp_page"]),
         "amp_bell": multicast_rtp_clean_gain(values.get("amp_bell"), MULTICAST_RTP_AMP_DEFAULTS["amp_bell"]),
         "amp_message": multicast_rtp_clean_gain(values.get("amp_message"), MULTICAST_RTP_AMP_DEFAULTS["amp_message"]),
+        "amp_linein_broadcast": multicast_rtp_clean_gain(values.get("amp_linein_broadcast"), MULTICAST_RTP_LINEIN_AMP_DEFAULT),
         "mute_priority_enabled": 1 if str(values.get("mute_priority_enabled") or "").strip().lower() in ("1", "on", "true", "yes") else 0,
         "mute_priority": multicast_rtp_clean_msg_priority(values.get("mute_priority")),
+    }
+
+
+def multicast_rtp_clean_source_ips(value):
+    raw_values = value if isinstance(value, (list, tuple)) else str(value or "").replace("\n", ",").split(",")
+    result = []
+    for raw in raw_values:
+        token = str(raw or "").strip()
+        if not token:
+            continue
+        try:
+            normalized = str(ipaddress.ip_address(token))
+        except ValueError as exc:
+            raise ValueError(f"Enter a valid source IP address: {token}") from exc
+        if normalized not in result:
+            result.append(normalized)
+    return result
+
+
+def multicast_rtp_clean_input_values(values):
+    name = str(values.get("name") or "").strip()
+    if not name:
+        raise ValueError("Name is required.")
+    recipients = [str(item).strip() for item in (values.get("recipients") or []) if str(item).strip()]
+    if not recipients:
+        raise ValueError("Choose at least one recipient.")
+    try:
+        maximum_duration = max(0, int(str(values.get("maximum_duration") or "0").strip()))
+    except ValueError as exc:
+        raise ValueError("Enter a valid time limit.") from exc
+    return {
+        "name": name,
+        "direction": "input",
+        "address": multicast_rtp_normalize_address(values.get("address")),
+        "port": multicast_rtp_clean_port(values.get("port"), require_even=True),
+        "source_ips": json.dumps(multicast_rtp_clean_source_ips(values.get("source_ips"))),
+        "recipients": json.dumps(recipients),
+        "broadcast_name": str(values.get("broadcast_name") or "").strip()[:255],
+        "maximum_duration": maximum_duration,
     }
 
 
@@ -2250,6 +2406,7 @@ def multicast_rtp_form_values(form, row=None):
         "amp_page": multicast_rtp_clean_gain(row.get("amp_page"), MULTICAST_RTP_AMP_DEFAULTS["amp_page"]),
         "amp_bell": multicast_rtp_clean_gain(row.get("amp_bell"), MULTICAST_RTP_AMP_DEFAULTS["amp_bell"]),
         "amp_message": multicast_rtp_clean_gain(row.get("amp_message"), MULTICAST_RTP_AMP_DEFAULTS["amp_message"]),
+        "amp_linein_broadcast": multicast_rtp_clean_gain(row.get("amp_linein_broadcast"), MULTICAST_RTP_LINEIN_AMP_DEFAULT),
         "mute_priority_enabled": "1" if str(row.get("mute_priority_enabled") or "0").strip() in ("1", "on", "true", "yes", "True") else "0",
         "mute_priority": str(row.get("mute_priority") or "High"),
     }
@@ -2260,11 +2417,11 @@ def multicast_rtp_form_values(form, row=None):
 
 
 MULTICAST_RTP_COLUMNS = (
-    "`id`, `name`, `address`, `port`, `codec`, `payload_type`, `packet_ms`, "
+    "`id`, `name`, `direction`, `address`, `port`, `codec`, `payload_type`, `packet_ms`, "
     "`standby_mode`, `standby_sources`, `standby_msg_action`, "
     "`standby_msg_priority`, `emergency_sources`, "
-    "`amp_master`, `amp_page`, `amp_bell`, `amp_message`, "
-    "`mute_priority_enabled`, `mute_priority`"
+    "`amp_master`, `amp_page`, `amp_bell`, `amp_message`, `amp_linein_broadcast`, "
+    "`mute_priority_enabled`, `mute_priority`, `source_ips`, `recipients`, `broadcast_name`, `maximum_duration`"
 )
 
 
@@ -2298,7 +2455,7 @@ def multicast_rtp_notify_config_changed():
 
 def multicast_rtp_rows_for_targets(targets):
     tokens = {str(target or "").strip() for target in targets or [] if str(target or "").strip()}
-    rows = multicast_rtp_rows()
+    rows = [row for row in multicast_rtp_rows() if str(row.get("direction") or "output").lower() == "output"]
     if any(token.lower() == "all" for token in tokens):
         return rows
     wanted_ids = set()
@@ -3066,6 +3223,498 @@ def service_monitor_parse_kuma_status(metrics_text):
     return monitors
 
 
+def ensure_sound_card_schema():
+    conn = get_dict_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"CREATE TABLE IF NOT EXISTS `{SOUND_CARD_TABLE}` ("
+                "`id` INT NOT NULL AUTO_INCREMENT, "
+                "`device_token` VARCHAR(64) NOT NULL, "
+                "`device_name` VARCHAR(255) NOT NULL DEFAULT '', "
+                "`direction` VARCHAR(16) NOT NULL DEFAULT 'output', "
+                "`config_json` LONGTEXT NULL, "
+                "PRIMARY KEY (`id`), UNIQUE KEY `device_token_unique` (`device_token`)"
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"
+            )
+            cur.execute(f"SHOW COLUMNS FROM `{SOUND_CARD_TABLE}`")
+            columns = {str(row.get("Field") if isinstance(row, dict) else row[0]) for row in cur.fetchall()}
+            if "direction" not in columns:
+                cur.execute(f"ALTER TABLE `{SOUND_CARD_TABLE}` ADD COLUMN `direction` VARCHAR(16) NOT NULL DEFAULT 'output'")
+            if "config_json" not in columns:
+                cur.execute(f"ALTER TABLE `{SOUND_CARD_TABLE}` ADD COLUMN `config_json` LONGTEXT NULL")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def sound_card_rows():
+    ensure_sound_card_schema()
+    return sip_query_all(f"SELECT * FROM `{SOUND_CARD_TABLE}` ORDER BY device_name ASC, id ASC")
+
+
+def sound_card_input_sources():
+    return [
+        {"id": f"alsa:{device['token']}", "name": str(device.get("name") or "Audio input"), "device_id": str(device.get("device_id") or "")}
+        for device in sound_card_inputs()
+    ]
+
+
+def sound_system_is_enabled():
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT value FROM systemsettings WHERE parameter=%s LIMIT 1", ("sound_system_enabled",))
+            row = cur.fetchone()
+        return str(row[0] if row else "1").strip().lower() not in {"0", "false", "no", "off"}
+    except Exception:
+        return True
+    finally:
+        conn.close()
+
+
+def sound_system_direct_bridge_is_enabled():
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT value FROM systemsettings WHERE parameter=%s LIMIT 1", ("allow_direct_line_bridge",))
+            row = cur.fetchone()
+        return str(row[0] if row else "1").strip().lower() in {"1", "true", "yes", "on"}
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def sound_system_master_volume():
+    if not shutil.which("amixer"):
+        return None
+    for control in SOUND_CARD_VOLUME_CONTROLS:
+        try:
+            result = subprocess.run(["amixer", "sget", control], capture_output=True, text=True, timeout=3, check=False)
+        except Exception:
+            continue
+        if result.returncode != 0:
+            continue
+        percentages = [int(value) for value in re.findall(r"\[(\d{1,3})%\]", result.stdout or "")]
+        if percentages:
+            return max(0, min(100, round(sum(percentages) / len(percentages))))
+    return None
+
+
+def sound_system_set_master_volume(value):
+    volume = max(0, min(100, int(value)))
+    if not shutil.which("amixer"):
+        raise ValueError("ALSA mixer controls are unavailable.")
+    controls = []
+    for control in ("Master", "PCM"):
+        try:
+            current = subprocess.run(["amixer", "sget", control], capture_output=True, text=True, timeout=3, check=False)
+        except Exception:
+            continue
+        if current.returncode == 0 and re.search(r"\[\d{1,3}%\]", current.stdout or ""):
+            controls.append(control)
+    if not controls:
+        for control in SOUND_CARD_VOLUME_CONTROLS:
+            try:
+                current = subprocess.run(["amixer", "sget", control], capture_output=True, text=True, timeout=3, check=False)
+            except Exception:
+                continue
+            if current.returncode == 0 and re.search(r"\[\d{1,3}%\]", current.stdout or ""):
+                controls.append(control)
+                break
+    if not controls:
+        raise ValueError("No system playback-volume control is available.")
+    for control in controls:
+        result = subprocess.run(["amixer", "sset", control, f"{volume}%", "unmute"], capture_output=True, text=True, timeout=3, check=False)
+        if result.returncode != 0:
+            raise ValueError((result.stderr or result.stdout or "Unable to change the system master volume.").strip())
+    sound_card_alsa_store()
+    return volume
+
+
+def delete_sound_card_endpoints():
+    ensure_sound_card_schema()
+    conn = get_dict_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"DELETE FROM `{SOUND_CARD_TABLE}`")
+        conn.commit()
+    finally:
+        conn.close()
+    runtime = sound_card_runtime
+    if runtime is not None:
+        runtime.clear_endpoints()
+    now = time.monotonic()
+    with module_status_lock:
+        module_status_tasks.pop(SOUND_CARD_MODULE, None)
+        module_status_cache[SOUND_CARD_MODULE] = {
+            "payload": {
+                "module": SOUND_CARD_MODULE,
+                "display_name": SOUND_CARD_NAME,
+                "name": SOUND_CARD_NAME,
+                "count": 0,
+                "endpoints": [],
+                "enabled": False,
+            },
+            "error": None,
+            "warning": None,
+            "started_at": now,
+            "updated_at": now,
+        }
+
+
+def sound_card_row(row_id):
+    rows = sip_query_all(f"SELECT * FROM `{SOUND_CARD_TABLE}` WHERE id=%s LIMIT 1", (row_id,))
+    return rows[0] if rows else None
+
+
+def sound_card_device_token(device_id):
+    try:
+        import miniaudio
+        raw = bytes(miniaudio.ffi.buffer(device_id))
+    except Exception:
+        raw = str(device_id or "").encode("utf-8", "replace")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def sound_card_alsa_outputs(probe=False):
+    """Enumerate ALSA playback hardware on headless Linux servers."""
+    if os.name == "nt" or not shutil.which("aplay"):
+        return []
+    try:
+        result = subprocess.run(
+            ["aplay", "-l"], capture_output=True, text=True, timeout=4, check=False
+        )
+    except Exception as exc:
+        log(f"sound card ALSA enumeration failed: {exc}")
+        return []
+    cards = {}
+    pattern = re.compile(
+        r"^card\s+(\d+):\s*([^\[]+)\[([^\]]+)\],\s*device\s+(\d+):\s*([^\[]+)\[([^\]]+)\]",
+        re.IGNORECASE,
+    )
+    for line in (result.stdout or "").splitlines():
+        match = pattern.match(line.strip())
+        if not match:
+            continue
+        card_index, card_key, card_name, device_index, _device_key, device_name = match.groups()
+        key = card_key.strip()
+        cards.setdefault(key, {
+            "card_index": card_index,
+            "card_key": key,
+            "card_name": card_name.strip(),
+        })
+    outputs = []
+    for card in cards.values():
+        card_index = card["card_index"]
+        card_key = card["card_key"]
+        stable_id = f"alsa-card:{card_key}"
+        outputs.append({
+            "token": sound_card_device_token(stable_id),
+            "name": card["card_name"] or f"ALSA card {card_index}",
+            "device_id": stable_id,
+            # Use ALSA's card-level route rather than exposing hardware DAC
+            # engines as separate endpoints. This is especially important for
+            # VMware ES1371, where DAC1 and DAC2/ADC feed one virtual output.
+            "alsa_device": f"sysdefault:CARD={card_key}",
+            "alsa_card": card_index,
+            "backend": "alsa",
+            "available": True,
+        })
+    return outputs
+
+
+SOUND_CARD_VOLUME_CONTROLS = ("Master", "PCM", "Speaker", "Headphone")
+
+
+def sound_card_alsa_volume(device_info):
+    if not isinstance(device_info, dict) or device_info.get("backend") != "alsa":
+        return None, ""
+    card = str(device_info.get("alsa_card") or "").strip()
+    if not card or not shutil.which("amixer"):
+        return None, ""
+    for control in SOUND_CARD_VOLUME_CONTROLS:
+        try:
+            result = subprocess.run(
+                ["amixer", "-c", card, "sget", control],
+                capture_output=True, text=True, timeout=3, check=False,
+            )
+        except Exception:
+            continue
+        if result.returncode != 0:
+            continue
+        percentages = [int(value) for value in re.findall(r"\[(\d{1,3})%\]", result.stdout or "")]
+        if percentages:
+            return max(0, min(100, round(sum(percentages) / len(percentages)))), control
+    return None, ""
+
+
+def sound_card_set_alsa_volume(device_info, value):
+    volume = max(0, min(100, int(value)))
+    _current, control = sound_card_alsa_volume(device_info)
+    if not control:
+        raise ValueError("This audio output does not expose a system playback-volume control.")
+    card = str(device_info.get("alsa_card") or "").strip()
+    controls = []
+    for candidate in ("Master", "PCM"):
+        result = subprocess.run(
+            ["amixer", "-c", card, "sget", candidate],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        if result.returncode == 0 and re.search(r"\[\d{1,3}%\]", result.stdout or ""):
+            controls.append(candidate)
+    if not controls:
+        controls.append(control)
+    for candidate in controls:
+        result = subprocess.run(
+            ["amixer", "-c", card, "sset", candidate, f"{volume}%", "unmute"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        if result.returncode != 0:
+            raise ValueError((result.stderr or result.stdout or "Unable to change the system output level.").strip())
+    sound_card_alsa_store(card)
+    return volume
+
+
+SOUND_CARD_INPUT_VOLUME_CONTROLS = ("Capture", "Mic", "Line", "ADC")
+
+
+def sound_card_alsa_input_volume(device_info):
+    if not isinstance(device_info, dict):
+        return None, ""
+    card = str(device_info.get("alsa_card") or "").strip()
+    if not card or not shutil.which("amixer"):
+        return None, ""
+    controls = list(SOUND_CARD_INPUT_VOLUME_CONTROLS)
+    try:
+        result = subprocess.run(
+            ["amixer", "-c", card, "scontrols"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        discovered = re.findall(r"Simple mixer control '([^']+)'", result.stdout or "")
+        controls.extend(control for control in discovered if control not in controls)
+    except Exception:
+        pass
+    for control in controls:
+        try:
+            result = subprocess.run(
+                ["amixer", "-c", card, "sget", control],
+                capture_output=True, text=True, timeout=3, check=False,
+            )
+        except Exception:
+            continue
+        if result.returncode != 0:
+            continue
+        output = result.stdout or ""
+        capabilities = re.search(r"Capabilities:\s*([^\n]+)", output, re.IGNORECASE)
+        if not capabilities or not re.search(r"(?:cvolume|Capture channels)", capabilities.group(1) + output, re.IGNORECASE):
+            continue
+        percentages = [int(value) for value in re.findall(r"\[(\d{1,3})%\]", output)]
+        if percentages:
+            return max(0, min(100, round(sum(percentages) / len(percentages)))), control
+    return None, ""
+
+
+def sound_card_alsa_store(card=None):
+    if not shutil.which("alsactl"):
+        raise ValueError("ALSA settings cannot be saved because alsactl is unavailable.")
+    command = ["alsactl", "store"]
+    if card is not None and str(card).strip():
+        command.append(str(card).strip())
+    result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
+    if result.returncode != 0:
+        raise ValueError((result.stderr or result.stdout or "Unable to save ALSA mixer settings.").strip())
+
+def sound_card_set_alsa_input_volume(device_info, value):
+    volume = max(0, min(100, int(value)))
+    _current, control = sound_card_alsa_input_volume(device_info)
+    if not control:
+        raise ValueError("This audio input does not expose a system capture-volume control.")
+    card = str(device_info.get("alsa_card") or "").strip()
+    result = subprocess.run(
+        ["amixer", "-c", card, "sset", control, f"{volume}%", "unmute", "cap"],
+        capture_output=True, text=True, timeout=3, check=False,
+    )
+    if result.returncode != 0:
+        raise ValueError((result.stderr or result.stdout or "Unable to change the system input level.").strip())
+    sound_card_alsa_store(card)
+    return volume
+
+
+def sound_card_outputs(probe=False):
+    """Return local playback devices, including a best-effort connected state."""
+    if os.name != "nt":
+        alsa_outputs = sound_card_alsa_outputs(probe=probe)
+        if alsa_outputs:
+            return alsa_outputs
+    try:
+        import miniaudio
+        raw_devices = miniaudio.Devices().get_playbacks()
+    except Exception:
+        return []
+    outputs = []
+    for item in raw_devices:
+        device_id = item.get("id")
+        output = {
+            "token": sound_card_device_token(device_id),
+            "name": str(item.get("name") or "Audio output").strip() or "Audio output",
+            "device_id": device_id,
+            "backend": "miniaudio",
+            "available": True,
+        }
+        outputs.append(output)
+    return outputs
+
+
+def sound_card_inputs():
+    if os.name == "nt" or not shutil.which("arecord"):
+        return []
+    try:
+        result = subprocess.run(["arecord", "-l"], capture_output=True, text=True, timeout=4, check=False)
+    except Exception:
+        return []
+    devices = []
+    pattern = re.compile(r"^card\s+(\d+):\s*([^,]+),\s*device\s+(\d+):\s*([^,]+)", re.IGNORECASE)
+    for line in (result.stdout or "").splitlines():
+        match = pattern.match(line.strip())
+        if not match:
+            continue
+        card_index, card_key, device_index, _device_key = match.groups()
+        card_key = card_key.strip()
+        token = sound_card_device_token(f"alsa-input:{card_key}:{device_index}")
+        devices.append({
+            "token": token,
+            "name": f"{card_key} input {device_index}",
+            "device_id": f"plughw:{card_index},{device_index}",
+            "alsa_card": card_index,
+            "available": True,
+        })
+    return devices
+
+
+def sound_card_alsa_jack_available(device):
+    match = re.search(r"(?:plughw|hw):(\d+)", str(device or ""))
+    if not match or not shutil.which("amixer"):
+        return True
+    card = match.group(1)
+    try:
+        controls = subprocess.run(["amixer", "-c", card, "controls"], capture_output=True, text=True, timeout=2, check=False)
+    except Exception:
+        return True
+    names = [name for name in re.findall(r"name='([^']*(?:Jack|jack)[^']*)'", controls.stdout or "") if re.search(r"mic|line", name, re.IGNORECASE)]
+    if not names:
+        return True
+    states = []
+    for name in names:
+        try:
+            result = subprocess.run(["amixer", "-c", card, "sget", name], capture_output=True, text=True, timeout=2, check=False)
+        except Exception:
+            continue
+        if result.returncode == 0:
+            states.extend(value.lower() for value in re.findall(r"\[(on|off|connected|disconnected)\]", result.stdout or ""))
+    if not states:
+        return True
+    return any(value in {"on", "connected"} for value in states)
+
+
+def sound_card_resolve_device(token, name="", probe=False):
+    devices = sound_card_outputs(probe=probe)
+    wanted_token = str(token or "").strip()
+    wanted_name = str(name or "").strip()
+    for device in devices:
+        if wanted_token and device["token"] == wanted_token:
+            return device
+    # Device identifiers can change after a driver update. The saved display
+    # name is a safe fallback and keeps an existing endpoint usable.
+    matches = [device for device in devices if wanted_name and device["name"] == wanted_name]
+    return matches[0] if len(matches) == 1 else None
+
+
+def sound_card_rows_for_targets(targets):
+    rows = [row for row in sound_card_rows() if str(row.get("direction") or "output").lower() == "output"]
+    selected = {str(value or "").strip().lower() for value in targets or []}
+    if not selected or selected & {"0", "all"}:
+        return rows
+    return [
+        row for row in rows
+        if str(row.get("id") or "").lower() in selected
+        or f"output-{row.get('id')}".lower() in selected
+        or str(row.get("device_name") or "").strip().lower() in selected
+    ]
+
+
+def sound_card_endpoint_count():
+    try:
+        return len(sound_card_rows())
+    except Exception as exc:
+        log(f"sound card endpoint count error: {exc}")
+        return 0
+
+
+def get_sound_card_endpoint_status():
+    """Return saved outputs without touching the host audio subsystem.
+
+    LIST_ENDPOINTS is used to render the whole endpoint manager and must remain
+    fast even when an ALSA/PulseAudio/WASAPI backend or a disconnected device
+    blocks during discovery. Connectivity is intentionally checked only in the
+    Sound card form and when a broadcast opens the selected output.
+    """
+    endpoints = []
+    if not sound_system_is_enabled():
+        return {
+            "module": SOUND_CARD_MODULE,
+            "display_name": SOUND_CARD_NAME,
+            "name": SOUND_CARD_NAME,
+            "description": SOUND_CARD_DESCRIPTION,
+            "input_type": "Input+Output",
+            "system_builtin": True,
+            "enabled": False,
+            "loaded": True,
+            "trusted": True,
+            "can_load": True,
+            "input_capable": False,
+            "output_capable": True,
+            "endpoints": [],
+        }
+    for row in sound_card_rows():
+        direction = str(row.get("direction") or "output").strip().lower()
+        endpoints.append({
+            "id": f"{direction}-{row.get('id')}",
+            "name": str(row.get("device_name") or f"Sound card {row.get('id')}"),
+            "address": "",
+            "model": "Local audio input (Sound card)" if direction == "input" else "Local audio output (Sound card)",
+            # Deliberately hidden on the endpoint list. The edit form displays it.
+            "status": "",
+            "type": SOUND_CARD_NAME,
+            "direction": "Input" if direction == "input" else "Output",
+            "input_type": "Input" if direction == "input" else "Output",
+            "output_capable": direction != "input",
+            "input_capable": direction == "input",
+            "bell_capable": direction != "input",
+            # Runtime opening is authoritative. Keeping saved outputs selectable
+            # lets a temporarily disconnected jack/device be targeted; that
+            # endpoint then fails cleanly if it is still unavailable at send time.
+            "available": True,
+            "capabilities": ["input", "livepage"] if direction == "input" else ["output", "bells"],
+        })
+    return {
+        "module": SOUND_CARD_MODULE,
+        "display_name": SOUND_CARD_NAME,
+        "name": SOUND_CARD_NAME,
+        "description": SOUND_CARD_DESCRIPTION,
+        "input_type": "Input+Output",
+        "system_builtin": True,
+        "enabled": True,
+        "loaded": True,
+        "trusted": True,
+        "can_load": True,
+        "input_capable": True,
+        "output_capable": True,
+        "endpoints": endpoints,
+    }
+
+
 def service_monitor_list_kuma_monitors(base_url, api_key, timeout=10):
     metrics_text = service_monitor_fetch_kuma_metrics(base_url, api_key, timeout=timeout)
     return sorted(service_monitor_parse_kuma_status(metrics_text).keys(), key=lambda name: name.lower())
@@ -3234,6 +3883,16 @@ def get_multicast_rtp_endpoint_status():
         row_id = row.get("id")
         address = str(row.get("address") or "").strip()
         port = int(row.get("port") or 0)
+        direction = str(row.get("direction") or "output").strip().lower()
+        if direction == "input":
+            endpoints.append({
+                "id": f"input-{row_id}", "name": str(row.get("name") or f"Multicast RTP {row_id}"),
+                "address": f"{address}:{port}" if address and port else address, "model": "",
+                "status": "", "type": "Multicast Line-in", "direction": "Input", "input_type": "Input",
+                "output_capable": False, "input_capable": True, "bell_capable": False,
+                "available": True, "capabilities": ["input", "livepage"],
+            })
+            continue
         codec = multicast_rtp_clean_codec(row.get("codec") or "PCMU")
         payload_type = multicast_rtp_clean_payload_type(row.get("payload_type"), codec)
         packet_ms = multicast_rtp_clean_packet_ms(row.get("packet_ms") or MULTICAST_RTP_DEFAULT_PACKET_MS)
@@ -3260,13 +3919,13 @@ def get_multicast_rtp_endpoint_status():
         "display_name": MULTICAST_RTP_NAME,
         "name": MULTICAST_RTP_NAME,
         "description": MULTICAST_RTP_DESCRIPTION,
-        "input_type": "Output",
+        "input_type": "Input+Output",
         "system_builtin": True,
         "enabled": True,
         "loaded": True,
         "trusted": True,
         "can_load": True,
-        "input_capable": False,
+        "input_capable": True,
         "output_capable": True,
         "endpoints": endpoints,
     }
@@ -5758,18 +6417,41 @@ MULTICAST_RTP_FORM_SCRIPT = r"""<script>
     var items;
     try { items = JSON.parse(hiddenEl.value || '[]'); } catch (e) { items = []; }
     if (!Array.isArray(items)) items = [];
-    items = items.map(function(x) { return typeof x === 'string' ? x : (x && x.url ? x.url : ''); });
-    if (items.length === 0) items = [''];
+    items = items.map(function(x) {
+      if (typeof x === 'string') return {kind: 'network', address: x};
+      if (x && String(x.kind || 'network').toLowerCase() === 'linein') return {kind: 'linein', input_id: String(x.input_id || ''), device_id: String(x.device_id || ''), fallback: x.fallback || 'unplugged', silence_seconds: x.silence_seconds == null ? 30 : x.silence_seconds};
+      return {kind: 'network', address: x && (x.address || x.url) || ''};
+    });
+    if (items.length === 0) items = [{kind: 'network', address: ''}];
     var dragIndex = null;
 
     function sync() {
-      hiddenEl.value = JSON.stringify(items.map(function(u) { return String(u || '').trim(); }).filter(function(u) { return u !== ''; }));
+      var rows = listEl.querySelectorAll('.stream-row');
+      if (rows.length) {
+        items = Array.prototype.map.call(rows, function(row) {
+          var kind = row.querySelector('.source-kind').value;
+          if (kind === 'linein') {
+            var input = row.querySelector('.source-linein');
+            var fallback = row.querySelector('.source-fallback');
+            var silence = row.querySelector('.source-silence');
+            return {kind: 'linein', input_id: input.value, device_id: input.options[input.selectedIndex].getAttribute('data-device') || '', fallback: fallback.value, silence_seconds: silence.value || 30};
+          }
+          return {kind: 'network', address: row.querySelector('.stream-url').value};
+        });
+      }
+      hiddenEl.value = JSON.stringify(items.filter(function(item) { return item.kind === 'linein' || !!String(item.address || '').trim(); }));
     }
-    function rowHtml(url, i) {
-      var warn = warnFor(url);
+    function rowHtml(item, i) {
+      var isLineIn = item.kind === 'linein';
+      var warn = isLineIn ? '' : warnFor(item.address);
+      var inputOptions = '<option value="" disabled' + (!item.input_id ? ' selected' : '') + '>Select Line-in</option>' + LINEIN_ENDPOINTS.map(function(source) { return '<option value="' + escapeAttr(source.id) + '" data-device="' + escapeAttr(source.device_id || '') + '"' + (String(source.id) === String(item.input_id) ? ' selected' : '') + '>' + escapeHtml(source.name) + '</option>'; }).join('');
       return '<div class="stream-row" data-idx="' + i + '">' +
         '<span class="drag-handle" draggable="true" data-idx="' + i + '" title="Drag to reorder">' + DRAG + '</span>' +
-        '<input class="control stream-url" data-idx="' + i + '" value="' + escapeAttr(url) + '" placeholder="' + escapeAttr(STANDBY_PLACEHOLDER) + '">' +
+        '<select class="control source-kind" data-idx="' + i + '"><option value="network"' + (!isLineIn ? ' selected' : '') + '>Network</option><option value="linein"' + (isLineIn ? ' selected' : '') + '>Line-in</option></select>' +
+        '<input class="control stream-url" data-idx="' + i + '" value="' + escapeAttr(item.address || '') + '" placeholder="' + escapeAttr(STANDBY_PLACEHOLDER) + '"' + (isLineIn ? ' style="display:none"' : '') + '>' +
+        '<select class="control source-linein" data-idx="' + i + '"' + (!isLineIn ? ' style="display:none"' : ' required') + '>' + inputOptions + '</select>' +
+        '<select class="control source-fallback" data-idx="' + i + '"' + (!isLineIn ? ' style="display:none"' : '') + '><option value="unplugged"' + (item.fallback !== 'silence' ? ' selected' : '') + '>Use next on unplugged</option><option value="silence"' + (item.fallback === 'silence' ? ' selected' : '') + '>Use next on silence</option></select>' +
+        '<input class="control source-silence" data-idx="' + i + '" type="number" min="1" max="86400" value="' + escapeAttr(item.silence_seconds || 30) + '" placeholder="Minimum silence threshold (seconds)" title="Minimum silence threshold (seconds)"' + (!isLineIn || item.fallback !== 'silence' ? ' style="display:none"' : '') + '>' +
         '<span class="stream-warn' + (warn ? ' show' : '') + '">' + WARN + ' <span class="warn-text">' + escapeHtml(warn) + '</span></span>' +
         '<button type="button" class="icon-btn" data-act="add" data-idx="' + i + '" title="Add stream">+</button>' +
         '<button type="button" class="icon-btn" data-act="up" data-idx="' + i + '"' + (i === 0 ? ' disabled' : '') + ' title="Move up">' + UP + '</button>' +
@@ -5790,7 +6472,7 @@ MULTICAST_RTP_FORM_SCRIPT = r"""<script>
       var act = btn.getAttribute('data-act');
       if (act === 'add') {
         if (items.length >= STANDBY_MAX_SOURCES) return;
-        items.splice(idx + 1, 0, '');
+        items.splice(idx + 1, 0, {kind: 'network', address: ''});
       } else if (act === 'remove') {
         items.splice(idx, 1);
         if (items.length === 0) items = [''];
@@ -5802,18 +6484,25 @@ MULTICAST_RTP_FORM_SCRIPT = r"""<script>
       render();
     });
     listEl.addEventListener('input', function(event) {
-      if (!event.target.classList.contains('stream-url')) return;
       var idx = Number(event.target.getAttribute('data-idx'));
-      items[idx] = event.target.value;
+      if (event.target.classList.contains('stream-url')) items[idx].address = event.target.value;
+      if (event.target.classList.contains('source-silence')) items[idx].silence_seconds = event.target.value;
       sync();
       var row = event.target.closest('.stream-row');
       var warnEl = row ? row.querySelector('.stream-warn') : null;
       if (warnEl) {
-        var warn = warnFor(items[idx]);
+        var warn = items[idx].kind === 'linein' ? '' : warnFor(items[idx].address);
         warnEl.classList.toggle('show', !!warn);
         var wt = warnEl.querySelector('.warn-text');
         if (wt) wt.textContent = warn;
       }
+    });
+    listEl.addEventListener('change', function(event) {
+      var idx = Number(event.target.getAttribute('data-idx'));
+      if (event.target.classList.contains('source-kind')) items[idx] = event.target.value === 'linein' ? {kind: 'linein', input_id: '', device_id: '', fallback: 'unplugged', silence_seconds: 30} : {kind: 'network', address: ''};
+      if (event.target.classList.contains('source-linein')) { items[idx].input_id = event.target.value; items[idx].device_id = event.target.options[event.target.selectedIndex].getAttribute('data-device') || ''; }
+      if (event.target.classList.contains('source-fallback')) items[idx].fallback = event.target.value;
+      render();
     });
     listEl.addEventListener('dragstart', function(event) {
       var handle = event.target.closest('.drag-handle');
@@ -5839,8 +6528,8 @@ MULTICAST_RTP_FORM_SCRIPT = r"""<script>
     listEl.addEventListener('dragend', function() { dragIndex = null; render(); });
     render();
     return {
-      count: function() { return items.map(function(u) { return String(u || '').trim(); }).filter(function(u) { return u !== ''; }).length; },
-      invalid: function() { return items.some(function(u) { var t = String(u || '').trim(); return t !== '' && !looksLikeSource(t); }); },
+      count: function() { sync(); return items.filter(function(item) { return item.kind === 'linein' ? !!item.input_id : !!String(item.address || '').trim(); }).length; },
+      invalid: function() { sync(); return items.some(function(item) { return item.kind === 'linein' ? (!item.input_id || !LINEIN_ENDPOINTS.some(function(source) { return String(source.id) === String(item.input_id); })) : (!!String(item.address || '').trim() && !looksLikeSource(item.address)); }); },
     };
   }
 
@@ -5959,10 +6648,10 @@ MULTICAST_RTP_FORM_SCRIPT = r"""<script>
     var mode = getStandbyMode();
     if (mode === 'rebroadcast') {
       if (standbyList && standbyList.count() === 0) errors.push('Add at least one background audio source.');
-      if (standbyList && standbyList.invalid()) errors.push('Sources must be http(s):// or rtp:// URLs.');
+      if (standbyList && standbyList.invalid()) errors.push('Choose a valid Network or Line-in source.');
       if (standbyMsgAction && standbyMsgAction.value === 'emergency') {
         if (emergencyList && emergencyList.count() === 0) errors.push('Add at least one emergency stream.');
-        if (emergencyList && emergencyList.invalid()) errors.push('Emergency streams must be http(s):// or rtp:// URLs.');
+        if (emergencyList && emergencyList.invalid()) errors.push('Choose a valid Network or Line-in emergency source.');
       }
     }
     multicastAddress.setCustomValidity(errors.some(function(e) { return e.indexOf('multicast') >= 0; }) ? 'Enter a multicast address.' : '');
@@ -6002,10 +6691,11 @@ MULTICAST_RTP_FORM_CSS = """<style>
 .standby-block{display:none;grid-template-columns:1fr;gap:10px;border:1px solid #e6e8eb;border-radius:6px;padding:12px;margin-top:4px}
 .standby-block.show{display:grid}
 .stream-list{display:grid;gap:8px}
-.stream-row{display:flex;align-items:center;gap:6px}
+.stream-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .stream-row .drag-handle{cursor:grab;color:#9aa0a6;font-size:15px;line-height:1;user-select:none;padding:0 2px}
 .stream-row.dragging{opacity:.5}
-.stream-url{flex:1 1 auto;min-width:0}
+.stream-url{flex:1 1 160px;width:auto;min-width:130px}
+.source-kind{flex:0 0 105px;width:105px}.source-linein,.source-fallback{flex:1 1 150px;width:auto;min-width:130px}.source-silence{flex:1 1 170px;width:165px;min-width:130px}
 .icon-btn{background:transparent;border:0;padding:2px 4px;margin:0;color:#5f6368;cursor:pointer;font-size:14px;line-height:1;border-radius:0;box-shadow:none}
 .icon-btn:hover{color:var(--ops-accent)}
 .icon-btn.trash{color:#C62828}
@@ -6072,6 +6762,14 @@ def multicast_rtp_endpoint_streaming(row_id):
         mod = loaded_modules.get(MULTICAST_RTP_MODULE)
     if mod is None or not hasattr(mod, "endpoint_streaming"):
         return False
+
+
+def multicast_rtp_opposite_pairs(direction):
+    opposite = "input" if str(direction).lower() == "output" else "output"
+    try:
+        return [[str(row.get("address") or ""), int(row.get("port") or 0)] for row in multicast_rtp_rows() if str(row.get("direction") or "output").lower() == opposite]
+    except Exception:
+        return []
     try:
         return bool(mod.endpoint_streaming(row_id))
     except Exception:
@@ -6081,6 +6779,7 @@ def multicast_rtp_endpoint_streaming(row_id):
 def multicast_rtp_form_html(values, error, submit_label, stream_active=False):
     error_html = f'<div class="error">{h(error)}</div>' if error else ""
     show_docs = multicast_rtp_show_online_docs()
+    linein_endpoints = sound_card_input_sources()
     selected_codec = str(values.get("codec") or "PCMU").strip().upper()
     selected_payload_type = multicast_rtp_clean_payload_type(values.get("payload_type"), selected_codec)
     payload_type_readonly = " readonly" if selected_codec in MULTICAST_RTP_STATIC_PAYLOAD_TYPES else ""
@@ -6130,6 +6829,7 @@ def multicast_rtp_form_html(values, error, submit_label, stream_active=False):
     amp_page_options = multicast_rtp_gain_options(multicast_rtp_clean_gain(values.get("amp_page"), MULTICAST_RTP_AMP_DEFAULTS["amp_page"]))
     amp_bell_options = multicast_rtp_gain_options(multicast_rtp_clean_gain(values.get("amp_bell"), MULTICAST_RTP_AMP_DEFAULTS["amp_bell"]))
     amp_message_options = multicast_rtp_gain_options(multicast_rtp_clean_gain(values.get("amp_message"), MULTICAST_RTP_AMP_DEFAULTS["amp_message"]))
+    amp_linein_broadcast_options = multicast_rtp_gain_options(multicast_rtp_clean_gain(values.get("amp_linein_broadcast"), MULTICAST_RTP_LINEIN_AMP_DEFAULT))
     mute_priority = str(values.get("mute_priority") or "High").strip().title()
     if mute_priority not in VALID_MESSAGE_PRIORITIES:
         mute_priority = "High"
@@ -6160,6 +6860,7 @@ def multicast_rtp_form_html(values, error, submit_label, stream_active=False):
         "<script>\n"
         f"const STANDBY_PLACEHOLDER = {json.dumps(MULTICAST_RTP_STANDBY_SOURCE_PLACEHOLDER)};\n"
         f"const STANDBY_MAX_SOURCES = {MULTICAST_RTP_MAX_STANDBY_SOURCES};\n"
+        f"const LINEIN_ENDPOINTS = {json.dumps(linein_endpoints)};\n"
         f"const STANDBY_PORT_CONFLICTS = {json.dumps(conflicts)};\n"
         f"const MC_MIN_MS = {MULTICAST_RTP_MIN_PACKET_MS};\n"
         f"const MC_MAX_MS = {MULTICAST_RTP_MAX_PACKET_MS};\n"
@@ -6171,6 +6872,7 @@ def multicast_rtp_form_html(values, error, submit_label, stream_active=False):
         f"const MC_ORIGINAL_PACKET_MS = {json.dumps(multicast_rtp_clean_packet_ms(values.get('packet_ms') or MULTICAST_RTP_DEFAULT_PACKET_MS))};\n"
         f"const MC_STREAM_ACTIVE = {json.dumps(bool(stream_active))};\n"
         f"const MC_SHOW_DOCS = {json.dumps(bool(show_docs))};\n"
+        f"const MC_OPPOSITE_PAIRS = {json.dumps(multicast_rtp_opposite_pairs('output'))};\n"
         "</script>"
     )
     body = f"""{MULTICAST_RTP_FORM_CSS}{error_html}<form method="post" class="grid form-surface" id="multicastRtpForm">
@@ -6201,6 +6903,7 @@ def multicast_rtp_form_html(values, error, submit_label, stream_active=False):
     <div class="amp-row"><span class="amp-label">Amplify audio on page</span><select class="control short-control" name="amp_page">{amp_page_options}</select></div>
     <div class="amp-row"><span class="amp-label">Amplify audio on bell</span><select class="control short-control" name="amp_bell">{amp_bell_options}</select></div>
     <div class="amp-row"><span class="amp-label">Amplify audio on message</span><select class="control short-control" name="amp_message">{amp_message_options}</select></div>
+    <div class="amp-row"><span class="amp-label">Amplify audio on line-in (Sound cards &amp; RTP input)</span><select class="control short-control" name="amp_linein_broadcast">{amp_linein_broadcast_options}</select></div>
   </div>
   <div class="amp-mute-line">
     <label class="amp-check"><input type="checkbox" name="mute_priority_enabled" id="mutePriorityEnabled" value="1"{mute_priority_checked}> Mute audio during broadcast of a message</label>
@@ -6215,13 +6918,42 @@ def multicast_rtp_form_html(values, error, submit_label, stream_active=False):
 <div class="error" id="multicastClientError" style="display:none"></div>
 <button class="button" id="saveMulticastRtp" type="submit">{h(submit_label)}</button>
 </form>"""
-    return body + js_config + MULTICAST_RTP_FORM_SCRIPT
+    loop_warning = '''<script>(function(){var form=document.getElementById('multicastRtpForm');form.addEventListener('submit',function(e){if(form.dataset.loopConfirmed==='1')return;var address=document.getElementById('multicastAddress').value.trim(),port=Number(document.getElementById('multicastPort').value);if(MC_OPPOSITE_PAIRS.some(function(pair){return pair[0]===address&&Number(pair[1])===port;})){if(!window.confirm('WARNING: An input multicast RTP stream already exists with this address and port. Creating may cause an infinite loop or cause unexpected results. Continue?')){e.preventDefault();e.stopImmediatePropagation();}else form.dataset.loopConfirmed='1';}},true);})();</script>'''
+    return body + js_config + MULTICAST_RTP_FORM_SCRIPT + loop_warning
+
+
+def multicast_rtp_input_form_html(values, error, submit_label):
+    groups = sip_fetch_groups()
+    selected = {str(item) for item in values.get("recipients", [])}
+    group_items = "".join(
+        f'<label class="md-checkbox-container"><input type="checkbox" name="recipients" value="{h(group.get("id"))}"'
+        f'{" checked" if str(group.get("id")) in selected else ""}><span class="md-checkmark"></span>'
+        f'<span class="md-checkbox-text">{h("All Recipients" if str(group.get("id")) == "0" else str(group.get("id")) + " - " + str(group.get("name") or ""))}</span></label>'
+        for group in groups
+    )
+    try:
+        source_ips = ", ".join(multicast_rtp_clean_source_ips(values.get("source_ips")))
+    except ValueError:
+        source_ips = ", ".join(values.get("source_ips") or []) if isinstance(values.get("source_ips"), (list, tuple)) else str(values.get("source_ips") or "")
+    error_html = f'<div class="error">{h(error)}</div>' if error else ""
+    opposite_pairs = json.dumps(multicast_rtp_opposite_pairs("input"))
+    return f'''{error_html}<form method="post" class="grid form-surface" id="multicastRtpInputForm">
+<div class="row"><label>Name</label><input class="control" name="name" value="{h(values.get("name"))}" required></div>
+<div class="row"><label>Multicast Address</label><input class="control" name="address" value="{h(values.get("address"))}" required></div>
+<div class="row"><label>Port</label><input class="control short-control" type="number" name="port" value="{h(values.get("port"))}" min="2" max="65534" step="2" required></div>
+<div class="row"><label>Source IP Restriction</label><input class="control" name="source_ips" value="{h(source_ips)}" placeholder="Add IP addresses to restrict to certain sources"><span class="meta">Separate multiple IP addresses with commas. If empty, any source may transmit.</span></div>
+<div class="row recipient-row"><label>Recipients</label><details class="dropdown-checklist multi-select"><summary id="rtpRecipientsSummary">Select recipients</summary><div class="dropdown-panel">{group_items or '<span>No groups configured.</span>'}</div></details></div>
+<div class="row"><label>Broadcast name</label><input class="control" name="broadcast_name" maxlength="255" value="{h(values.get("broadcast_name"))}"></div>
+<div class="row"><label>Time limit (seconds)</label><input class="control short-control" type="number" name="maximum_duration" min="0" step="1" value="{h(values.get("maximum_duration") or 0)}"><span class="meta">Use 0 for no limit.</span></div>
+<button class="button" type="submit">{h(submit_label)}</button>
+</form><script>(function(){{var form=document.getElementById('multicastRtpInputForm'),details=document.querySelector('.recipient-row details'),summary=document.getElementById('rtpRecipientsSummary'),pairs={opposite_pairs};function sync(){{var names=Array.from(details.querySelectorAll('input:checked')).map(function(box){{return box.closest('label').querySelector('.md-checkbox-text').textContent.trim();}});summary.textContent=names.length?names.join(', '):'Select recipients';}}details.addEventListener('change',sync);sync();form.addEventListener('submit',function(e){{if(form.dataset.loopConfirmed==='1')return;var address=form.elements.address.value.trim(),port=Number(form.elements.port.value);if(pairs.some(function(pair){{return pair[0]===address&&Number(pair[1])===port;}})){{if(!window.confirm('WARNING: An output multicast RTP stream already exists with this address and port. Creating may cause an infinite loop or cause unexpected results. Continue?')){{e.preventDefault();}}else form.dataset.loopConfirmed='1';}}}});}})();</script>'''
 
 
 class BuiltinMulticastRTPWeb:
     def forms(self):
         return {
-            "stream": {"label": MULTICAST_RTP_NAME, "description": MULTICAST_RTP_DESCRIPTION},
+            "stream": {"label": "Broadcast", "description": "Send a plain old multicast RTP stream for broadcasts. The vast majority of SME VoIP phones and speakers can subscribe to and accept these."},
+            "input": {"label": "Receive", "description": "Rebroadcast audio from other devices or systems to Open Paging Server endpoints"},
         }
 
     def render_form(self, form_type, request, conn_factory, page, user):
@@ -6229,34 +6961,49 @@ class BuiltinMulticastRTPWeb:
         if form_type not in self.forms():
             return page("Endpoint Form", "<h1>Endpoint form not found</h1>", "endpoints", user, status=404)
         error = ""
-        values = multicast_rtp_form_values(request.form if request.method == "POST" else None)
+        is_input = form_type == "input"
+        values = ({
+            "name": request.form.get("name", "") if request.method == "POST" else "",
+            "address": request.form.get("address", "") if request.method == "POST" else "",
+            "port": request.form.get("port", "") if request.method == "POST" else "",
+            "source_ips": request.form.get("source_ips", "") if request.method == "POST" else "",
+            "recipients": request.form.getlist("recipients") if request.method == "POST" else [],
+            "broadcast_name": request.form.get("broadcast_name", "") if request.method == "POST" else "",
+            "maximum_duration": request.form.get("maximum_duration", "0") if request.method == "POST" else "0",
+        } if is_input else multicast_rtp_form_values(request.form if request.method == "POST" else None))
         if request.method == "POST":
             try:
-                clean = multicast_rtp_clean_values(values)
+                clean = multicast_rtp_clean_input_values(values) if is_input else multicast_rtp_clean_values(values)
                 duplicate = sip_query_all(
-                    f"SELECT id FROM `{MULTICAST_RTP_TABLE}` WHERE address=%s AND port=%s LIMIT 1",
-                    (clean["address"], clean["port"]),
+                    f"SELECT id FROM `{MULTICAST_RTP_TABLE}` WHERE direction=%s AND address=%s AND port=%s LIMIT 1",
+                    (clean["direction"], clean["address"], clean["port"]),
                 )
                 if duplicate:
                     raise ValueError("That multicast address and port already exists.")
-                sip_execute(
-                    f"INSERT INTO `{MULTICAST_RTP_TABLE}` (`name`, `address`, `port`, `codec`, `payload_type`, `packet_ms`, `standby_mode`, `standby_sources`, `standby_msg_action`, `standby_msg_priority`, `emergency_sources`, `amp_master`, `amp_page`, `amp_bell`, `amp_message`, `mute_priority_enabled`, `mute_priority`) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                    (clean["name"], clean["address"], clean["port"], clean["codec"], clean["payload_type"], clean["packet_ms"], clean["standby_mode"], clean["standby_sources"], clean["standby_msg_action"], clean["standby_msg_priority"], clean["emergency_sources"], clean["amp_master"], clean["amp_page"], clean["amp_bell"], clean["amp_message"], clean["mute_priority_enabled"], clean["mute_priority"]),
-                )
+                if is_input:
+                    sip_execute(f"INSERT INTO `{MULTICAST_RTP_TABLE}` (`name`,`direction`,`address`,`port`,`source_ips`,`recipients`,`broadcast_name`,`maximum_duration`) VALUES (%s,'input',%s,%s,%s,%s,%s,%s)", (clean["name"], clean["address"], clean["port"], clean["source_ips"], clean["recipients"], clean["broadcast_name"], clean["maximum_duration"]))
+                else:
+                    sip_execute(
+                    f"INSERT INTO `{MULTICAST_RTP_TABLE}` (`name`, `address`, `port`, `codec`, `payload_type`, `packet_ms`, `standby_mode`, `standby_sources`, `standby_msg_action`, `standby_msg_priority`, `emergency_sources`, `amp_master`, `amp_page`, `amp_bell`, `amp_message`, `amp_linein_broadcast`, `mute_priority_enabled`, `mute_priority`) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    (clean["name"], clean["address"], clean["port"], clean["codec"], clean["payload_type"], clean["packet_ms"], clean["standby_mode"], clean["standby_sources"], clean["standby_msg_action"], clean["standby_msg_priority"], clean["emergency_sources"], clean["amp_master"], clean["amp_page"], clean["amp_bell"], clean["amp_message"], clean["amp_linein_broadcast"], clean["mute_priority_enabled"], clean["mute_priority"]),
+                    )
                 multicast_rtp_notify_config_changed()
                 return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
             except ValueError as exc:
                 error = str(exc)
-        body = multicast_rtp_form_html(values, error, "Add Multicast RTP")
+        body = multicast_rtp_input_form_html(values, error, "Add Multicast RTP Input") if is_input else multicast_rtp_form_html(values, error, "Add Multicast RTP")
         return page(MULTICAST_RTP_NAME, sip_form_frame(body), "endpoints", user)
 
     def render_action(self, action, endpoint_id, request, conn_factory, page, user):
         ensure_multicast_rtp_schema()
         kind, _, row_id = str(endpoint_id or "").partition("-")
-        if action not in {"edit", "delete"} or kind != "stream" or not row_id.isdigit():
+        if action not in {"edit", "delete"} or kind not in {"stream", "input"} or not row_id.isdigit():
             return page("Endpoint Action", "<h1>Invalid endpoint action</h1>", "endpoints", user, status=400)
         row = multicast_rtp_row(row_id)
         if not row:
+            return page("Endpoint Action", "<h1>Endpoint not found</h1>", "endpoints", user, status=404)
+        is_input = str(row.get("direction") or "output").lower() == "input"
+        if (kind == "input") != is_input:
             return page("Endpoint Action", "<h1>Endpoint not found</h1>", "endpoints", user, status=404)
         error = ""
         if request.method == "POST":
@@ -6264,19 +7011,25 @@ class BuiltinMulticastRTPWeb:
                 sip_execute(f"DELETE FROM `{MULTICAST_RTP_TABLE}` WHERE id=%s", (row_id,))
                 multicast_rtp_notify_config_changed()
                 return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
-            values = multicast_rtp_form_values(request.form, row)
+            values = ({"name": request.form.get("name", ""), "address": request.form.get("address", ""),
+                "port": request.form.get("port", ""), "source_ips": request.form.get("source_ips", ""),
+                "recipients": request.form.getlist("recipients"), "broadcast_name": request.form.get("broadcast_name", ""),
+                "maximum_duration": request.form.get("maximum_duration", "0")} if is_input else multicast_rtp_form_values(request.form, row))
             try:
-                clean = multicast_rtp_clean_values(values)
+                clean = multicast_rtp_clean_input_values(values) if is_input else multicast_rtp_clean_values(values)
                 duplicate = sip_query_all(
-                    f"SELECT id FROM `{MULTICAST_RTP_TABLE}` WHERE address=%s AND port=%s AND id<>%s LIMIT 1",
-                    (clean["address"], clean["port"], row_id),
+                    f"SELECT id FROM `{MULTICAST_RTP_TABLE}` WHERE direction=%s AND address=%s AND port=%s AND id<>%s LIMIT 1",
+                    (clean["direction"], clean["address"], clean["port"], row_id),
                 )
                 if duplicate:
                     raise ValueError("That multicast address and port already exists.")
-                sip_execute(
-                    f"UPDATE `{MULTICAST_RTP_TABLE}` SET `name`=%s, `address`=%s, `port`=%s, `codec`=%s, `payload_type`=%s, `packet_ms`=%s, `standby_mode`=%s, `standby_sources`=%s, `standby_msg_action`=%s, `standby_msg_priority`=%s, `emergency_sources`=%s, `amp_master`=%s, `amp_page`=%s, `amp_bell`=%s, `amp_message`=%s, `mute_priority_enabled`=%s, `mute_priority`=%s WHERE id=%s",
-                    (clean["name"], clean["address"], clean["port"], clean["codec"], clean["payload_type"], clean["packet_ms"], clean["standby_mode"], clean["standby_sources"], clean["standby_msg_action"], clean["standby_msg_priority"], clean["emergency_sources"], clean["amp_master"], clean["amp_page"], clean["amp_bell"], clean["amp_message"], clean["mute_priority_enabled"], clean["mute_priority"], row_id),
-                )
+                if is_input:
+                    sip_execute(f"UPDATE `{MULTICAST_RTP_TABLE}` SET `name`=%s,`address`=%s,`port`=%s,`source_ips`=%s,`recipients`=%s,`broadcast_name`=%s,`maximum_duration`=%s WHERE id=%s", (clean["name"], clean["address"], clean["port"], clean["source_ips"], clean["recipients"], clean["broadcast_name"], clean["maximum_duration"], row_id))
+                else:
+                    sip_execute(
+                    f"UPDATE `{MULTICAST_RTP_TABLE}` SET `name`=%s, `address`=%s, `port`=%s, `codec`=%s, `payload_type`=%s, `packet_ms`=%s, `standby_mode`=%s, `standby_sources`=%s, `standby_msg_action`=%s, `standby_msg_priority`=%s, `emergency_sources`=%s, `amp_master`=%s, `amp_page`=%s, `amp_bell`=%s, `amp_message`=%s, `amp_linein_broadcast`=%s, `mute_priority_enabled`=%s, `mute_priority`=%s WHERE id=%s",
+                    (clean["name"], clean["address"], clean["port"], clean["codec"], clean["payload_type"], clean["packet_ms"], clean["standby_mode"], clean["standby_sources"], clean["standby_msg_action"], clean["standby_msg_priority"], clean["emergency_sources"], clean["amp_master"], clean["amp_page"], clean["amp_bell"], clean["amp_message"], clean["amp_linein_broadcast"], clean["mute_priority_enabled"], clean["mute_priority"], row_id),
+                    )
                 multicast_rtp_notify_config_changed()
                 return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
             except ValueError as exc:
@@ -6288,7 +7041,14 @@ class BuiltinMulticastRTPWeb:
 <p class="meta">Delete {h(row.get("name") or endpoint_id)}?</p>
 <button class="danger" type="submit">Delete Endpoint</button></form>"""
         else:
-            body = multicast_rtp_form_html(multicast_rtp_form_values(None, row), error, "Save Multicast RTP", stream_active=multicast_rtp_endpoint_streaming(row_id))
+            if is_input:
+                try: recipients = json.loads(row.get("recipients") or "[]")
+                except Exception: recipients = []
+                try: source_ips = json.loads(row.get("source_ips") or "[]")
+                except Exception: source_ips = []
+                body = multicast_rtp_input_form_html({**row, "recipients": recipients, "source_ips": source_ips}, error, "Save Multicast RTP Input")
+            else:
+                body = multicast_rtp_form_html(multicast_rtp_form_values(None, row), error, "Save Multicast RTP", stream_active=multicast_rtp_endpoint_streaming(row_id))
         return page("Endpoint Action", sip_form_frame(body), "endpoints", user)
 
     def render_settings(self, request, conn_factory, page, user):
@@ -6447,15 +7207,16 @@ class MulticastRTPSender:
 
 
 class MulticastRTPSource:
-    def __init__(self, priority="Normal", klass="message", instant_ready=False):
+    def __init__(self, priority="Normal", klass="message", instant_ready=False, linein_gain="0"):
         self.lock = threading.Lock()
         self.partial_frame = bytearray()
         self.closed = False
         self.preroll_frames = 0
         self.ready_sent = False
         self.priority = priority if priority in VALID_MESSAGE_PRIORITIES else "Normal"
-        self.klass = klass if klass in ("message", "page", "bell") else "message"
+        self.klass = klass if klass in ("message", "page", "bell", "linein") else "message"
         self.instant_ready = bool(instant_ready)
+        self.linein_gain = multicast_rtp_clean_gain(linein_gain, "0")
         self.had_audio = False
 
     def receive_audio(self, chunk):
@@ -6487,6 +7248,8 @@ class MulticastRTPSource:
                 self.had_audio = True
                 if discard:
                     return None, False
+                if self.linein_gain != "0":
+                    frame = apply_gain_endpoint_pcm_frame(frame, self.linein_gain)
                 return frame, False
             if self.closed and self.partial_frame:
                 frame = bytes(self.partial_frame).ljust(MULTICAST_RTP_FRAME_SIZE, b"\x00")
@@ -6494,6 +7257,8 @@ class MulticastRTPSource:
                 self.had_audio = True
                 if discard:
                     return None, True
+                if self.linein_gain != "0":
+                    frame = apply_gain_endpoint_pcm_frame(frame, self.linein_gain)
                 return frame, True
             return None, self.closed and not self.partial_frame
 
@@ -6535,6 +7300,11 @@ MULTICAST_RTP_PT_TO_CODEC = {
 class StandbyReaderBase:
     def __init__(self, url):
         self.url = url
+        # A configured RTP packet may contain as much as 200 ms of audio
+        # (10 canonical 20 ms frames).  A five-frame deque discarded the
+        # second half of those packets, producing a very regular 5 Hz
+        # audio/silence cycle on both sound-card and multicast background
+        # outputs.  Keep the full bounded standby window instead.
         self.frames = deque(maxlen=STANDBY_BUFFER_FRAMES)
         self.lock = threading.Lock()
         self.last_frame_ts = 0.0
@@ -6578,6 +7348,99 @@ class StandbyReaderBase:
 
     def stop(self):
         self.stop_event.set()
+
+
+class StandbyLineInReader:
+    def __init__(self, source):
+        self.endpoint_id = str(source.get("input_id") or "").strip()
+        self.device_id = str(source.get("device_id") or "").strip()
+        if not self.device_id and self.endpoint_id.isdigit():
+            input_row = sound_card_row(self.endpoint_id)
+            if input_row and str(input_row.get("direction") or "output").strip().lower() == "input":
+                self.device_id = str(sound_card_input_config(input_row).get("device_id") or "").strip()
+        self.shared_endpoint_id = ""
+        self.fallback = str(source.get("fallback") or "unplugged").strip().lower()
+        self.silence_seconds = max(1, int(source.get("silence_seconds") or 30))
+        self.last_sequence = 0
+        self.last_audio_ts = time.monotonic()
+        self.latest_sequence = None
+        self.latest_frame = None
+        self.last_frame_ts = 0.0
+        self.capture = None
+
+    def start(self):
+        if self.device_id:
+            self.capture = sound_card_input_capture_acquire(self.device_id)
+            self.shared_endpoint_id = self.capture.frame_key
+
+    def healthy(self):
+        if self.capture is not None:
+            sequence, frame, frame_ts = self.capture.read_frame(self.last_sequence, timeout=0)
+            if sequence is not None:
+                self.latest_sequence = sequence
+                self.latest_frame = frame
+            self.last_frame_ts = frame_ts
+            if frame:
+                samples = struct.unpack("<1920h", frame)
+                if sum(abs(sample) for sample in samples) / len(samples) > 180:
+                    self.last_audio_ts = time.monotonic()
+            if frame_ts > 0 and time.monotonic() - frame_ts < STANDBY_HEALTHY_WINDOW:
+                return self.fallback != "silence" or time.monotonic() - self.last_audio_ts < self.silence_seconds
+            return False
+        if self.shared_endpoint_id:
+            sequence, frame, frame_ts = sound_card_input_frame_state(self.shared_endpoint_id, self.last_sequence)
+            if frame_ts > 0 and time.monotonic() - frame_ts < STANDBY_HEALTHY_WINDOW:
+                if sequence is not None:
+                    self.latest_sequence = sequence
+                    self.latest_frame = frame
+                self.last_frame_ts = frame_ts
+                if frame:
+                    samples = struct.unpack("<1920h", frame)
+                    if sum(abs(sample) for sample in samples) / len(samples) > 180:
+                        self.last_audio_ts = time.monotonic()
+                return self.fallback != "silence" or time.monotonic() - self.last_audio_ts < self.silence_seconds
+            return False
+        if self.device_id:
+            with self.lock:
+                frame_ts = self.last_frame_ts
+            if frame_ts <= 0 or time.monotonic() - frame_ts >= STANDBY_HEALTHY_WINDOW:
+                return False
+            return self.fallback != "silence" or time.monotonic() - self.last_audio_ts < self.silence_seconds
+        sequence, frame, frame_ts = sound_card_input_frame_state(self.endpoint_id, self.last_sequence)
+        self.latest_sequence = sequence
+        self.latest_frame = frame
+        self.last_frame_ts = frame_ts
+        if frame_ts <= 0 or time.monotonic() - frame_ts >= STANDBY_HEALTHY_WINDOW:
+            return False
+        if sequence is not None and frame:
+            samples = struct.unpack("<1920h", frame)
+            if sum(abs(sample) for sample in samples) / len(samples) > 180:
+                self.last_audio_ts = time.monotonic()
+        return self.fallback != "silence" or time.monotonic() - self.last_audio_ts < self.silence_seconds
+
+    def read_frame(self):
+        if self.capture is not None:
+            if self.latest_sequence is not None and self.latest_frame:
+                self.last_sequence = self.latest_sequence
+                return self.latest_frame
+            return MULTICAST_RTP_SILENCE_FRAME
+        if self.shared_endpoint_id:
+            if self.latest_sequence is not None and self.latest_frame:
+                self.last_sequence = self.latest_sequence
+                return self.latest_frame
+            return MULTICAST_RTP_SILENCE_FRAME
+        if self.device_id:
+            with self.lock:
+                return self.frames.popleft() if self.frames else None
+        if self.latest_sequence is not None and self.latest_frame:
+            self.last_sequence = self.latest_sequence
+            return self.latest_frame
+        return MULTICAST_RTP_SILENCE_FRAME
+
+    def stop(self):
+        if self.capture is not None:
+            sound_card_input_capture_release(self.capture)
+            self.capture = None
 
 
 class StandbyHttpReader(StandbyReaderBase):
@@ -6716,6 +7579,8 @@ class StandbyRtpReader(StandbyReaderBase):
 
 
 def make_standby_reader(url):
+    if isinstance(url, dict) and str(url.get("kind") or "network").strip().lower() == "linein":
+        return StandbyLineInReader(url)
     parsed = multicast_rtp_parse_source(url)
     if parsed["kind"] == "http":
         return StandbyHttpReader(url)
@@ -6736,8 +7601,24 @@ def standby_lenient_sources(value):
             except (ValueError, TypeError):
                 raw = text.splitlines()
     for item in raw:
+        if isinstance(item, dict) and str(item.get("kind") or "network").strip().lower() == "linein":
+            input_id = str(item.get("input_id") or "").strip()
+            device_id = str(item.get("device_id") or "").strip()
+            if not input_id or (not input_id.isdigit() and not device_id):
+                continue
+            fallback = str(item.get("fallback") or "unplugged").strip().lower()
+            if fallback not in {"unplugged", "silence"}:
+                fallback = "unplugged"
+            try:
+                silence_seconds = max(1, min(86400, int(item.get("silence_seconds", 30))))
+            except (TypeError, ValueError):
+                silence_seconds = 30
+            urls.append({"kind": "linein", "input_id": input_id, "device_id": device_id, "fallback": fallback, "silence_seconds": silence_seconds})
+            if len(urls) >= MULTICAST_RTP_MAX_STANDBY_SOURCES:
+                break
+            continue
         if isinstance(item, dict):
-            item = item.get("url")
+            item = item.get("address", item.get("url"))
         candidate = str(item or "").strip()
         if not candidate:
             continue
@@ -6781,6 +7662,7 @@ def standby_params(row):
             "page": multicast_rtp_clean_gain(row.get("amp_page"), MULTICAST_RTP_AMP_DEFAULTS["amp_page"]),
             "bell": multicast_rtp_clean_gain(row.get("amp_bell"), MULTICAST_RTP_AMP_DEFAULTS["amp_bell"]),
             "message": multicast_rtp_clean_gain(row.get("amp_message"), MULTICAST_RTP_AMP_DEFAULTS["amp_message"]),
+            "linein": multicast_rtp_clean_gain(row.get("amp_linein_broadcast"), MULTICAST_RTP_LINEIN_AMP_DEFAULT),
         },
         "mute_priority_enabled": str(row.get("mute_priority_enabled") or "0").strip() in ("1", "on", "true", "yes", "True"),
         "mute_priority": mute_priority,
@@ -6811,7 +7693,7 @@ def standby_config_key(row):
         params["priority"],
         tuple(params["sources"]),
         tuple(params["emergency"]),
-        amp["master"], amp["page"], amp["bell"], amp["message"],
+        amp["master"], amp["page"], amp["bell"], amp["message"], amp["linein"],
         params["mute_priority_enabled"], params["mute_priority"],
     )
 
@@ -6833,7 +7715,8 @@ class StandbySourceChain:
         for reader in self.readers:
             if reader.healthy():
                 frame = reader.read_frame()
-                return frame if frame is not None else MULTICAST_RTP_SILENCE_FRAME
+                pcm = coerce_endpoint_pcm_audio(frame)
+                return pcm[:MULTICAST_RTP_FRAME_SIZE] if pcm else MULTICAST_RTP_SILENCE_FRAME
         return MULTICAST_RTP_SILENCE_FRAME
 
     def stop(self):
@@ -6855,6 +7738,7 @@ class StandbyEngine:
             "page": self.amp.get("page", "-10"),
             "bell": self.amp.get("bell", "0"),
             "message": self.amp.get("message", "mute"),
+            "linein": self.amp.get("linein", MULTICAST_RTP_LINEIN_AMP_DEFAULT),
         }
         self.mute_priority_enabled = bool(params.get("mute_priority_enabled"))
         self.mute_priority = params.get("mute_priority", "High")
@@ -6867,7 +7751,7 @@ class StandbyEngine:
 
     def amp_for_class(self, klass):
         """Return the gain spec ('mute' or int-string) that applies to the
-        background while a broadcast of ``klass`` (page/bell/message) is active.
+        background while a broadcast of ``klass`` (page/linein/bell/message) is active.
         Falls back to the master gain for unknown classes."""
         return self.amp.get(klass, self.amp.get("master", "0"))
 
@@ -6883,6 +7767,7 @@ class StandbyEngine:
             "page": amp.get("page", "-10"),
             "bell": amp.get("bell", "0"),
             "message": amp.get("message", "mute"),
+            "linein": amp.get("linein", MULTICAST_RTP_LINEIN_AMP_DEFAULT),
         }
         self.msg_action = params.get("action", "keep")
         self.msg_priority = params.get("priority", "High")
@@ -7009,8 +7894,8 @@ class MulticastRTPEndpointChannel:
         if old is not None:
             old.stop()
 
-    def attach_source(self, stream_id, priority="Normal", klass="message"):
-        source = MulticastRTPSource(priority=priority, klass=klass, instant_ready=self.persistent)
+    def attach_source(self, stream_id, priority="Normal", klass="message", linein_gain="0"):
+        source = MulticastRTPSource(priority=priority, klass=klass, instant_ready=self.persistent, linein_gain=linein_gain)
         with self.lock:
             if self.closing:
                 return None
@@ -7020,6 +7905,21 @@ class MulticastRTPEndpointChannel:
         if previous is not None:
             previous.close()
         return source
+
+    def detach_source(self, stream_id):
+        with self.lock:
+            source = self.sources.pop(stream_id, None)
+        if source is not None:
+            source.close()
+
+    def receive_audio(self, stream_id, chunk):
+        pcm = coerce_endpoint_pcm_audio(chunk)
+        if not pcm:
+            return
+        with self.lock:
+            source = self.sources.get(stream_id)
+        if source is not None:
+            source.receive_audio(pcm)
 
     def register_broadcast(self, broadcast_id, priority, klass, metadata):
         """Record a broadcast that targets this endpoint so its standby action
@@ -7176,7 +8076,7 @@ class MulticastRTPEndpointChannel:
         message_mix = mix_endpoint_pcm_frames(message_frames)
         if background_out == MULTICAST_RTP_SILENCE_FRAME:
             return message_mix
-        return mix_endpoint_pcm_frames([background_out, message_mix])
+        return mix_endpoint_pcm_background_with_foreground(background_out, message_mix)
 
     def run(self):
         next_send = time.monotonic()
@@ -7336,11 +8236,275 @@ class MulticastRTPStreamState:
             source.close()
 
 
+IGMP_MEMBERSHIP_REPORT_INTERVAL = 60.0
+
+
+def igmp_checksum(payload):
+    data = bytes(payload or b"")
+    if len(data) % 2:
+        data += b"\x00"
+    total = 0
+    for offset in range(0, len(data), 2):
+        total += (data[offset] << 8) | data[offset + 1]
+        total = (total & 0xffff) + (total >> 16)
+    return (~total) & 0xffff
+
+
+class MulticastIGMPReporter:
+    """Best-effort explicit IGMPv2 reports in addition to kernel membership.
+
+    Linux already reports joins, answers querier requests, and sends a leave
+    when IP_DROP_MEMBERSHIP is used.  This reporter also sends periodic
+    unsolicited reports for switches whose multicast tables age aggressively.
+    Raw sockets may be unavailable in restricted containers; in that case the
+    kernel membership remains active and the failure is logged once.
+    """
+    def __init__(self, group, endpoint_id):
+        self.group = str(group)
+        self.endpoint_id = str(endpoint_id or "")
+        self.stop_event = threading.Event()
+        self.sock = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def _open(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_IGMP)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        if hasattr(socket, "IP_OPTIONS"):
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_OPTIONS, b"\x94\x04\x00\x00")  # Router Alert
+            except OSError:
+                pass
+        interface = default_ipv4_multicast_interface()
+        if interface:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(interface))
+        return sock
+
+    def _send(self, message_type, destination):
+        group_bytes = socket.inet_aton(self.group)
+        header = struct.pack("!BBH4s", message_type, 0, 0, group_bytes)
+        packet = struct.pack("!BBH4s", message_type, 0, igmp_checksum(header), group_bytes)
+        self.sock.sendto(packet, (destination, 0))
+
+    def _run(self):
+        try:
+            self.sock = self._open()
+            while not self.stop_event.is_set():
+                self._send(0x16, self.group)  # IGMPv2 Membership Report
+                if self.stop_event.wait(IGMP_MEMBERSHIP_REPORT_INTERVAL):
+                    break
+        except (OSError, PermissionError) as exc:
+            log(f"multicast rtp input explicit IGMP unavailable endpoint={self.endpoint_id} group={self.group}: {exc}")
+        finally:
+            if self.stop_event.is_set() and self.sock is not None:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                self.sock = None
+
+    def stop(self):
+        self.stop_event.set()
+        sock = self.sock
+        if sock is not None:
+            try:
+                self._send(0x17, "224.0.0.2")  # IGMPv2 Leave Group
+                log(f"multicast rtp input IGMP leave endpoint={self.endpoint_id} group={self.group}")
+            except OSError as exc:
+                log(f"multicast rtp input IGMP leave failed endpoint={self.endpoint_id} group={self.group}: {exc}")
+            try:
+                sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+
+class MulticastRTPInputWorker:
+    """Receive one multicast RTP source and expose it as a line-in page."""
+    def __init__(self, row):
+        self.row = dict(row)
+        self.stop_event = threading.Event()
+        self.sessions = {}
+        self.decoder_state = None
+        self.codec = None
+        self.codec_hint = self._configured_codec_hint()
+        self.pcm_buffer = bytearray()
+        self.last_packet = 0.0
+        self.started_at = 0.0
+        self.reported_packet = False
+        self.reported_payload_types = set()
+        self.igmp_reporter = None
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def _configured_codec_hint(self):
+        """Use the matching output codec as SDP-like metadata when present.
+
+        Dynamic RTP payload types do not identify their codec on the wire.
+        Matching a configured output is therefore the only unambiguous way to
+        auto-detect all of this module's dynamic PCM formats without adding a
+        codec field to the Receive form.
+        """
+        try:
+            matches = sip_query_all(
+                f"SELECT codec FROM `{MULTICAST_RTP_TABLE}` WHERE direction='output' AND address=%s AND port=%s LIMIT 1",
+                (self.row.get("address"), self.row.get("port")),
+            )
+            if matches:
+                return multicast_rtp_clean_codec(matches[0].get("codec"))
+        except Exception:
+            pass
+        return None
+
+    def stop(self):
+        self.stop_event.set()
+
+    def _stop_sessions(self):
+        sessions, self.sessions = self.sessions, {}
+        self.started_at = 0.0
+        for session in sessions.values():
+            try: session.finish_page()
+            except Exception: session.stop()
+
+    def _start_sessions(self):
+        if self.sessions:
+            return
+        try: recipients = json.loads(self.row.get("recipients") or "[]")
+        except Exception: recipients = []
+        from livepaged import WebLivePageSession
+        for group in recipients:
+            try:
+                session = WebLivePageSession("127.0.0.1", 0, group_id=str(group), sender=str(self.row.get("name") or "Multicast RTP"), source_codec=configured_internal_streaming_codec())
+                session.skip_page_tones = True
+                session.skip_post_tones = True
+                session.broadcast_name = str(self.row.get("broadcast_name") or "").strip() or "Broadcast"
+                session.broadcast_type = "Multicast Line-in"
+                session.preflight()
+                session.enable_livepage_tracking()
+                self.sessions[str(group)] = session
+            except Exception as exc:
+                log(f"multicast rtp input page start failed endpoint={self.row.get('id')} group={group}: {exc}")
+        if self.sessions:
+            self.started_at = time.monotonic()
+
+    @staticmethod
+    def _payload(packet):
+        if len(packet) < 12 or packet[0] >> 6 != 2:
+            return None, None
+        count = packet[0] & 0x0f
+        offset = 12 + count * 4
+        if packet[0] & 0x10:
+            if len(packet) < offset + 4: return None, None
+            offset += 4 + struct.unpack("!H", packet[offset + 2:offset + 4])[0] * 4
+        if offset > len(packet): return None, None
+        padding = packet[-1] if packet[0] & 0x20 else 0
+        end = len(packet) - padding if padding <= len(packet) - offset else len(packet)
+        return packet[1] & 0x7f, packet[offset:end]
+
+    def _decode(self, payload_type, payload):
+        codec = MULTICAST_RTP_PT_TO_CODEC.get(payload_type)
+        # G726 uses a dynamic payload number in this module. Do not put PT 96
+        # in the shared map: background RTP sources may legitimately use 96
+        # for one of the configured raw PCM formats.
+        if codec is None and payload_type == 96:
+            codec = self.codec_hint or ("G726-32" if len(payload) <= 160 else "S16LE48")
+        if codec is None:
+            if payload_type not in self.reported_payload_types:
+                self.reported_payload_types.add(payload_type)
+                log(f"multicast rtp input unsupported payload endpoint={self.row.get('id')} payload_type={payload_type}")
+            return b""
+        if codec != self.codec:
+            self.codec, self.decoder_state = codec, None
+            self.pcm_buffer.clear()
+            log(f"multicast rtp input codec endpoint={self.row.get('id')} payload_type={payload_type} codec={codec}")
+        if codec in MULTICAST_RTP_PCM_FORMATS:
+            pcm = decode_multicast_pcm_payload(codec, payload)
+        else:
+            pcm, self.decoder_state = decode_edge_rtp_payload(codec, payload, decoder_state=self.decoder_state)
+        return bytes(pcm or b"")
+
+    def run(self):
+        sock = None
+        try:
+            address = multicast_rtp_normalize_address(self.row.get("address"))
+            port = multicast_rtp_clean_port(self.row.get("port"))
+            ip = ipaddress.ip_address(address)
+            family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+            sock = socket.socket(family, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+            except OSError:
+                pass
+            sock.bind(("" if family == socket.AF_INET else "::", port))
+            if family == socket.AF_INET:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, struct.pack("4s4s", socket.inet_aton(address), socket.inet_aton("0.0.0.0")))
+                self.igmp_reporter = MulticastIGMPReporter(address, self.row.get("id"))
+                self.igmp_reporter.start()
+            else:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, socket.inet_pton(socket.AF_INET6, address) + struct.pack("@I", 0))
+            sock.settimeout(0.2)
+            log(f"multicast rtp input listening endpoint={self.row.get('id')} address={address} port={port}")
+            try: allowed = set(json.loads(self.row.get("source_ips") or "[]"))
+            except Exception: allowed = set()
+            while not self.stop_event.is_set():
+                try: packet, peer = sock.recvfrom(65535)
+                except socket.timeout:
+                    if self.sessions and self.last_packet and time.monotonic() - self.last_packet > 1.0: self._stop_sessions()
+                    continue
+                if allowed and str(peer[0]).split("%", 1)[0] not in allowed: continue
+                payload_type, payload = self._payload(packet)
+                if payload is None: continue
+                pcm = self._decode(payload_type, payload)
+                if not pcm: continue
+                self.last_packet = time.monotonic()
+                if not self.reported_packet:
+                    self.reported_packet = True
+                    log(f"multicast rtp input receiving endpoint={self.row.get('id')} source={peer[0]} payload_type={payload_type}")
+                self._start_sessions()
+                self.pcm_buffer.extend(pcm)
+                # Preserve aggregated RTP packets (up to the supported 200 ms)
+                # while retaining a hard one-second latency ceiling.
+                if len(self.pcm_buffer) > ENDPOINT_PCM_FRAME_BYTES * STANDBY_BUFFER_FRAMES:
+                    keep = ENDPOINT_PCM_FRAME_BYTES * STANDBY_BUFFER_FRAMES
+                    del self.pcm_buffer[:len(self.pcm_buffer) - keep]
+                while len(self.pcm_buffer) >= ENDPOINT_PCM_FRAME_BYTES:
+                    frame = bytes(self.pcm_buffer[:ENDPOINT_PCM_FRAME_BYTES]); del self.pcm_buffer[:ENDPOINT_PCM_FRAME_BYTES]
+                    ulaw = endpoint_pcm_to_ulaw(frame)
+                    for session in list(self.sessions.values()): session.forward_linein_source_pcm(frame, ulaw)
+                limit = max(0, int(self.row.get("maximum_duration") or 0))
+                if limit and self.started_at and time.monotonic() - self.started_at >= limit:
+                    self._stop_sessions()
+                    self.last_packet = 0.0
+        except Exception as exc:
+            log(f"multicast rtp input stopped endpoint={self.row.get('id')}: {exc}")
+        finally:
+            self._stop_sessions()
+            if self.igmp_reporter is not None:
+                self.igmp_reporter.stop()
+                self.igmp_reporter = None
+            if sock is not None:
+                if sock.family == socket.AF_INET:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, struct.pack("4s4s", socket.inet_aton(str(self.row.get("address"))), socket.inet_aton("0.0.0.0")))
+                    except OSError:
+                        pass
+                sock.close()
+
+
 class BuiltinMulticastRTPModule:
     def __init__(self):
         self.lock = threading.Lock()
         self.streams = {}
         self.channels = {}
+        self.input_workers = {}
         self.reconcile_stop = threading.Event()
         self.reconcile_thread = threading.Thread(target=self._reconcile_loop, daemon=True)
         self.reconcile_thread.start()
@@ -7360,8 +8524,23 @@ class BuiltinMulticastRTPModule:
         except Exception as exc:
             log(f"multicast rtp standby reconcile query error: {exc}")
             return
+        input_rows = {str(row.get("id")): row for row in rows if str(row.get("direction") or "output").lower() == "input"}
+        with self.lock:
+            current_inputs = dict(self.input_workers)
+        for row_id, worker in current_inputs.items():
+            row = input_rows.get(row_id)
+            if row is None or not worker.thread.is_alive() or json.dumps(row, sort_keys=True, default=str) != json.dumps(worker.row, sort_keys=True, default=str):
+                worker.stop()
+                with self.lock: self.input_workers.pop(row_id, None)
+        for row_id, row in input_rows.items():
+            with self.lock: exists = row_id in self.input_workers
+            if not exists:
+                worker = MulticastRTPInputWorker(row)
+                with self.lock: self.input_workers[row_id] = worker
         wanted = {}
         for row in rows:
+            if str(row.get("direction") or "output").lower() != "output":
+                continue
             if standby_config_key(row) is not None:
                 wanted[str(row.get("id") or "")] = row
         for channel_key, row in wanted.items():
@@ -7419,12 +8598,12 @@ class BuiltinMulticastRTPModule:
             return
         state = MulticastRTPStreamState(stream_id)
         priority = multicast_priority_value(metadata)
-        klass = multicast_broadcast_class(action, metadata)
+        klass = multicast_broadcast_class(action, metadata, msg_id)
         for row in rows:
             source = None
             for _attempt in range(3):
                 channel = self.ensure_channel(row)
-                source = channel.attach_source(stream_id, priority=priority, klass=klass)
+                source = channel.attach_source(stream_id, priority=priority, klass=klass, linein_gain="0")
                 if source is not None:
                     break
                 with self.lock:
@@ -7467,6 +8646,8 @@ class BuiltinMulticastRTPModule:
             self.streams.clear()
             channels = list(self.channels.values())
             self.channels.clear()
+            input_workers = list(self.input_workers.values())
+            self.input_workers.clear()
         for state in states:
             try:
                 state.close()
@@ -7477,6 +8658,8 @@ class BuiltinMulticastRTPModule:
                 channel.stop()
             except Exception:
                 pass
+        for worker in input_workers:
+            worker.stop()
 
 
 def http_request_headers_rows_html(headers):
@@ -9238,8 +10421,1503 @@ class BuiltinServiceMonitorModule:
         self.stop_event.set()
 
 
+def sound_card_output_config(row):
+    try:
+        config = json.loads((row or {}).get("config_json") or "{}")
+        return config if isinstance(config, dict) else {}
+    except Exception:
+        return {}
+
+
+def sound_card_standby_sources_for_display(value):
+    if isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        text = str(value or "").strip()
+        try:
+            parsed = json.loads(text)
+            items = parsed if isinstance(parsed, list) else [text]
+        except (ValueError, TypeError):
+            items = text.splitlines()
+    sources = []
+    for item in items:
+        if isinstance(item, dict) and str(item.get("kind") or "network").strip().lower() == "linein":
+            sources.append({"kind": "linein", "input_id": str(item.get("input_id") or ""), "fallback": str(item.get("fallback") or "unplugged"), "silence_seconds": item.get("silence_seconds", 30)})
+        elif isinstance(item, dict):
+            sources.append({"kind": "network", "address": str(item.get("address") or item.get("url") or "")})
+        else:
+            sources.append({"kind": "network", "address": str(item or "")})
+    return sources
+
+
+def sound_card_standby_fields_html(config):
+    config = dict(config or {})
+    mode = str(config.get("standby_mode") or "stop").strip().lower()
+    if mode not in {"stop", "rebroadcast"}:
+        mode = "stop"
+    action = str(config.get("standby_msg_action") or "stop").strip().lower()
+    if action not in MULTICAST_RTP_STANDBY_MSG_ACTIONS:
+        action = "stop"
+    priority = str(config.get("standby_msg_priority") or "Emergency").strip().title()
+    if priority not in VALID_MESSAGE_PRIORITIES:
+        priority = "Emergency"
+    normal_sources = sound_card_standby_sources_for_display(config.get("standby_sources"))
+    emergency_sources = sound_card_standby_sources_for_display(config.get("emergency_sources"))
+    action_options = "".join(f'<option value="{value}"{" selected" if action == value else ""}>{label}</option>' for value, label in (("keep", "Keep rebroadcasting audio"), ("stop", "Stop audio"), ("silence", "Send silence frames"), ("emergency", "Switch to emergency streams")))
+    priority_options = "".join(f'<option value="{value}"{" selected" if priority == value else ""}>{value}</option>' for value in ("Low", "Normal", "High", "Emergency"))
+    amp_options = {key: multicast_rtp_gain_options(multicast_rtp_clean_gain(config.get(key), default)) for key, default in MULTICAST_RTP_AMP_DEFAULTS.items()}
+    linein_amp_options = multicast_rtp_gain_options(multicast_rtp_clean_gain(config.get("amp_linein_broadcast"), MULTICAST_RTP_LINEIN_AMP_DEFAULT))
+    mute_priority = str(config.get("mute_priority") or "High").strip().title()
+    if mute_priority not in VALID_MESSAGE_PRIORITIES:
+        mute_priority = "High"
+    mute_options = "".join(f'<option value="{value}"{" selected" if mute_priority == value else ""}>{value}</option>' for value in ("Low", "Normal", "High", "Emergency"))
+    linein_sources = sound_card_input_sources()
+    normal_attr = h(json.dumps(normal_sources))
+    emergency_attr = h(json.dumps(emergency_sources))
+    return f'''<div class="sound-standby">
+<div class="row"><label>On standby</label><div class="mdc-radio-group">
+<label class="mdc-radio-row"><input class="mdc-radio-input" type="radio" name="standby_mode" value="stop"{" checked" if mode == "stop" else ""}><span class="mdc-radio-circle"></span><span class="mdc-radio-text"><span class="mdc-radio-title">Stop audio</span></span></label>
+<label class="mdc-radio-row"><input class="mdc-radio-input" type="radio" name="standby_mode" value="rebroadcast"{" checked" if mode == "rebroadcast" else ""}><span class="mdc-radio-circle"></span><span class="mdc-radio-text"><span class="mdc-radio-title">Rebroadcast external source</span><span class="mdc-radio-desc">Play background audio while idle</span></span></label>
+</div></div>
+<div class="sound-standby-panel" id="soundStandbyPanel"{(' style="display:none"' if mode != "rebroadcast" else "")}>
+<label>Background audio source</label><input type="hidden" name="standby_sources" id="soundStandbySources" value="{normal_attr}"><div class="stream-list" id="soundStandbyList"></div>
+<div class="stream-priority-line"><select class="control short-control" name="standby_msg_action" id="soundStandbyAction">{action_options}</select><span id="soundStandbyKeep">during standby when a message is in effect</span><span id="soundStandbyThreshold">when a message of <select class="control short-control" name="standby_msg_priority" id="soundStandbyPriority">{priority_options}</select> priority <span id="soundStandbyOrHigher">or higher </span>is in effect while in standby</span></div>
+<div class="sound-emergency" id="soundEmergencyPanel"{(' style="display:none"' if action != "emergency" or mode != "rebroadcast" else "")}><label>Emergency streams</label><input type="hidden" name="emergency_sources" id="soundEmergencySources" value="{emergency_attr}"><div class="stream-list" id="soundEmergencyList"></div></div>
+<div class="amp-grid"><div class="amp-row"><span class="amp-label">Amplify audio</span><select class="control short-control" name="amp_master">{amp_options["amp_master"]}</select></div><div class="amp-row"><span class="amp-label">Amplify audio on page</span><select class="control short-control" name="amp_page">{amp_options["amp_page"]}</select></div><div class="amp-row"><span class="amp-label">Amplify audio on bell</span><select class="control short-control" name="amp_bell">{amp_options["amp_bell"]}</select></div><div class="amp-row"><span class="amp-label">Amplify audio on message</span><select class="control short-control" name="amp_message">{amp_options["amp_message"]}</select></div><div class="amp-row"><span class="amp-label">Amplify audio on line-in (Sound cards &amp; RTP input)</span><select class="control short-control" name="amp_linein_broadcast">{linein_amp_options}</select></div></div>
+<div class="amp-mute-line"><label class="amp-check"><input type="checkbox" name="mute_priority_enabled" value="1"{" checked" if str(config.get("mute_priority_enabled") or "0") in {"1", "true", "yes", "on"} else ""}> Mute audio during broadcast of a message</label><select class="control short-control" name="mute_priority" id="soundMutePriority">{mute_options}</select><span>priority <span id="soundMutePriorityOrHigher">or higher </span></span></div>
+</div></div><script>window.__OPS_LINEIN_SOURCES__={json.dumps(linein_sources)};</script>'''
+
+
+def sound_card_standby_script():
+    return r'''<style>
+.sound-standby{display:grid;gap:10px;margin-top:12px}.sound-standby-panel,.sound-emergency{display:grid;gap:10px;border:1px solid #e6e8eb;border-radius:6px;padding:12px}.sound-standby .stream-row,.sound-emergency .stream-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}.sound-standby .stream-row select,.sound-standby .stream-row input,.sound-emergency .stream-row select,.sound-emergency .stream-row input{min-width:0;width:auto}.sound-standby .source-kind,.sound-emergency .source-kind{flex:0 0 112px;width:112px}.sound-standby .stream-url,.sound-emergency .stream-url{flex:1 1 160px;width:auto;min-width:130px}.sound-standby .source-linein,.sound-standby .source-fallback,.sound-emergency .source-linein,.sound-emergency .source-fallback{flex:1 1 150px;width:auto;min-width:130px}.sound-standby .source-silence,.sound-emergency .source-silence{flex:1 1 165px;width:165px;min-width:130px}.sound-standby .stream-list,.sound-emergency .stream-list{display:grid;gap:8px}.sound-standby .stream-row .drag-handle,.sound-emergency .stream-row .drag-handle{flex:0 0 16px;cursor:grab;color:#9aa0a6;padding:0 2px}.sound-standby .icon-btn,.sound-emergency .icon-btn{flex:0 0 auto;background:transparent;border:0;padding:2px 4px;color:#5f6368;cursor:pointer}.sound-standby .icon-btn.trash,.sound-emergency .icon-btn.trash{color:#C62828}.sound-standby .icon-btn:disabled,.sound-emergency .icon-btn:disabled{opacity:.35}.stream-priority-line,.amp-mute-line{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.amp-grid{display:grid;gap:8px}.amp-row{display:flex;align-items:center;justify-content:space-between;gap:12px}.amp-row select{width:auto;min-width:120px}.amp-check{display:inline-flex;align-items:center;gap:6px}.mdc-radio-group{display:grid;gap:2px}.mdc-radio-row{display:flex;align-items:flex-start;gap:10px;padding:8px;border-radius:6px;cursor:pointer;position:relative}.mdc-radio-row:hover{background:rgba(25,118,210,.06)}.mdc-radio-input{position:absolute;opacity:0;width:0;height:0;margin:0}.mdc-radio-circle{flex:0 0 auto;position:relative;width:20px;height:20px;margin-top:1px;border:2px solid #5f6368;border-radius:50%;box-sizing:border-box;transition:border-color .15s ease}.mdc-radio-circle::after{content:"";position:absolute;top:50%;left:50%;width:10px;height:10px;border-radius:50%;background:var(--ops-accent);transform:translate(-50%,-50%) scale(0);transition:transform .15s ease}.mdc-radio-input:checked + .mdc-radio-circle{border-color:var(--ops-accent)}.mdc-radio-input:checked + .mdc-radio-circle::after{transform:translate(-50%,-50%) scale(1)}.mdc-radio-input:focus-visible + .mdc-radio-circle{box-shadow:0 0 0 4px color-mix(in srgb,var(--ops-accent) 24%,transparent)}.mdc-radio-text{display:flex;flex-direction:column;line-height:1.35}.mdc-radio-desc{color:#5f6368;font-size:.82em}@media(prefers-color-scheme:dark){.mdc-radio-row:hover{background:color-mix(in srgb,var(--ops-accent) 14%,transparent)}.mdc-radio-circle{border-color:#aaa}.mdc-radio-desc{color:#aaa}}@media(max-width:800px){.sound-standby .stream-url,.sound-emergency .stream-url{flex-basis:180px}.sound-standby .source-fallback,.sound-emergency .source-fallback{flex-basis:180px}}
+</style><script>(function(){var lineins=window.__OPS_LINEIN_SOURCES__||[],max=250,placeholder="https://radio.example.com/stream.mp3, rtp://239.255.0.1:2000",up="▴",down="▾",trash="🗑";function esc(v){return String(v==null?"":v).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/\"/g,"&quot;");}function setup(listId,hiddenId){var list=document.getElementById(listId),hidden=document.getElementById(hiddenId),items=[];try{items=JSON.parse(hidden.value||"[]");}catch(e){}if(!Array.isArray(items))items=[];items=items.map(function(x){if(typeof x==="string")return{kind:"network",address:x};if(x&&x.kind==="linein")return{kind:"linein",input_id:String(x.input_id||""),device_id:String(x.device_id||""),fallback:x.fallback||"unplugged",silence_seconds:x.silence_seconds||30};return{kind:"network",address:x&&(x.address||x.url)||""};});if(!items.length)items=[{kind:"network",address:""}];function sync(){hidden.value=JSON.stringify(items.filter(function(x){return x.kind==="linein"||!!String(x.address||"").trim();}));}function render(){list.innerHTML=items.map(function(x,i){var line=x.kind==="linein",opts='<option value="" disabled'+(!x.input_id?' selected':'')+'>Select Line-in</option>'+lineins.map(function(d){return'<option value="'+esc(d.id)+'" data-device="'+esc(d.device_id||"")+'"'+(String(d.id)===String(x.input_id)?" selected":"")+'>'+esc(d.name)+'</option>';}).join("");return'<div class="stream-row" data-i="'+i+'"><span class="drag-handle" draggable="true">☰</span><select class="source-kind"><option value="network"'+(!line?" selected":"")+'>Network</option><option value="linein"'+(line?" selected":"")+'>Line-in</option></select><input class="control stream-url" value="'+esc(x.address||"")+'" placeholder="'+placeholder+'"'+(line?' style="display:none"':'')+'><select class="control source-linein"'+(!line?' style="display:none"':' required')+'>'+opts+'</select><select class="control source-fallback"'+(!line?' style="display:none"':'')+'><option value="unplugged"'+(x.fallback!=="silence"?" selected":"")+'>Use next on unplugged</option><option value="silence"'+(x.fallback==="silence"?" selected":"")+'>Use next on silence</option></select><input class="control source-silence" type="number" min="1" max="86400" value="'+esc(x.silence_seconds||30)+'" placeholder="Minimum silence threshold (seconds)"'+(!line||x.fallback!=="silence"?' style="display:none"':'')+'><button type="button" class="icon-btn" data-a="add">+</button><button type="button" class="icon-btn" data-a="up"'+(!i?' disabled':'')+'>'+up+'</button><button type="button" class="icon-btn" data-a="down"'+(i===items.length-1?' disabled':'')+'>'+down+'</button><button type="button" class="icon-btn trash" data-a="remove">'+trash+'</button></div>';}).join("");sync();}list.addEventListener("click",function(e){var b=e.target.closest("button[data-a]");if(!b)return;var row=b.closest(".stream-row"),i=Number(row.dataset.i),a=b.dataset.a;if(a==="add"&&items.length<max)items.splice(i+1,0,{kind:"network",address:""});else if(a==="remove"){items.splice(i,1);if(!items.length)items=[{kind:"network",address:""}];}else if(a==="up"&&i)items.splice(i-1,0,items.splice(i,1)[0]);else if(a==="down"&&i<items.length-1)items.splice(i+1,0,items.splice(i,1)[0]);render();});list.addEventListener("change",function(e){var i=Number(e.target.closest(".stream-row").dataset.i),x=items[i];if(e.target.classList.contains("source-kind"))items[i]=e.target.value==="linein"?{kind:"linein",input_id:"",device_id:"",fallback:"unplugged",silence_seconds:30}:{kind:"network",address:""};else if(e.target.classList.contains("source-linein")){x.input_id=e.target.value;x.device_id=e.target.options[e.target.selectedIndex].getAttribute("data-device")||"";}else if(e.target.classList.contains("source-fallback"))x.fallback=e.target.value;render();});var dragIndex=null;list.addEventListener("dragstart",function(e){var handle=e.target.closest(".drag-handle");if(!handle){e.preventDefault();return;}dragIndex=Number(handle.closest(".stream-row").dataset.i);e.dataTransfer.effectAllowed="move";});list.addEventListener("dragover",function(e){e.preventDefault();});list.addEventListener("drop",function(e){e.preventDefault();var row=e.target.closest(".stream-row");if(!row||dragIndex===null)return;var target=Number(row.dataset.i),moved=items.splice(dragIndex,1)[0];items.splice(target,0,moved);dragIndex=null;render();});list.addEventListener("dragend",function(){dragIndex=null;render();});list.addEventListener("input",function(e){var i=Number(e.target.closest(".stream-row").dataset.i);if(e.target.classList.contains("stream-url"))items[i].address=e.target.value;if(e.target.classList.contains("source-silence"))items[i].silence_seconds=e.target.value;sync();});render();}setup("soundStandbyList","soundStandbySources");setup("soundEmergencyList","soundEmergencySources");var panel=document.getElementById("soundStandbyPanel"),emergency=document.getElementById("soundEmergencyPanel"),action=document.getElementById("soundStandbyAction"),keep=document.getElementById("soundStandbyKeep"),threshold=document.getElementById("soundStandbyThreshold"),standbyPriority=document.getElementById("soundStandbyPriority"),mutePriority=document.getElementById("soundMutePriority"),standbyOrHigher=document.getElementById("soundStandbyOrHigher"),muteOrHigher=document.getElementById("soundMutePriorityOrHigher");function update(){var mode=document.querySelector("input[name=standby_mode]:checked").value,a=action.value;panel.style.display=mode==="rebroadcast"?"grid":"none";emergency.style.display=mode==="rebroadcast"&&a==="emergency"?"grid":"none";keep.style.display=a==="keep"?"inline":"none";threshold.style.display=a==="keep"?"none":"inline";standbyOrHigher.style.display=standbyPriority.value==="Emergency"?"none":"inline";muteOrHigher.style.display=mutePriority.value==="Emergency"?"none":"inline";}document.querySelectorAll("input[name=standby_mode]").forEach(function(r){r.addEventListener("change",update);});action.addEventListener("change",update);standbyPriority.addEventListener("change",update);mutePriority.addEventListener("change",update);update();})();</script>'''
+
+
+def sound_card_output_config_from_request(request):
+    mode = multicast_rtp_clean_standby_mode(request.form.get("standby_mode"))
+    if mode == "silence":
+        mode = "stop"
+    sources = multicast_rtp_clean_source_list(request.form.get("standby_sources"))
+    emergency = multicast_rtp_clean_source_list(request.form.get("emergency_sources"))
+    action = multicast_rtp_clean_msg_action(request.form.get("standby_msg_action"))
+    if mode == "rebroadcast" and not sources:
+        raise ValueError("Add at least one background audio source.")
+    if mode == "rebroadcast" and action == "emergency" and not emergency:
+        raise ValueError("Add at least one emergency stream.")
+    config = {"standby_mode": mode, "standby_sources": json.dumps(sources), "standby_msg_action": action,
+        "standby_msg_priority": multicast_rtp_clean_msg_priority(request.form.get("standby_msg_priority")),
+        "emergency_sources": json.dumps(emergency), "mute_priority_enabled": 1 if request.form.get("mute_priority_enabled") else 0,
+        "mute_priority": multicast_rtp_clean_msg_priority(request.form.get("mute_priority"))}
+    for key, default in MULTICAST_RTP_AMP_DEFAULTS.items():
+        config[key] = multicast_rtp_clean_gain(request.form.get(key), default)
+    config["amp_linein_broadcast"] = multicast_rtp_clean_gain(request.form.get("amp_linein_broadcast"), MULTICAST_RTP_LINEIN_AMP_DEFAULT)
+    return config
+
+
+def sound_card_form_html(row=None, error="", submit_label="Save"):
+    row = dict(row or {})
+    try:
+        output_config = json.loads(row.get("config_json") or "{}")
+        if not isinstance(output_config, dict):
+            output_config = {}
+    except Exception:
+        output_config = {}
+    current_token = str(row.get("device_token") or "")
+    current_name = str(row.get("device_name") or "")
+    added = {str(item.get("device_token") or "") for item in sound_card_rows()}
+    devices = sound_card_outputs(probe=True)
+    options = ['<option value="">Select an audio output</option>']
+    current_found = False
+    for device in devices:
+        token = device["token"]
+        selected = token == current_token or (not current_token and device["name"] == current_name)
+        current_found = current_found or selected
+        already_added = token in added and not selected
+        suffix = " (already added)" if already_added else (" (Disconnected)" if not device["available"] else "")
+        options.append(
+            f'<option value="{h(token)}" data-name="{h(device["name"])}"'
+            f'{" selected" if selected else ""}{" disabled" if already_added else ""}>'
+            f'{h(device["name"] + suffix)}</option>'
+        )
+    if current_token and not current_found:
+        options.append(
+            f'<option value="{h(current_token)}" data-name="{h(current_name)}" selected>'
+            f'{h((current_name or "Audio output") + " (Disconnected)")}</option>'
+        )
+    error_html = f'<div class="error">{h(error)}</div>' if error else ""
+    standby_fields = sound_card_standby_fields_html(output_config)
+    status_html = ""
+    volume_html = ""
+    if row.get("id"):
+        current = sound_card_resolve_device(current_token, current_name, probe=True)
+        status = "Connected" if current and current.get("available") else "Disconnected"
+        status_html = f'<div class="row"><label>Status</label><span class="meta">{h(status)}</span></div>'
+        system_volume, volume_control = sound_card_alsa_volume(current)
+        requested_volume = row.get("volume")
+        if requested_volume not in (None, ""):
+            try:
+                system_volume = max(0, min(100, int(requested_volume)))
+            except (TypeError, ValueError):
+                pass
+        if system_volume is not None:
+            volume_html = f'''<div class="row sound-volume-row"><label for="soundCardVolume">System output level</label><div class="sound-volume-control"><input type="range" id="soundCardVolume" name="volume" min="0" max="100" step="1" value="{system_volume}"><output id="soundCardVolumeValue" for="soundCardVolume">{system_volume}%</output></div></div>'''
+        else:
+            volume_html = '<div class="row"><label>System output level</label><span class="meta">No playback-volume control is exposed by this output.</span></div>'
+    return f"""<style>
+.sound-card-actions{{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px}}
+.sound-card-actions .sound-action{{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;border:0;border-radius:6px;padding:10px 18px;color:#fff!important;text-decoration:none;cursor:pointer;font:inherit;line-height:1.2}}
+.sound-card-actions .sound-save{{background:#2e7d32}}
+.sound-card-actions .sound-save:hover{{background:#256628}}
+.sound-card-actions .sound-cancel{{background:#c62828}}
+.sound-card-actions .sound-cancel:hover{{background:#a91f1f}}
+.sound-card-actions .sound-refresh{{background:#1565c0}}
+.sound-card-actions .sound-refresh:hover{{background:#0d51a0}}
+.sound-volume-control{{display:flex;align-items:center;gap:12px;width:min(100%,520px)}}
+.sound-volume-control input[type=range]{{flex:1;min-width:180px}}
+.sound-volume-control output{{min-width:48px;font-weight:600;text-align:right}}
+</style>{error_html}<form method="post" class="grid surface" id="soundCardForm">
+<div class="row"><strong>Audio out (Line-out)</strong><span class="meta">Send broadcasts from Open Paging Server to a listening device such as speakers</span><label for="soundCardOutput">Select an audio output</label><select class="control" id="soundCardOutput" name="device_token" required>{''.join(options)}</select></div>
+<input type="hidden" name="device_name" id="soundCardName" value="{h(current_name)}">
+{status_html}
+{volume_html}
+{standby_fields}
+<div class="sound-card-actions"><button class="sound-action sound-save" type="submit">{h(submit_label)}</button><a class="sound-action sound-cancel" target="_top" href="/admin/manage-endpoints">Cancel</a><a class="sound-action sound-refresh" href="">Refresh</a></div>
+</form><script>
+(function(){{var output=document.getElementById('soundCardOutput'), name=document.getElementById('soundCardName'), volume=document.getElementById('soundCardVolume'), volumeValue=document.getElementById('soundCardVolumeValue');
+function sync(){{var option=output.options[output.selectedIndex]; name.value=option ? (option.getAttribute('data-name') || '') : '';}}
+output.addEventListener('change', sync); sync();
+if(volume && volumeValue){{volume.addEventListener('input',function(){{volumeValue.value=volume.value+'%';volumeValue.textContent=volume.value+'%';}});}}
+}})();
+</script>{sound_card_standby_script()}"""
+
+
+def sound_card_input_form_html(row=None, error=""):
+    row = dict(row or {})
+    try:
+        config = json.loads(row.get("config_json") or "{}")
+    except Exception:
+        config = {}
+    devices = sound_card_inputs()
+    token = str(row.get("device_token") or "")
+    name = str(row.get("device_name") or "")
+    options = ['<option value="">Select an audio input</option>']
+    for device in devices:
+        selected = device["token"] == token
+        options.append(f'<option value="{h(device["token"])}" data-name="{h(device["name"])}" data-device="{h(device["device_id"])}"{" selected" if selected else ""}>{h(device["name"])}</option>')
+    if token and not any(item["token"] == token for item in devices):
+        options.append(f'<option value="{h(token)}" data-name="{h(name)}" selected>{h(name or "Audio input")} (Unavailable)</option>')
+    groups = sip_fetch_groups()
+    selected_groups = set(str(value) for value in config.get("recipients", []))
+    group_items = "".join(f'<label class="md-checkbox-container"><input type="checkbox" name="recipients" value="{h(group.get("id"))}"{" checked" if str(group.get("id")) in selected_groups else ""}><span class="md-checkmark"></span><span class="md-checkbox-text">{h("All Recipients" if str(group.get("id")) == "0" else str(group.get("id")) + " - " + str(group.get("name") or ""))}</span></label>' for group in groups)
+    days = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+    months = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
+    chosen_days = set(config.get("schedule_days", list(days)))
+    chosen_months = set(str(value) for value in config.get("schedule_months", list(range(1, 13))))
+    day_checks = "".join(f'<label class="md-checkbox-container"><input type="checkbox" name="schedule_days" value="{day}"{" checked" if day in chosen_days else ""}><span class="md-checkmark"></span><span class="md-checkbox-text">{day}</span></label>' for day in days)
+    month_checks = "".join(f'<label class="md-checkbox-container"><input type="checkbox" name="schedule_months" value="{index}"{" checked" if str(index) in chosen_months else ""}><span class="md-checkmark"></span><span class="md-checkbox-text">{month}</span></label>' for index, month in enumerate(months, 1))
+    mode = str(config.get("detection_type") or "sound_level")
+    mode_options = "".join(f'<option value="{value}"{" selected" if mode == value else ""}>{label}</option>' for value, label in (("sound_level", "Sound level"), ("inband_tones", "Inband tones"), ("contact_closure", "Contact closure"), ("jack_detection", "Jack detection")))
+    tone_rows = []
+    for tone in config.get("tone_rules") or []:
+        frequencies = tone.get("frequencies") or []
+        frequency_inputs = "".join(
+            '<input name="tone_frequency" type="number" min="0" placeholder="Frequency {}" value="{}">'.format(
+                index,
+                h(frequencies[index - 1] if len(frequencies) >= index else ""),
+            )
+            for index in range(1, 5)
+        )
+        tone_rows.append(
+            f'<div class="tone-rule"><select name="tone_recipient">{group_select_options(groups, tone.get("recipient"))}</select>'
+            f'<select name="tone_direction"><option value="start"{" selected" if tone.get("direction") == "start" else ""}>Page start</option>'
+            f'<option value="end"{" selected" if tone.get("direction") == "end" else ""}>Page end</option></select>'
+            f'<select name="tone_template">{dtmf_template_options(tone.get("template"))}</select>{frequency_inputs}'
+            f'<input name="tone_min_ms" type="number" placeholder="Minimum Duration ms" value="{h(tone.get("min_ms", 100))}">'
+            f'<input name="tone_max_ms" type="number" placeholder="Maximum Duration ms" value="{h(tone.get("max_ms", ""))}">'
+            '<button type="button" class="tone-remove">−</button></div>'
+        )
+    tone_html = "".join(tone_rows)
+    gpio_device = str(config.get("gpio_device") or "")
+    gpio_devices = []
+    try:
+        gpio_devices = sorted(str(path) for path in Path("/dev").glob("gpiochip*"))
+    except Exception:
+        pass
+    gpio_line = h(config.get("gpio_line") or "")
+    input_bias = str(config.get("input_bias") or "auto")
+    contact_type = str(config.get("contact_type") or "normally_open")
+    error_html = f'<div class="error">{h(error)}</div>' if error else ""
+    return f'''{error_html}<form method="post" class="grid surface" id="soundInputForm">
+<label class="md-checkbox-container"><input type="checkbox" name="enabled" value="1"{" checked" if config.get("enabled", True) else ""}><span class="md-checkmark"></span><span class="md-checkbox-text">Enabled</span></label>
+<div class="row"><strong>Audio in (Line-in)</strong><span class="meta">Rebroadcast audio from other devices or systems to Open Paging Server</span><label for="soundInput">Select an audio input</label><select class="control" id="soundInput" name="device_token" required>{''.join(options)}</select><input type="hidden" id="soundInputName" name="device_name" value="{h(name)}"><input type="hidden" id="soundInputDevice" name="device_id" value="{h(config.get('device_id') or '')}"></div>
+<div class="row"><label for="detectionType">Detection type</label><select class="control" id="detectionType" name="detection_type">{mode_options}</select></div>
+<div class="row recipient-row"><label>Recipients</label><details class="dropdown-checklist multi-select"><summary id="recipientsSummary">Select recipients</summary><div class="dropdown-panel">{group_items or '<span>No groups configured.</span>'}</div></details></div>
+<div id="soundLevelFields" class="grid"><label>Minimum threshold (dB) <input class="control short-control" type="number" name="minimum_db" value="{h(config.get('minimum_db', 35))}" required></label><label>Maximum threshold (dB) <input class="control short-control" type="number" name="maximum_db" value="{h(config.get('maximum_db', ''))}"></label><label>Activation delay (ms) <input class="control short-control" type="number" name="activation_delay_ms" value="{h(config.get('activation_delay_ms', 150))}"></label><label>Silence timeout (seconds) <input class="control short-control" type="number" min="0" step="0.1" name="silence_timeout" value="{h(config.get('silence_timeout', 5))}"></label></div>
+<div id="inbandFields" class="grid"><strong>Inband tone rules</strong><div id="toneRules">{tone_html}</div><button type="button" id="toneAdd">+ Add tone rule</button></div>
+<div id="contactFields" class="grid"><label>GPIO Device <select class="control" name="gpio_device"><option value="">Select a GPIO device</option>{"".join(f'<option value="{h(device)}"{" selected" if gpio_device == device else ""}>{h(device)}</option>' for device in gpio_devices)}{"" if not gpio_device or gpio_device in gpio_devices else f'<option value="{h(gpio_device)}" selected>{h(gpio_device)}</option>'}</select></label><label>GPIO Line <input class="control short-control" type="number" min="0" name="gpio_line" value="{gpio_line}"></label><label>Input Bias <select class="control" name="input_bias">{"".join(f'<option value="{v}"{" selected" if input_bias == v else ""}>{t}</option>' for v,t in (("auto","Auto"),("pull_up","Pull-up"),("pull_down","Pull-down"),("disabled","Disabled")))}</select></label><div>Contact type <label><input type="radio" name="contact_type" value="normally_open"{" checked" if contact_type == "normally_open" else ""}> Normally open</label><label><input type="radio" name="contact_type" value="normally_closed"{" checked" if contact_type == "normally_closed" else ""}> Normally closed</label></div></div>
+<div id="jackFields"></div>
+<label>Maximum duration (seconds) <input class="control short-control" type="number" min="0" step="1" name="maximum_duration" value="{h(config.get('maximum_duration', 0))}"></label>
+<label class="md-checkbox-container"><input type="checkbox" name="skip_page_tones" value="1"{" checked" if config.get("skip_page_tones", True) else ""}><span class="md-checkmark"></span><span class="md-checkbox-text">Skip pre-page and post-page tones</span></label>
+<label>Broadcast name <input class="control" name="broadcast_name" maxlength="100" value="{h(config.get('broadcast_name') or '')}"></label>
+<label class="switch-row"><span>Schedule</span><span class="switch"><input type="checkbox" id="scheduleEnabled" name="schedule_enabled" value="1"{" checked" if config.get("schedule_enabled") else ""}><span class="slider"></span></span></label><div id="scheduleFields" class="grid"><div class="row"><label>Active days</label><details class="dropdown-checklist multi-select"><summary id="scheduleDaysSummary">Select active days</summary><div class="dropdown-panel">{day_checks}</div></details></div><div class="row"><label>Active months</label><details class="dropdown-checklist multi-select"><summary id="scheduleMonthsSummary">Select active months</summary><div class="dropdown-panel">{month_checks}</div></details></div><label>Start time <input class="control short-control" type="time" name="schedule_start" value="{h(config.get('schedule_start') or '00:00')}"></label><label>End time <input class="control short-control" type="time" name="schedule_end" value="{h(config.get('schedule_end') or '23:59')}"></label></div>
+<button type="submit">Save</button><a target="_top" href="/admin/manage-endpoints">Cancel</a></form>
+<script>(function(){{var mode=document.getElementById('detectionType'), groups=document.getElementById('soundInputForm').querySelector('.row .dropdown-checklist').closest('.row'), sections={{sound_level:document.getElementById('soundLevelFields'),inband_tones:document.getElementById('inbandFields'),contact_closure:document.getElementById('contactFields'),jack_detection:document.getElementById('jackFields')}};function update(){{Object.keys(sections).forEach(function(k){{sections[k].style.display=k===mode.value?'grid':'none';}});groups.style.display=mode.value==='inband_tones'?'none':'grid';}}mode.addEventListener('change',update);update();var output=document.getElementById('soundInput'), name=document.getElementById('soundInputName'), device=document.getElementById('soundInputDevice');function sync(){{var option=output.options[output.selectedIndex];name.value=option?option.getAttribute('data-name')||'':'';device.value=option?option.getAttribute('data-device')||'':'';}}output.addEventListener('change',sync);sync();var rules=document.getElementById('toneRules');document.getElementById('toneAdd').addEventListener('click',function(){{var div=document.createElement('div');div.className='tone-rule';div.innerHTML='<select name="tone_recipient">{group_select_options(groups)}</select><select name="tone_direction"><option value="start">Page start</option><option value="end">Page end</option></select><select name="tone_template">{dtmf_template_options()}</select><input name="tone_frequency" type="number" min="0" placeholder="Frequency 1"><input name="tone_frequency" type="number" min="0" placeholder="Frequency 2"><input name="tone_frequency" type="number" min="0" placeholder="Frequency 3"><input name="tone_frequency" type="number" min="0" placeholder="Frequency 4"><input name="tone_min_ms" type="number" placeholder="Minimum Duration ms" value="100"><input name="tone_max_ms" type="number" placeholder="Maximum Duration ms"><button type="button" class="tone-remove">−</button>';rules.appendChild(div);}});rules.addEventListener('click',function(e){{if(e.target.classList.contains('tone-remove'))e.target.closest('.tone-rule').remove();}});rules.addEventListener('change',function(e){{if(e.target.name!=='tone_template')return;var map={{'1':[697,1209],'2':[697,1336],'3':[697,1477],'A':[697,1633],'4':[770,1209],'5':[770,1336],'6':[770,1477],'B':[770,1633],'7':[852,1209],'8':[852,1336],'9':[852,1477],'C':[852,1633],'*':[941,1209],'0':[941,1336],'#':[941,1477],'D':[941,1633]}}, values=map[e.target.value]||[], fields=e.target.closest('.tone-rule').querySelectorAll('input[name="tone_frequency"]');fields.forEach(function(field,i){{field.value=values[i]||'';}});}});}})();</script><script>(function(){{var toggle=document.getElementById('scheduleEnabled'),fields=document.getElementById('scheduleFields');function updateSchedule(){{fields.style.display=toggle.checked?'grid':'none';}}toggle.addEventListener('change',updateSchedule);updateSchedule();function bind(details,summary,fallback){{function update(){{var selected=Array.from(details.querySelectorAll('input[type=checkbox]:checked')).map(function(box){{var label=box.closest('label');var text=label.querySelector('.md-checkbox-text');return (text?text.textContent:label.textContent).trim();}});summary.textContent=selected.length?selected.join(', '):fallback;}}details.addEventListener('change',update);update();}}var recipientDetails=document.querySelector('.recipient-row details');if(recipientDetails)bind(recipientDetails,document.getElementById('recipientsSummary'),'Select recipients');var dayDetails=document.querySelector('#scheduleFields .row:nth-child(1) details');if(dayDetails)bind(dayDetails,document.getElementById('scheduleDaysSummary'),'Select active days');var monthDetails=document.querySelector('#scheduleFields .row:nth-child(2) details');if(monthDetails)bind(monthDetails,document.getElementById('scheduleMonthsSummary'),'Select active months');}})();</script>'''
+
+
+def group_select_options(groups, selected=None):
+    return "".join(f'<option value="{h(group.get("id"))}"{" selected" if str(group.get("id")) == str(selected) else ""}>{h("All Recipients" if str(group.get("id")) == "0" else str(group.get("id")) + " - " + str(group.get("name") or ""))}</option>' for group in groups)
+
+
+def dtmf_template_options(selected=""):
+    keys = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#", "A", "B", "C", "D")
+    return '<option value="">Manual frequencies</option>' + "".join(f'<option value="{key}"{" selected" if key == selected else ""}>DTMF {key}</option>' for key in keys)
+
+
+def sound_card_input_config_from_request(request):
+    mode = str(request.form.get("detection_type") or "sound_level")
+    if mode not in {"sound_level", "inband_tones", "contact_closure", "jack_detection"}:
+        raise ValueError("Choose a valid detection type.")
+    minimum = request.form.get("minimum_db", "35")
+    if mode == "sound_level":
+        try:
+            minimum = float(minimum)
+        except (TypeError, ValueError):
+            raise ValueError("Minimum threshold is required.")
+    for field, label in (("maximum_db", "Maximum threshold"), ("activation_delay_ms", "Activation delay"), ("silence_timeout", "Silence timeout"), ("maximum_duration", "Maximum duration")):
+        value = request.form.get(field, "")
+        if value not in (None, ""):
+            try:
+                if float(value) < 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise ValueError(f"{label} must be a non-negative number.")
+    tones = []
+    if mode == "inband_tones":
+        recipients = request.form.getlist("tone_recipient")
+        directions = request.form.getlist("tone_direction")
+        templates = request.form.getlist("tone_template")
+        frequencies = request.form.getlist("tone_frequency")
+        minimums = request.form.getlist("tone_min_ms")
+        maximums = request.form.getlist("tone_max_ms")
+        for index, recipient in enumerate(recipients):
+            freq = [frequencies[index * 4 + offset] for offset in range(4) if frequencies[index * 4 + offset]]
+            try:
+                if any(float(value) <= 0 for value in freq):
+                    raise ValueError
+                if minimums[index] not in (None, "") and float(minimums[index]) < 0:
+                    raise ValueError
+                if maximums[index] not in (None, "") and float(maximums[index]) < 0:
+                    raise ValueError
+            except (TypeError, ValueError, IndexError):
+                raise ValueError("Tone frequencies and durations must be valid non-negative numbers.")
+            if not templates[index] and not freq:
+                continue
+            tones.append({
+                "recipient": str(recipient),
+                "direction": directions[index] if index < len(directions) else "start",
+                "template": templates[index] if index < len(templates) else "",
+                "frequencies": freq,
+                "min_ms": minimums[index] if index < len(minimums) else "100",
+                "max_ms": maximums[index] if index < len(maximums) else "",
+            })
+        if not tones:
+            raise ValueError("Add at least one inband start or end tone rule.")
+    elif not request.form.getlist("recipients"):
+        raise ValueError("Select at least one recipient.")
+    if mode == "contact_closure":
+        try:
+            int(request.form.get("gpio_line"))
+        except (TypeError, ValueError):
+            raise ValueError("Enter a GPIO line number.")
+    config = {
+        "enabled": request.form.get("enabled") == "1",
+        "device_id": str(request.form.get("device_id") or ""),
+        "detection_type": mode,
+        "recipients": request.form.getlist("recipients"),
+        "minimum_db": minimum,
+        "maximum_db": request.form.get("maximum_db") or "",
+        "activation_delay_ms": request.form.get("activation_delay_ms") or 150,
+        "silence_timeout": request.form.get("silence_timeout") or 5,
+        "tone_rules": tones,
+        "gpio_device": str(request.form.get("gpio_device") or ""),
+        "gpio_line": request.form.get("gpio_line") or "",
+        "input_bias": request.form.get("input_bias") or "auto",
+        "contact_type": request.form.get("contact_type") or "normally_open",
+        "maximum_duration": request.form.get("maximum_duration") or 0,
+        "skip_page_tones": request.form.get("skip_page_tones") == "1",
+        "broadcast_name": str(request.form.get("broadcast_name") or "").strip()[:100],
+        "schedule_enabled": request.form.get("schedule_enabled") == "1",
+        "schedule_days": request.form.getlist("schedule_days"),
+        "schedule_months": request.form.getlist("schedule_months"),
+        "schedule_start": request.form.get("schedule_start") or "00:00",
+        "schedule_end": request.form.get("schedule_end") or "23:59",
+    }
+    return config
+
+
+def sound_card_input_config(row):
+    try:
+        config = json.loads(row.get("config_json") or "{}")
+        return config if isinstance(config, dict) else {}
+    except Exception:
+        return {}
+
+
+def sound_card_dtmf_frequencies(key):
+    rows = {
+        "1": (697, 1209), "2": (697, 1336), "3": (697, 1477), "A": (697, 1633),
+        "4": (770, 1209), "5": (770, 1336), "6": (770, 1477), "B": (770, 1633),
+        "7": (852, 1209), "8": (852, 1336), "9": (852, 1477), "C": (852, 1633),
+        "*": (941, 1209), "0": (941, 1336), "#": (941, 1477), "D": (941, 1633),
+    }
+    return rows.get(str(key or "").upper(), ())
+
+
+def sound_card_tone_power(samples, frequency):
+    coefficient = 2 * math.cos(2 * math.pi * float(frequency) / 8000)
+    q1 = 0.0
+    q2 = 0.0
+    for value in samples:
+        q0 = coefficient * q1 - q2 + value
+        q2, q1 = q1, q0
+    return max(0.0, q1 * q1 + q2 * q2 - coefficient * q1 * q2) / max(1, len(samples) * len(samples))
+
+
+def sound_card_tone_band_power(samples, frequency):
+    offset = float(frequency) * 0.015
+    return max(sound_card_tone_power(samples, frequency - offset), sound_card_tone_power(samples, frequency), sound_card_tone_power(samples, frequency + offset))
+
+
+def sound_card_tone_detect(samples, frequencies):
+    if not samples or not frequencies:
+        return False
+    sample_mean = sum(samples) / len(samples)
+    centered = [value - sample_mean for value in samples]
+    energy = sum(value * value for value in centered) / len(centered)
+    if energy < 400:
+        return False
+    targets = []
+    for frequency in frequencies[:4]:
+        try:
+            target = float(frequency)
+        except (TypeError, ValueError):
+            continue
+        if 300 <= target <= 1800 and target not in targets:
+            targets.append(target)
+    if len(targets) != len(frequencies[:4]):
+        return False
+    powers = {target: sound_card_tone_band_power(centered, target) for target in targets}
+    if any(power < energy * 0.09 for power in powers.values()):
+        return False
+    if len(targets) == 2:
+        low_targets = (697, 770, 852, 941)
+        high_targets = (1209, 1336, 1477, 1633)
+        low = next((target for target in targets if target in low_targets), None)
+        high = next((target for target in targets if target in high_targets), None)
+        if low is not None and high is not None:
+            low_powers = {target: sound_card_tone_band_power(centered, target) for target in low_targets}
+            high_powers = {target: sound_card_tone_band_power(centered, target) for target in high_targets}
+            if low_powers[low] < max(low_powers.values()) / 1.4:
+                return False
+            if high_powers[high] < max(high_powers.values()) / 1.4:
+                return False
+            low_energy = powers[low]
+            high_energy = powers[high]
+            if min(low_energy, high_energy) < max(low_energy, high_energy) * 0.1:
+                return False
+    return True
+
+
+def sound_card_pcm48_stereo_to_mono8(frame):
+    samples = struct.unpack("<1920h", bytes(frame[:ENDPOINT_PCM_FRAME_BYTES]))
+    mono = []
+    for offset in range(0, len(samples), 12):
+        mono.append(int(round(sum(samples[offset:offset + 12]) / 12)))
+    return mono
+
+
+def sound_card_publish_input_frame(endpoint_id, frame):
+    endpoint_id = str(endpoint_id or "").strip()
+    if not endpoint_id:
+        return
+    with sound_card_input_frame_lock:
+        state = sound_card_input_frames.setdefault(endpoint_id, {"sequence": 0, "frames": deque(maxlen=100), "last_frame_ts": 0.0})
+        state["sequence"] += 1
+        state["last_frame_ts"] = time.monotonic()
+        state["frames"].append((state["sequence"], bytes(frame or b"")))
+
+
+def sound_card_input_frame_state(endpoint_id, after_sequence=0):
+    with sound_card_input_frame_lock:
+        state = sound_card_input_frames.get(str(endpoint_id or "").strip())
+        if not state:
+            return None, None, 0.0
+        frame = (None, None)
+        if state["frames"] and state["sequence"] > after_sequence:
+            # Consume in order so a normally scheduled reader does not throw
+            # away four out of every five 20 ms capture periods. If a reader
+            # genuinely falls behind, skip only the stale backlog. Keep a
+            # small 100 ms jitter window: capture and background playback run
+            # on independent 20 ms clocks, and a two-frame window was narrow
+            # enough for ordinary scheduler jitter to sound like dropouts.
+            available = [item for item in state["frames"] if item[0] > after_sequence]
+            if len(available) > 5:
+                available = available[-5:]
+            if available:
+                frame = available[0]
+        return frame[0], frame[1], state["last_frame_ts"]
+
+
+class SoundCardInputCapture:
+    def __init__(self, device_id):
+        self.device_id = str(device_id or "").strip()
+        self.frame_key = f"device:{self.device_id}"
+        self.stop_event = threading.Event()
+        self.process = None
+        self.references = 0
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        reported_audio = False
+        while not self.stop_event.is_set():
+            process = None
+            try:
+                process = subprocess.Popen(["arecord", "-q", "-D", self.device_id, "-t", "raw", "-f", "S16_LE", "-r", str(ENDPOINT_PCM_SAMPLE_RATE), "-c", str(ENDPOINT_PCM_CHANNELS), "--period-size", str(ENDPOINT_PCM_SAMPLES_PER_CHANNEL), "--buffer-size", str(ENDPOINT_PCM_SAMPLES_PER_CHANNEL * 2), "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+                self.process = process
+                log(f"sound card input capture reserved device={self.device_id}")
+                while not self.stop_event.is_set() and process.poll() is None:
+                    frame = sound_card_read_exact(process.stdout, ENDPOINT_PCM_FRAME_BYTES, self.stop_event, process)
+                    if frame is None:
+                        break
+                    sound_card_publish_input_frame(self.frame_key, frame)
+                    if not reported_audio:
+                        samples = struct.unpack("<1920h", frame)
+                        peak = max((abs(sample) for sample in samples), default=0)
+                        log(f"sound card input capture received first frame device={self.device_id} peak={peak}")
+                        reported_audio = True
+                if process.poll() is not None and process.stderr is not None:
+                    detail = process.stderr.read().decode("utf-8", "replace").strip()
+                    log(f"sound card input capture stopped device={self.device_id} exit={process.returncode} detail={detail or 'none'}")
+            except Exception as exc:
+                log(f"sound card input capture failed device={self.device_id}: {exc}")
+            finally:
+                self.process = None
+                if process is not None:
+                    try:
+                        if process.poll() is None:
+                            process.terminate()
+                    except Exception:
+                        pass
+                    try:
+                        process.wait(timeout=1)
+                    except Exception:
+                        try:
+                            process.kill()
+                            process.wait(timeout=1)
+                        except Exception:
+                            pass
+                    for stream in (process.stdout, process.stderr):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except Exception:
+                                pass
+            self.stop_event.wait(STANDBY_RECONNECT_BACKOFF)
+
+    def read_frame(self, after_sequence=0, stop_event=None, timeout=0.1):
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while not self.stop_event.is_set() and not (stop_event and stop_event.is_set()):
+            sequence, frame, frame_ts = sound_card_input_frame_state(self.frame_key, after_sequence)
+            if sequence is not None:
+                return sequence, frame, frame_ts
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if stop_event is not None:
+                stop_event.wait(min(0.02, remaining))
+            else:
+                self.stop_event.wait(min(0.02, remaining))
+        return None, None, 0.0
+
+    def stop(self):
+        self.stop_event.set()
+        process = self.process
+        if process is not None:
+            try:
+                process.terminate()
+            except Exception:
+                pass
+
+
+def sound_card_input_capture_acquire(device_id):
+    device_id = str(device_id or "").strip()
+    if not device_id:
+        raise ValueError("Select an audio input device.")
+    with sound_card_capture_lock:
+        capture = sound_card_captures.get(device_id)
+        if capture is None or capture.stop_event.is_set():
+            capture = SoundCardInputCapture(device_id)
+            sound_card_captures[device_id] = capture
+        capture.references += 1
+        return capture
+
+
+def sound_card_input_capture_release(capture):
+    if capture is None:
+        return
+    with sound_card_capture_lock:
+        capture.references = max(0, capture.references - 1)
+        if capture.references:
+            return
+        if sound_card_captures.get(capture.device_id) is capture:
+            sound_card_captures.pop(capture.device_id, None)
+    capture.stop()
+
+
+def sound_card_input_worker_active(endpoint_id):
+    row_id = str(endpoint_id or "").strip()
+    runtime = globals().get("sound_card_runtime")
+    if not row_id or runtime is None:
+        return False
+    with runtime.lock:
+        if row_id not in runtime.input_workers:
+            return False
+    _sequence, _frame, frame_ts = sound_card_input_frame_state(row_id)
+    return frame_ts > 0 and time.monotonic() - frame_ts < STANDBY_HEALTHY_WINDOW
+
+
+def sound_card_input_endpoint_for_device(device_id):
+    device_id = str(device_id or "").strip()
+    runtime = globals().get("sound_card_runtime")
+    if not device_id or runtime is None:
+        return ""
+    for row in sound_card_rows():
+        if str(row.get("direction") or "output").strip().lower() != "input":
+            continue
+        config = sound_card_input_config(row)
+        row_id = str(row.get("id") or "")
+        if config.get("enabled", True) and str(config.get("device_id") or "").strip() == device_id:
+            return row_id
+    return ""
+
+
+def sound_card_read_exact(stream, size, stop_event, process):
+    data = bytearray()
+    while len(data) < size and not stop_event.is_set():
+        try:
+            ready, _, _ = select.select([stream], [], [], 0.1)
+        except (OSError, ValueError):
+            return None
+        if not ready:
+            if process.poll() is not None:
+                return None
+            continue
+        chunk = stream.read(size - len(data))
+        if not chunk:
+            return None
+        data.extend(chunk)
+    return bytes(data) if len(data) == size else None
+
+
+def sound_card_gpio_open(device, line, bias):
+    device = str(device or "").strip()
+    if not device:
+        return None, None
+    try:
+        import gpiod
+        if hasattr(gpiod, "request_lines"):
+            settings_type = gpiod.LineSettings
+            direction = gpiod.line.Direction.INPUT
+            bias_value = {
+                "auto": gpiod.line.Bias.AS_IS,
+                "pull_up": gpiod.line.Bias.PULL_UP,
+                "pull_down": gpiod.line.Bias.PULL_DOWN,
+                "disabled": gpiod.line.Bias.DISABLED,
+            }.get(str(bias or "auto"), gpiod.line.Bias.AS_IS)
+            request = gpiod.request_lines(device, consumer="Open Paging Server", config={int(line): settings_type(direction=direction, bias=bias_value)})
+            return request, lambda handle: handle.get_value(int(line)) == gpiod.line.Value.ACTIVE
+        chip = gpiod.Chip(device)
+        gpio_line = chip.get_line(int(line))
+        gpio_line.request(consumer="Open Paging Server", type=gpiod.LINE_REQ_DIR_IN)
+        return (chip, gpio_line), lambda handle: bool(handle[1].get_value())
+    except Exception:
+        return None, None
+
+
+class BuiltinSoundCardWeb:
+    def forms(self):
+        return {
+            "output": {"label": "Audio out (Line-out)", "description": "Send broadcasts from Open Paging Server to a listening device such as speakers"},
+            "input": {"label": "Audio in (Line-in)", "description": "Rebroadcast audio from other devices or systems to Open Paging Server"},
+        }
+
+    def render_form(self, form_type, request, conn_factory, page, user):
+        ensure_sound_card_schema()
+        if not sound_system_is_enabled():
+            return page(SOUND_CARD_NAME, "<p>Sound system is disabled.</p>", "endpoints", user, status=403)
+        if form_type not in self.forms():
+            return page("Endpoint Form", "<h1>Endpoint form not found</h1>", "endpoints", user, status=404)
+        error = ""
+        values = {"device_token": request.form.get("device_token", ""), "device_name": request.form.get("device_name", "")}
+        direction = "input" if form_type == "input" else "output"
+        if request.method == "POST":
+            try:
+                token = str(values["device_token"] or "").strip()
+                name = str(values["device_name"] or "").strip()
+                if not token or not name:
+                    raise ValueError("Select an audio input." if direction == "input" else "Select an audio output.")
+                if direction == "input":
+                    config = sound_card_input_config_from_request(request)
+                    sip_execute(f"INSERT INTO `{SOUND_CARD_TABLE}` (`device_token`, `device_name`, `direction`, `config_json`) VALUES (%s,%s,'input',%s)", (token, name, json.dumps(config)))
+                else:
+                    config = sound_card_output_config_from_request(request)
+                    sip_execute(f"INSERT INTO `{SOUND_CARD_TABLE}` (`device_token`, `device_name`, `direction`, `config_json`) VALUES (%s,%s,'output',%s)", (token, name, json.dumps(config)))
+                return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+            except ValueError as exc:
+                error = str(exc)
+            except Exception as exc:
+                error = "That audio output has already been added." if "duplicate" in str(exc).lower() else str(exc)
+            values["config_json"] = json.dumps(request.form.to_dict(flat=True))
+        return page(self.forms()[form_type]["label"], sip_form_frame(sound_card_input_form_html(values, error) if direction == "input" else sound_card_form_html(values, error)), "endpoints", user)
+
+    def render_action(self, action, endpoint_id, request, conn_factory, page, user):
+        ensure_sound_card_schema()
+        kind, _, row_id = str(endpoint_id or "").partition("-")
+        if action not in {"edit", "delete"} or kind not in {"output", "input"} or not row_id.isdigit():
+            return page("Endpoint Action", "<h1>Invalid endpoint action</h1>", "endpoints", user, status=400)
+        row = sound_card_row(row_id)
+        if not row:
+            return page("Endpoint Action", "<h1>Endpoint not found</h1>", "endpoints", user, status=404)
+        error = ""
+        if request.method == "POST":
+            if action == "delete":
+                sip_execute(f"DELETE FROM `{SOUND_CARD_TABLE}` WHERE id=%s", (row_id,))
+                return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint deleted.</p>", "endpoints", user)
+            try:
+                if kind == "input":
+                    token = str(request.form.get("device_token") or "").strip()
+                    name = str(request.form.get("device_name") or "").strip()
+                    if not token or not name:
+                        raise ValueError("Select an audio input.")
+                    config = sound_card_input_config_from_request(request)
+                    sip_execute(f"UPDATE `{SOUND_CARD_TABLE}` SET device_token=%s, device_name=%s, config_json=%s WHERE id=%s", (token, name, json.dumps(config), row_id))
+                    return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+                token = str(request.form.get("device_token") or "").strip()
+                name = str(request.form.get("device_name") or "").strip()
+                if not token or not name:
+                    raise ValueError("Select an audio output.")
+                volume_value = request.form.get("volume")
+                if volume_value not in (None, ""):
+                    try:
+                        volume_number = int(volume_value)
+                    except (TypeError, ValueError):
+                        raise ValueError("Choose a system output level from 0 to 100.")
+                    if not 0 <= volume_number <= 100:
+                        raise ValueError("Choose a system output level from 0 to 100.")
+                    selected_device = sound_card_resolve_device(token, name, probe=False)
+                    if selected_device is None:
+                        raise ValueError("The selected audio output is disconnected.")
+                    sound_card_set_alsa_volume(selected_device, volume_number)
+                config = sound_card_output_config_from_request(request)
+                sip_execute(
+                    f"UPDATE `{SOUND_CARD_TABLE}` SET device_token=%s, device_name=%s, config_json=%s WHERE id=%s",
+                    (token, name, json.dumps(config), row_id),
+                )
+                return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+            except ValueError as exc:
+                error = str(exc)
+            except Exception as exc:
+                error = "That audio output has already been added." if "duplicate" in str(exc).lower() else str(exc)
+            row.update({
+                "device_token": request.form.get("device_token", ""),
+                "device_name": request.form.get("device_name", ""),
+                "volume": request.form.get("volume", ""),
+                "config_json": json.dumps(request.form.to_dict(flat=True)),
+            })
+        if action == "delete":
+            body = f'<form method="post" class="grid surface"><p class="meta">Delete {h(row.get("device_name") or endpoint_id)}?</p><button class="danger" type="submit">Delete Endpoint</button></form>'
+        else:
+            body = sound_card_input_form_html(row, error) if kind == "input" else sound_card_form_html(row, error)
+        return page("Endpoint Action", sip_form_frame(body), "endpoints", user)
+
+    def render_settings(self, request, conn_factory, page, user):
+        return page(SOUND_CARD_NAME, "<p>No additional settings are required for Sound card.</p>", "endpoints", user)
+
+
+class SoundCardPlayback:
+    def __init__(self, row, internal_codec, linein_gain="0"):
+        self.row = row
+        self.codec = normalize_internal_streaming_codec(internal_codec)
+        self.linein_gain = multicast_rtp_clean_gain(linein_gain, "0")
+        self.channels = 2 if self.codec == INTERNAL_STREAMING_CODEC_PCM else 1
+        self.sample_rate = 48000 if self.channels == 2 else 8000
+        self.pending = bytearray()
+        self.lock = threading.Lock()
+        self.closed = False
+        device_info = sound_card_resolve_device(row.get("device_token"), row.get("device_name"), probe=False)
+        if device_info is None:
+            raise RuntimeError("Audio output is disconnected")
+        self.backend = device_info.get("backend") or "miniaudio"
+        self.process = None
+        self.device = None
+        self.generator = None
+        if self.backend == "alsa":
+            period_frames = max(1, int(self.sample_rate * ENDPOINT_PCM_FRAME_MS / 1000))
+            buffer_frames = period_frames * 2
+            self.process = subprocess.Popen(
+                [
+                    "aplay", "-q", "-D", device_info["alsa_device"],
+                    "-t", "raw", "-f", "S16_LE",
+                    "-r", str(self.sample_rate), "-c", str(self.channels),
+                    "--period-size", str(period_frames),
+                    "--buffer-size", str(buffer_frames),
+                    # Start as soon as the first 20 ms period is available
+                    # instead of waiting for the entire buffer to fill.
+                    "--start-delay", str(-ENDPOINT_PCM_FRAME_MS * 1000),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            time.sleep(0.05)
+            if self.process.poll() is not None:
+                detail = self.process.stderr.read().decode("utf-8", "replace").strip()
+                raise RuntimeError(detail or "Audio output is disconnected")
+        else:
+            import miniaudio
+            self.device = miniaudio.PlaybackDevice(
+                output_format=miniaudio.SampleFormat.SIGNED16,
+                nchannels=self.channels,
+                sample_rate=self.sample_rate,
+                buffersize_msec=40,
+                device_id=device_info["device_id"],
+                app_name="Open Paging Server",
+            )
+            self.generator = self._audio_generator()
+            next(self.generator)
+            self.device.start(self.generator)
+
+    def _audio_generator(self):
+        required_frames = yield b""
+        while not self.closed:
+            byte_count = max(1, int(required_frames or 1)) * self.channels * 2
+            with self.lock:
+                data = bytes(self.pending[:byte_count])
+                del self.pending[:byte_count]
+            if len(data) < byte_count:
+                data += b"\x00" * (byte_count - len(data))
+            required_frames = yield data
+
+    def write(self, chunk):
+        data = bytes(chunk or b"")
+        if self.codec == INTERNAL_STREAMING_CODEC_PCMU:
+            if self.linein_gain != "0":
+                data = apply_gain_ulaw_frame(data, self.linein_gain)
+            data = b"".join(ULAW_TO_PCM16LE_TABLE[value] for value in data)
+        elif self.linein_gain != "0":
+            data = apply_gain_endpoint_pcm_frame(data, self.linein_gain)
+        if self.backend == "alsa":
+            if self.process is None or self.process.poll() is not None or self.process.stdin is None:
+                raise RuntimeError("Audio output disconnected during playback")
+            self.process.stdin.write(data)
+            self.process.stdin.flush()
+            return
+        with self.lock:
+            self.pending.extend(data)
+            max_bytes = int(self.sample_rate * self.channels * 2 * 0.2)
+            if len(self.pending) > max_bytes:
+                drop_bytes = len(self.pending) - max_bytes
+                drop_bytes -= drop_bytes % (self.channels * 2)
+                if drop_bytes:
+                    del self.pending[:drop_bytes]
+
+    def close(self):
+        self.closed = True
+        if self.process is not None:
+            try:
+                if self.process.stdin is not None:
+                    self.process.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.process.wait(timeout=1)
+            except Exception:
+                try:
+                    self.process.terminate()
+                except Exception:
+                    pass
+            return
+        try:
+            if self.device is not None:
+                self.device.stop()
+        except Exception:
+            pass
+        try:
+            if self.device is not None:
+                self.device.close()
+        except Exception:
+            pass
+
+
+class SoundCardStandbyOutput:
+    def __init__(self, row, on_idle):
+        self.row_id = str(row.get("id") or "")
+        self.key = self.row_id
+        self.lock = threading.Lock()
+        self.playback = SoundCardPlayback(row, INTERNAL_STREAMING_CODEC_PCM)
+        self.standby = StandbyEngine(sound_card_output_standby_row(row))
+        self.standby.start()
+        self.sources = {}
+        self.active_broadcasts = {}
+        self.active_check_at = 0.0
+        self.last_active = time.monotonic()
+        self.stop_event = threading.Event()
+        self.on_idle = on_idle
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def is_streaming_audio(self):
+        with self.lock:
+            return bool(self.sources) or (self.standby is not None and self.standby.mode == "rebroadcast")
+
+    def update_config(self, row):
+        config_row = sound_card_output_standby_row(row)
+        new_key = standby_config_key(config_row)
+        with self.lock:
+            current = self.standby
+            current_key = current.config_key if current is not None else None
+            current_stream = current.stream_key if current is not None else None
+        new_stream = standby_stream_key(config_row)
+        if new_key == current_key:
+            return
+        if current is not None and new_stream is not None and new_stream == current_stream:
+            current.apply_live(config_row)
+            return
+        engine = build_standby_engine(config_row)
+        with self.lock:
+            old = self.standby
+            self.standby = engine
+        if old is not None:
+            old.stop()
+
+    def attach_source(self, stream_id, priority="Normal", klass="message", linein_gain="0"):
+        source = MulticastRTPSource(priority=priority, klass=klass, instant_ready=True, linein_gain=linein_gain)
+        with self.lock:
+            if self.stop_event.is_set():
+                return None
+            previous = self.sources.pop(stream_id, None)
+            self.sources[stream_id] = source
+            self.last_active = time.monotonic()
+        if previous is not None:
+            previous.close()
+        return source
+
+    def detach_source(self, stream_id):
+        with self.lock:
+            source = self.sources.pop(stream_id, None)
+        if source is not None:
+            source.close()
+
+    def receive_audio(self, stream_id, chunk):
+        pcm = coerce_endpoint_pcm_audio(chunk)
+        if not pcm:
+            return
+        with self.lock:
+            source = self.sources.get(stream_id)
+        if source is not None:
+            source.receive_audio(pcm)
+
+    def register_broadcast(self, broadcast_id, priority, klass, metadata):
+        broadcast_id = str(broadcast_id or "").strip()
+        if not broadcast_id:
+            return
+        meta = metadata or {}
+        expires_at = sip_parse_datetime_value(meta.get("expires"))
+        try:
+            record = fetch_active_broadcast(broadcast_id)
+        except Exception:
+            record = None
+        confirmed = isinstance(record, dict) and str(record.get("delivery") or "").strip().lower() not in {"expired", "cancelled"}
+        with self.lock:
+            existing = self.active_broadcasts.get(broadcast_id)
+            self.active_broadcasts[broadcast_id] = {"priority": priority if priority in VALID_MESSAGE_PRIORITIES else "Normal", "klass": klass, "expires_at": expires_at, "registered_at": time.monotonic(), "confirmed": confirmed or bool(existing and existing.get("confirmed"))}
+            self.active_check_at = 0.0
+
+    def current_active_broadcasts(self):
+        with self.lock:
+            items = list(self.active_broadcasts.items())
+            do_check = time.monotonic() >= self.active_check_at
+            if do_check:
+                self.active_check_at = time.monotonic() + 1.0
+        now_mono = time.monotonic()
+        now_dt = datetime.now()
+        alive = []
+        drop = []
+        for bid, info in items:
+            if info.get("expires_at") is not None and now_dt >= info["expires_at"]:
+                drop.append(bid)
+                continue
+            if do_check:
+                try:
+                    record = fetch_active_broadcast(bid)
+                except Exception:
+                    record = False
+                if record is None:
+                    if info.get("confirmed") or now_mono - info.get("registered_at", now_mono) >= 15:
+                        drop.append(bid)
+                        continue
+                elif isinstance(record, dict):
+                    if str(record.get("delivery") or "").strip().lower() in {"expired", "cancelled"}:
+                        drop.append(bid)
+                        continue
+                    info["confirmed"] = True
+            alive.append(info)
+        if drop:
+            with self.lock:
+                for bid in drop:
+                    self.active_broadcasts.pop(bid, None)
+        return alive
+
+    def compose(self, message_frames, standby):
+        in_effect = bool(self.sources)
+        audio_priority = None
+        lifetime_priority = None
+        dominant_class = None
+        best_audio = None
+        best_any = None
+        with self.lock:
+            sources = list(self.sources.values())
+        for source in sources:
+            frame, _finished = source.next_frame()
+            if frame is not None:
+                message_frames.append(frame)
+                order = MESSAGE_PRIORITY_ORDER.get(source.priority, 1)
+                if audio_priority is None or order > audio_priority[0]:
+                    audio_priority = (order, source.priority)
+                if best_audio is None or order > best_audio:
+                    best_audio = order
+                    dominant_class = source.klass
+            order = MESSAGE_PRIORITY_ORDER.get(source.priority, 1)
+            if lifetime_priority is None or order > lifetime_priority:
+                lifetime_priority = order
+            if best_any is None or order > best_any:
+                best_any = order
+                if dominant_class is None:
+                    dominant_class = source.klass
+        audio_order = audio_priority[0] if audio_priority is not None else None
+        for info in self.current_active_broadcasts():
+            in_effect = True
+            order = MESSAGE_PRIORITY_ORDER.get(info.get("priority"), 1)
+            if lifetime_priority is None or order > lifetime_priority:
+                lifetime_priority = order
+        return MulticastRTPEndpointChannel.compose_frame(self, standby, message_frames, in_effect, dominant_class, audio_order, lifetime_priority)
+
+    def run(self):
+        next_send = time.monotonic()
+        try:
+            while not self.stop_event.is_set():
+                with self.lock:
+                    standby = self.standby
+                    has_sources = bool(self.sources)
+                frame = self.compose([], standby)
+                if frame is None:
+                    frame = MULTICAST_RTP_SILENCE_FRAME
+                try:
+                    self.playback.write(frame)
+                except Exception as exc:
+                    log(f"sound card standby playback error endpoint={self.row_id}: {exc}")
+                    break
+                if has_sources:
+                    self.last_active = time.monotonic()
+                elif standby is None and time.monotonic() - self.last_active >= MULTICAST_RTP_IDLE_SECONDS:
+                    break
+                next_send += MULTICAST_RTP_FRAME_MS / 1000.0
+                delay = next_send - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                else:
+                    next_send = time.monotonic()
+        finally:
+            with self.lock:
+                standby = self.standby
+                self.standby = None
+            self.playback.close()
+            if standby is not None:
+                standby.stop()
+            self.on_idle(self.row_id, self)
+
+    def stop(self):
+        self.stop_event.set()
+        with self.lock:
+            standby = self.standby
+            self.standby = None
+            sources = list(self.sources.values())
+        for source in sources:
+            source.close()
+        if standby is not None:
+            standby.stop()
+
+
+def sound_card_output_standby_row(row):
+    normalized = dict(row or {})
+    normalized.update(sound_card_output_config(row))
+    return normalized
+
+
+class BuiltinSoundCardModule:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.streams = {}
+        self.output_channels = {}
+        self.input_workers = {}
+        self.input_worker_stop = threading.Event()
+        self.output_manager_stop = threading.Event()
+        self.input_manager = threading.Thread(target=self._manage_inputs, daemon=True)
+        self.output_manager = threading.Thread(target=self._manage_outputs, daemon=True)
+        self.input_manager.start()
+        self.output_manager.start()
+
+    def ensure_output_channel(self, row, force_linein_broadcast=False):
+        row_id = str((row or {}).get("id") or "")
+        config_row = sound_card_output_standby_row(row)
+        if standby_config_key(config_row) is None and not force_linein_broadcast:
+            return None
+        with self.lock:
+            channel = self.output_channels.get(row_id)
+        if channel is not None and not channel.stop_event.is_set():
+            return channel
+        try:
+            channel = SoundCardStandbyOutput(row, self._remove_output_channel)
+        except Exception as exc:
+            log(f"sound card standby start failed endpoint={row_id}: {exc}")
+            return None
+        with self.lock:
+            existing = self.output_channels.get(row_id)
+            if existing is None or existing.stop_event.is_set():
+                self.output_channels[row_id] = channel
+                return channel
+        channel.stop()
+        return existing
+
+    def _manage_outputs(self):
+        while not self.output_manager_stop.is_set():
+            try:
+                rows = [row for row in sound_card_rows() if str(row.get("direction") or "output") == "output"] if sound_system_is_enabled() else []
+                wanted = {}
+                for row in rows:
+                    config_row = sound_card_output_standby_row(row)
+                    if standby_config_key(config_row) is not None:
+                        wanted[str(row.get("id"))] = (row, config_row)
+                with self.lock:
+                    current = dict(self.output_channels)
+                for row_id, (row, config_row) in wanted.items():
+                    channel = current.get(row_id)
+                    if channel is None or channel.stop_event.is_set():
+                        try:
+                            channel = SoundCardStandbyOutput(row, self._remove_output_channel)
+                        except Exception as exc:
+                            log(f"sound card standby start failed endpoint={row_id}: {exc}")
+                            continue
+                        with self.lock:
+                            self.output_channels[row_id] = channel
+                    else:
+                        channel.update_config(config_row)
+                for row_id, channel in current.items():
+                    if row_id not in wanted:
+                        with self.lock:
+                            if self.output_channels.get(row_id) is channel:
+                                self.output_channels.pop(row_id, None)
+                        channel.stop()
+            except Exception as exc:
+                log(f"sound card output standby manager error: {exc}")
+            self.output_manager_stop.wait(2)
+
+    def _remove_output_channel(self, row_id, channel):
+        with self.lock:
+            if self.output_channels.get(str(row_id)) is channel:
+                self.output_channels.pop(str(row_id), None)
+
+    def _manage_inputs(self):
+        while not self.input_worker_stop.is_set():
+            try:
+                rows = [row for row in sound_card_rows() if str(row.get("direction") or "output") == "input"] if sound_system_is_enabled() else []
+                wanted = {str(row.get("id")): row for row in rows}
+                with self.lock:
+                    for row_id in list(self.input_workers):
+                        row = wanted.get(row_id)
+                        config = sound_card_input_config(row) if row else {}
+                        signature = str((row or {}).get("config_json") or "") + str((row or {}).get("device_token") or "")
+                        if row_id not in wanted or not config.get("enabled", True) or self.input_workers[row_id].get("signature") != signature:
+                            self.input_workers[row_id]["stop"].set()
+                            del self.input_workers[row_id]
+                    for row_id, row in wanted.items():
+                        config = sound_card_input_config(row)
+                        if not config.get("enabled", True) or row_id in self.input_workers:
+                            continue
+                        stop_event = threading.Event()
+                        worker = threading.Thread(target=self._run_input, args=(row, config, stop_event), daemon=True)
+                        signature = str(row.get("config_json") or "") + str(row.get("device_token") or "")
+                        self.input_workers[row_id] = {"stop": stop_event, "thread": worker, "signature": signature}
+                        worker.start()
+            except Exception as exc:
+                log(f"sound card input manager error: {exc}")
+            self.input_worker_stop.wait(2)
+
+    def _run_input(self, row, config, stop_event):
+        device = str(config.get("device_id") or "").strip()
+        if not device:
+            return
+        process = None
+        gpio_handle, gpio_read = sound_card_gpio_open(config.get("gpio_device"), config.get("gpio_line"), config.get("input_bias")) if config.get("detection_type") == "contact_closure" else (None, None)
+        sessions = {}
+        sessions_lock = threading.Lock()
+        starting_groups = set()
+        start_generations = {}
+        triggered = set()
+        tone_states = {}
+        start_retry_after = {}
+        last_sound = 0.0
+        loud_since = None
+        cutoff_until_clear = False
+        started_at = 0.0
+        jack_available = True
+        next_jack_check = 0.0
+        enabled_days = set(config.get("schedule_days") or [])
+        enabled_months = set(str(value) for value in config.get("schedule_months") or [])
+
+        def schedule_active():
+            if not config.get("schedule_enabled"):
+                return True
+            now = datetime.now()
+            if now.strftime("%A") not in enabled_days or str(now.month) not in enabled_months:
+                return False
+            start = str(config.get("schedule_start") or "00:00")
+            end = str(config.get("schedule_end") or "23:59")
+            current = now.strftime("%H:%M")
+            return start <= current <= end if start <= end else current >= start or current <= end
+
+        def start_group(group):
+            group = str(group or "").strip()
+            if not group or not schedule_active() or cutoff_until_clear or time.monotonic() < start_retry_after.get(group, 0):
+                return
+            with sessions_lock:
+                if group in sessions or group in starting_groups:
+                    return
+                starting_groups.add(group)
+                generation = start_generations.get(group, 0) + 1
+                start_generations[group] = generation
+
+            def start_session():
+                nonlocal started_at
+                session = None
+                try:
+                    from livepaged import WebLivePageSession
+                    session = WebLivePageSession("127.0.0.1", 0, group_id=group, sender=str(row.get("device_name") or "Sound card"), source_codec=configured_internal_streaming_codec())
+                    session.skip_page_tones = bool(config.get("skip_page_tones", True))
+                    session.skip_post_tones = session.skip_page_tones
+                    session.broadcast_name = (str(config.get("broadcast_name") or "").strip() or "Broadcast") if session.skip_page_tones else "Live Page"
+                    session.sender = str(row.get("device_name") or "Sound card")
+                    session.broadcast_type = "Line-in"
+                    session.preflight()
+                    session.enable_livepage_tracking()
+                    if session.pre_tones:
+                        session.web_audio_thread = threading.Thread(target=session.play_pre_tones, daemon=True)
+                        session.web_audio_thread.start()
+                    with sessions_lock:
+                        if start_generations.get(group) != generation or stop_event.is_set() or not schedule_active() or cutoff_until_clear:
+                            keep_session = False
+                        else:
+                            keep_session = True
+                            was_empty = not sessions
+                            sessions[group] = session
+                            if was_empty:
+                                started_at = time.monotonic()
+                    if keep_session:
+                        start_retry_after.pop(group, None)
+                    else:
+                        session.stop()
+                except Exception as exc:
+                    start_retry_after[group] = time.monotonic() + 3
+                    if session is not None:
+                        session.stop()
+                    log(f"sound card input live page start failed endpoint={row.get('id')} group={group}: {exc}")
+                finally:
+                    with sessions_lock:
+                        if start_generations.get(group) == generation:
+                            starting_groups.discard(group)
+
+            threading.Thread(target=start_session, daemon=True).start()
+
+        def active_sessions():
+            with sessions_lock:
+                return list(sessions.items())
+
+        def stop_group(group):
+            group = str(group or "").strip()
+            with sessions_lock:
+                start_generations[group] = start_generations.get(group, 0) + 1
+                starting_groups.discard(group)
+                session = sessions.pop(group, None)
+            if session is not None:
+                try:
+                    session.finish_page()
+                except Exception as exc:
+                    log(f"sound card input live page stop failed endpoint={row.get('id')}: {exc}")
+
+        capture = None
+        capture_sequence = 0
+        try:
+            capture = sound_card_input_capture_acquire(device)
+            while not stop_event.is_set() and sound_system_is_enabled():
+                sequence, chunk, frame_ts = capture.read_frame(capture_sequence, stop_event, 0.1)
+                if chunk is None:
+                    if active_sessions() and (frame_ts <= 0 or time.monotonic() - frame_ts >= STANDBY_HEALTHY_WINDOW):
+                        for group, _session in active_sessions():
+                            stop_group(group)
+                        triggered.clear()
+                        cutoff_until_clear = False
+                    continue
+                capture_sequence = sequence
+                sound_card_publish_input_frame(row.get("id"), chunk)
+                samples = struct.unpack("<1920h", chunk)
+                mono_samples = sound_card_pcm48_stereo_to_mono8(chunk)
+                peak = max((abs(value) for value in samples), default=0)
+                db = max(0, 96 + 20 * math.log10(max(peak, 1) / 32768))
+                now = time.monotonic()
+                mode = str(config.get("detection_type") or "sound_level")
+                if mode == "jack_detection" and now >= next_jack_check:
+                    jack_available = sound_card_alsa_jack_available(device)
+                    next_jack_check = now + 1
+                active_schedule = schedule_active()
+                if not active_schedule:
+                    for group, _session in active_sessions():
+                        stop_group(group)
+                    triggered.clear()
+                    loud_since = None
+                    cutoff_until_clear = True
+                    continue
+                if mode == "sound_level":
+                    minimum = float(config.get("minimum_db", 35))
+                    threshold = minimum
+                    maximum = config.get("maximum_db")
+                    too_loud = maximum not in (None, "") and db > float(maximum)
+                    if too_loud:
+                        for group, _session in active_sessions():
+                            stop_group(group)
+                        triggered.clear()
+                        loud_since = None
+                        cutoff_until_clear = True
+                    if db >= threshold and not too_loud:
+                        loud_since = loud_since or now
+                        last_sound = now
+                        delay = max(0, float(config.get("activation_delay_ms", 150)) / 1000)
+                        if now - loud_since >= delay and not cutoff_until_clear:
+                            for group in config.get("recipients") or []:
+                                start_group(group)
+                            triggered = {group for group, _session in active_sessions()}
+                    else:
+                        loud_since = None
+                    if now - last_sound >= max(0, float(config.get("silence_timeout", 5))):
+                        for group, _session in active_sessions():
+                            stop_group(group)
+                        triggered.clear()
+                        cutoff_until_clear = False
+                elif mode == "jack_detection":
+                    if not jack_available:
+                        for group, _session in active_sessions():
+                            stop_group(group)
+                        cutoff_until_clear = False
+                    elif not active_sessions() and not cutoff_until_clear:
+                        for group in config.get("recipients") or []:
+                            start_group(group)
+                elif mode == "inband_tones":
+                    for index, rule in enumerate(config.get("tone_rules") or []):
+                        freqs = rule.get("frequencies") or []
+                        if rule.get("template"):
+                            freqs = sound_card_dtmf_frequencies(rule.get("template"))
+                        key = f"tone:{index}"
+                        state = tone_states.setdefault(key, {"since": None, "last_detected": 0.0, "hits": 0, "fired": False})
+                        detected = bool(freqs and sound_card_tone_detect(mono_samples, freqs))
+                        if detected:
+                            if not state["hits"]:
+                                state["since"] = now
+                            state["hits"] = min(3, state["hits"] + 1)
+                            state["last_detected"] = now
+                        elif state["hits"] and now - state["last_detected"] > 0.12:
+                            state["since"] = None
+                            state["last_detected"] = 0.0
+                            state["hits"] = 0
+                            state["fired"] = False
+                            continue
+                        if not state["hits"] or state["since"] is None:
+                            continue
+                        elapsed_ms = (now - state["since"]) * 1000
+                        try:
+                            minimum_ms = max(0.0, float(rule.get("min_ms") or 0))
+                        except (TypeError, ValueError):
+                            minimum_ms = 100.0
+                        maximum_ms = rule.get("max_ms")
+                        try:
+                            maximum_ms = None if maximum_ms in (None, "") else max(0.0, float(maximum_ms))
+                        except (TypeError, ValueError):
+                            maximum_ms = None
+                        valid_duration = state["hits"] >= 3 and elapsed_ms >= minimum_ms and (maximum_ms is None or elapsed_ms <= maximum_ms)
+                        if valid_duration and not state["fired"]:
+                            state["fired"] = True
+                            group = str(rule.get("recipient") or "")
+                            direction = str(rule.get("direction") or "start")
+                            if direction == "start" and not cutoff_until_clear:
+                                start_group(group)
+                            elif direction == "end":
+                                stop_group(group)
+                                cutoff_until_clear = False
+                            if direction == "end":
+                                triggered = {item for item in triggered if not item.startswith(f"{group}:start:")}
+                    last_sound = now if peak > 100 else last_sound
+                elif mode == "contact_closure":
+                    try:
+                        if gpio_read is not None:
+                            high = bool(gpio_read(gpio_handle))
+                        else:
+                            line = int(config.get("gpio_line"))
+                            device_path = str(config.get("gpio_device") or "")
+                            value_path = Path(device_path) / "value" if device_path.startswith("/sys/class/gpio/gpio") else Path("/sys/class/gpio") / f"gpio{line}" / "value"
+                            high = value_path.exists() and value_path.read_text().strip() == "1"
+                        closed = high if config.get("contact_type") == "normally_closed" else not high
+                    except Exception:
+                        closed = False
+                    if closed:
+                        for group in config.get("recipients") or []:
+                            start_group(group)
+                    else:
+                        for group, _session in active_sessions():
+                            stop_group(group)
+                        cutoff_until_clear = False
+                maximum_duration = float(config.get("maximum_duration") or 0)
+                current_sessions = active_sessions()
+                if maximum_duration > 0 and current_sessions and now - started_at >= maximum_duration:
+                    for group, _session in current_sessions:
+                        stop_group(group)
+                    cutoff_until_clear = True
+                current_sessions = active_sessions()
+                if current_sessions and not schedule_active():
+                    for group, _session in current_sessions:
+                        stop_group(group)
+                current_sessions = active_sessions()
+                if current_sessions:
+                    from endpoints import LINEAR_TO_ULAW_TABLE
+                    ulaw_frame = bytes(LINEAR_TO_ULAW_TABLE[value & 0xffff] for value in mono_samples)
+                    for _group, session in current_sessions:
+                        session.forward_linein_source_pcm(chunk, ulaw_frame)
+        finally:
+            if capture is not None:
+                sound_card_input_capture_release(capture)
+            for group, _session in active_sessions():
+                stop_group(group)
+            if gpio_handle is not None:
+                try:
+                    if hasattr(gpio_handle, "release"):
+                        gpio_handle.release()
+                    elif isinstance(gpio_handle, tuple):
+                        gpio_handle[1].release()
+                        gpio_handle[0].close()
+                except Exception:
+                    pass
+
+    def get_endpoint_status(self):
+        return get_sound_card_endpoint_status()
+
+    def clear_endpoints(self):
+        with self.lock:
+            streams = list(self.streams.values())
+            self.streams.clear()
+            workers = list(self.input_workers.values())
+            self.input_workers.clear()
+            output_channels = list(self.output_channels.values())
+            self.output_channels.clear()
+        for worker in workers:
+            worker["stop"].set()
+        for entries in streams:
+            for entry in entries:
+                if isinstance(entry, tuple):
+                    entry[0].detach_source(entry[1])
+                else:
+                    entry.close()
+        for channel in output_channels:
+            channel.stop()
+
+    def handle_dispatch(self, action, stream_id, msg_id, sub_targets, metadata=None):
+        if action not in {"prepare_audio", "prepare_livepage"}:
+            return
+        if not sound_system_is_enabled():
+            mark_failed(SOUND_CARD_MODULE, stream_id)
+            return
+        rows = sound_card_rows_for_targets(sub_targets)
+        codec = (metadata or {}).get("internal_streaming_codec") or configured_internal_streaming_codec()
+        linein_broadcast = multicast_broadcast_is_linein(action, metadata, msg_id)
+        outputs = []
+        failed = False
+        for row in rows:
+            with self.lock:
+                channel = self.output_channels.get(str(row.get("id") or ""))
+            if channel is None and linein_broadcast:
+                channel = self.ensure_output_channel(row, force_linein_broadcast=True)
+            if channel is not None:
+                priority = multicast_priority_value(metadata or {})
+                klass = multicast_broadcast_class(action, metadata or {}, msg_id)
+                source = channel.attach_source(stream_id, priority, klass, linein_gain="0")
+                if source is not None:
+                    channel.register_broadcast(msg_id, priority, klass, metadata or {})
+                    outputs.append((channel, stream_id, source))
+                    continue
+            try:
+                outputs.append(SoundCardPlayback(row, codec, linein_gain="0"))
+            except Exception as exc:
+                failed = True
+                log(f"sound card unavailable endpoint={row.get('id')} stream={stream_id}: {exc}")
+        with self.lock:
+            old = self.streams.pop(stream_id, [])
+            self.streams[stream_id] = outputs
+        for entry in old:
+            if isinstance(entry, tuple):
+                entry[0].detach_source(entry[1])
+            else:
+                entry.close()
+        if outputs:
+            mark_ready(SOUND_CARD_MODULE, stream_id)
+        else:
+            mark_failed(SOUND_CARD_MODULE, stream_id)
+        if failed and outputs:
+            log(f"sound card stream partially failed stream={stream_id}")
+
+    def receive_audio(self, chunk, stream_id):
+        with self.lock:
+            outputs = list(self.streams.get(stream_id, []))
+        for entry in outputs:
+            if isinstance(entry, tuple):
+                entry[0].receive_audio(entry[1], chunk)
+            else:
+                entry.write(chunk)
+
+    def end_stream(self, stream_id):
+        with self.lock:
+            outputs = self.streams.pop(stream_id, [])
+        for entry in outputs:
+            if isinstance(entry, tuple):
+                entry[0].detach_source(entry[1])
+            else:
+                entry.close()
+
+    def shutdown(self):
+        self.input_worker_stop.set()
+        self.output_manager_stop.set()
+        self.clear_endpoints()
+
+
 def ensure_builtin_modules_loaded():
-    global siptrunks_runtime, multicast_rtp_runtime, http_request_runtime, service_monitor_runtime
+    global siptrunks_runtime, multicast_rtp_runtime, http_request_runtime, service_monitor_runtime, sound_card_runtime
     if siptrunks_runtime is None:
         siptrunks_runtime = BuiltinSipTrunksRuntime()
     with loaded_modules_lock:
@@ -9260,6 +11938,11 @@ def ensure_builtin_modules_loaded():
     with loaded_modules_lock:
         loaded_modules[SERVICE_MONITOR_MODULE] = service_monitor_runtime
         module_load_errors.pop(SERVICE_MONITOR_MODULE, None)
+    if sound_card_runtime is None:
+        sound_card_runtime = BuiltinSoundCardModule()
+    with loaded_modules_lock:
+        loaded_modules[SOUND_CARD_MODULE] = sound_card_runtime
+        module_load_errors.pop(SOUND_CARD_MODULE, None)
 
 
 def load_endpoint_web_module(module, missing_ok=False):
@@ -9271,6 +11954,8 @@ def load_endpoint_web_module(module, missing_ok=False):
         return BuiltinHttpRequestWeb()
     if module == SERVICE_MONITOR_MODULE:
         return BuiltinServiceMonitorWeb()
+    if module == SOUND_CARD_MODULE:
+        return BuiltinSoundCardWeb()
     if not safe_module_name(module):
         if missing_ok:
             return None
@@ -9719,11 +12404,13 @@ def module_info_type(module_name):
     if module_name == "siptrunks":
         return "Input+Output"
     if module_name == MULTICAST_RTP_MODULE:
-        return "Output"
+        return "Input+Output"
     if module_name == HTTP_REQUEST_MODULE:
         return "Output"
     if module_name == SERVICE_MONITOR_MODULE:
         return "Input"
+    if module_name == SOUND_CARD_MODULE:
+        return "Input+Output"
     package = discover_endpoint_packages(extract_if_trusted=False).get(module_name)
     if package and package.get("trusted"):
         manifest = package.get("manifest") or {}
@@ -9773,6 +12460,8 @@ def output_module_names():
         if module_name == MULTICAST_RTP_MODULE and multicast_rtp_endpoint_count() <= 0:
             continue
         if module_name == HTTP_REQUEST_MODULE and http_request_endpoint_count() <= 0:
+            continue
+        if module_name == SOUND_CARD_MODULE and sound_card_endpoint_count() <= 0:
             continue
         if module_is_output_capable(module_name, mod):
             names.append(module_name)
@@ -10418,13 +13107,31 @@ def sync_modules():
     with loaded_modules_lock:
         loaded_names = list(loaded_modules.keys())
     for module_dir in loaded_names:
-        if module_dir in {"siptrunks", MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE}:
+        if module_dir in {"siptrunks", MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE, SOUND_CARD_MODULE}:
             continue
         if module_dir not in enabled:
             try:
                 unload_module(module_dir)
             except Exception as exc:
                 log(f"unload_module error {module_dir}: {exc}")
+
+
+def schedule_module_sync():
+    """Start one slow third-party module synchronization without blocking IPC."""
+    global module_sync_thread
+    with module_sync_task_lock:
+        if module_sync_thread is not None and module_sync_thread.is_alive():
+            return module_sync_thread
+
+        def worker():
+            try:
+                sync_modules()
+            except Exception as exc:
+                log(f"background sync_modules error: {exc}")
+
+        module_sync_thread = threading.Thread(target=worker, name="endpoint-module-sync", daemon=True)
+        module_sync_thread.start()
+        return module_sync_thread
 
 
 def shutdown_all():
@@ -10736,6 +13443,9 @@ def handle_stream_prepare(
     stream_id = parts[1]
     msg_id = parts[2]
     targets = parts[3:]
+    multicast_linein_broadcast = "__OPS_RUNTIME_KIND_MULTICAST_LINEIN__" in targets
+    linein_broadcast = multicast_linein_broadcast or "__OPS_RUNTIME_KIND_LINEIN__" in targets
+    targets = [target for target in targets if target not in {"__OPS_RUNTIME_KIND_LINEIN__", "__OPS_RUNTIME_KIND_MULTICAST_LINEIN__"}]
     if internal_codec is None:
         internal_codec = (
             INTERNAL_STREAMING_CODEC_PCM
@@ -10757,6 +13467,8 @@ def handle_stream_prepare(
         return
     state = create_stream_state(stream_id, target_map)
     audio_metadata = internal_stream_audio_metadata(internal_codec)
+    if linein_broadcast:
+        audio_metadata["runtime_kind"] = "multicast_linein" if multicast_linein_broadcast else "linein"
     page_debug(
         f"handle_stream_prepare_contract action={action_name} stream={stream_id} "
         f"metadata={audio_metadata}"
@@ -10931,6 +13643,10 @@ def deliver_broadcast(stream_id, broadcast_id):
                     f"failed_modules={sorted(endpoint_state.failed_modules)} "
                     f"pending={sorted(endpoint_state.pending_modules)}"
                 )
+                if not endpoint_state.ready_modules and desktop_matched <= 0:
+                    finish_stream(stream_id)
+                    log(f"handle_broadcast all endpoints failed stream={stream_id} broadcast={broadcast_id}")
+                    return "failed"
             recording = None
             try:
                 recording = BroadcastRecordingWriter(broadcast_id)
@@ -11314,7 +14030,7 @@ def finalize_module_status(module_name, display_name, cached_entry, **fallback_f
 def handle_list_endpoints(conn):
     sync_error = None
     try:
-        sync_modules()
+        schedule_module_sync()
     except Exception as exc:
         sync_error = str(exc)
         log(f"list_endpoints sync error: {exc}")
@@ -11441,7 +14157,7 @@ def module_info_from_entry(module_name, entry):
 def handle_list_endpoint_modules(conn):
     sync_error = None
     try:
-        sync_modules()
+        schedule_module_sync()
     except Exception as exc:
         sync_error = str(exc)
         log(f"list_endpoint_modules sync error: {exc}")
@@ -11474,6 +14190,10 @@ def handle_list_endpoint_modules(conn):
                 }
             )
             web_path = Path()
+        if module_name in {MULTICAST_RTP_MODULE, SOUND_CARD_MODULE}:
+            info["input_type"] = "Input+Output"
+        if module_name == MULTICAST_RTP_MODULE:
+            info["description"] = MULTICAST_RTP_DESCRIPTION
         info["enabled"] = bool(states.get(module_name)) if trusted else False
         info["loaded"] = module_name in loaded_names
         info["trusted"] = trusted
@@ -11548,6 +14268,63 @@ def handle_ipc_client(conn):
             handle_ready(conn, parts)
         elif command == "LIST_ENDPOINTS":
             handle_list_endpoints(conn)
+        elif command == "LIST_SOUND_CARD_OUTPUTS":
+            outputs = sound_card_alsa_outputs(probe=True)
+            for output in outputs:
+                volume, control = sound_card_alsa_volume(output)
+                output["volume"] = volume
+                output["volume_control"] = control
+            conn.sendall(json.dumps({"ok": True, "outputs": outputs}, default=str).encode("utf-8") + b"\n")
+        elif command == "LIST_SOUND_CARD_INPUTS":
+            inputs = sound_card_inputs()
+            for audio_input in inputs:
+                volume, control = sound_card_alsa_input_volume(audio_input)
+                audio_input["volume"] = volume
+                audio_input["volume_control"] = control
+            conn.sendall(json.dumps({"ok": True, "inputs": inputs}, default=str).encode("utf-8") + b"\n")
+        elif command == "GET_SOUND_SYSTEM":
+            conn.sendall(json.dumps({"ok": True, "enabled": sound_system_is_enabled(), "volume": sound_system_master_volume()}).encode("utf-8") + b"\n")
+        elif command == "SET_SOUND_MASTER_VOLUME":
+            if len(parts) != 2 or not parts[1].isdigit() or not 0 <= int(parts[1]) <= 100:
+                conn.sendall(json.dumps({"ok": False, "error": "Choose a volume from 0 to 100."}).encode("utf-8") + b"\n")
+            else:
+                try:
+                    volume = sound_system_set_master_volume(int(parts[1]))
+                    conn.sendall(json.dumps({"ok": True, "volume": volume}).encode("utf-8") + b"\n")
+                except Exception as exc:
+                    conn.sendall(json.dumps({"ok": False, "error": str(exc)}).encode("utf-8") + b"\n")
+        elif command == "DELETE_SOUND_CARD_ENDPOINTS":
+            try:
+                delete_sound_card_endpoints()
+                conn.sendall(json.dumps({"ok": True}).encode("utf-8") + b"\n")
+            except Exception as exc:
+                conn.sendall(json.dumps({"ok": False, "error": str(exc)}).encode("utf-8") + b"\n")
+        elif command == "SET_SOUND_CARD_VOLUME":
+            if len(parts) != 3 or not parts[2].isdigit() or not 0 <= int(parts[2]) <= 100:
+                conn.sendall(json.dumps({"ok": False, "error": "Choose a volume from 0 to 100."}).encode("utf-8") + b"\n")
+            else:
+                output = next((item for item in sound_card_alsa_outputs(probe=True) if item.get("token") == parts[1]), None)
+                if output is None:
+                    conn.sendall(json.dumps({"ok": False, "error": "The selected ALSA output is unavailable."}).encode("utf-8") + b"\n")
+                else:
+                    try:
+                        volume = sound_card_set_alsa_volume(output, int(parts[2]))
+                        conn.sendall(json.dumps({"ok": True, "volume": volume}).encode("utf-8") + b"\n")
+                    except Exception as exc:
+                        conn.sendall(json.dumps({"ok": False, "error": str(exc)}).encode("utf-8") + b"\n")
+        elif command == "SET_SOUND_CARD_INPUT_VOLUME":
+            if len(parts) != 3 or not parts[2].isdigit() or not 0 <= int(parts[2]) <= 100:
+                conn.sendall(json.dumps({"ok": False, "error": "Choose a volume from 0 to 100."}).encode("utf-8") + b"\n")
+            else:
+                audio_input = next((item for item in sound_card_inputs() if item.get("token") == parts[1]), None)
+                if audio_input is None:
+                    conn.sendall(json.dumps({"ok": False, "error": "The selected ALSA input is unavailable."}).encode("utf-8") + b"\n")
+                else:
+                    try:
+                        volume = sound_card_set_alsa_input_volume(audio_input, int(parts[2]))
+                        conn.sendall(json.dumps({"ok": True, "volume": volume}).encode("utf-8") + b"\n")
+                    except Exception as exc:
+                        conn.sendall(json.dumps({"ok": False, "error": str(exc)}).encode("utf-8") + b"\n")
         elif command == "LIST_ENDPOINT_MODULES":
             handle_list_endpoint_modules(conn)
         else:

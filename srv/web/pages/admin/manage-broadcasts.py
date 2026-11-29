@@ -168,6 +168,11 @@ def delivery_state_label(record):
 
 
 def kind_label(record):
+    runtime_kind = str((record or {}).get("runtime_kind") or "").strip().lower()
+    if runtime_kind == "linein":
+        return "Sound card Line-in"
+    if runtime_kind == "multicast_linein":
+        return "Multicast Line-in"
     if record_is_livepage(record):
         return "Page"
     if record_is_bell(record):
@@ -190,6 +195,8 @@ def priority_badge(record):
 
 
 def title_label(record):
+    if str((record or {}).get("runtime_kind") or "").strip().lower() in {"linein", "multicast_linein"}:
+        return str(record.get("name") or "Broadcast").strip()
     if record_is_livepage(record):
         return "Page"
     return str(record.get("name") or kind_label(record) or "Broadcast").strip()
@@ -197,6 +204,11 @@ def title_label(record):
 
 def sender_label(record):
     sender = str((record or {}).get("sender") or "").strip()
+    runtime_kind = str((record or {}).get("runtime_kind") or "").strip().lower()
+    if runtime_kind == "linein":
+        return sender or "Sound card"
+    if runtime_kind == "multicast_linein":
+        return sender or "Multicast RTP"
     if record_is_bell(record) and sender.lower() == "belld":
         return ""
     return sender or "System"

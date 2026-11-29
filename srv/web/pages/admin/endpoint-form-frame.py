@@ -209,7 +209,10 @@ def handle_request():
         return Response("Endpoint forms not found", status=404, mimetype="text/plain")
 
     if not form_type:
-        return chooser_response(module, forms)
+        if len(forms) == 1:
+            form_type = next(iter(forms))
+        else:
+            return chooser_response(module, forms)
 
     endpoint_form = forms.get(form_type)
     if not isinstance(endpoint_form, dict):

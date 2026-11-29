@@ -427,7 +427,9 @@ def execute_schema(cursor):
             page_pre_tone TEXT DEFAULT NULL,
             page_post_tone TEXT DEFAULT NULL,
             owner_user_id INT DEFAULT NULL,
-            suspend_bells_on_emergency TINYINT(1) NOT NULL DEFAULT 0
+            suspend_bells_on_emergency TINYINT(1) NOT NULL DEFAULT 0,
+            hidden_from_users TINYINT(1) NOT NULL DEFAULT 0,
+            show_hidden_to_admins TINYINT(1) NOT NULL DEFAULT 0
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
         """,
         """
@@ -722,6 +724,7 @@ def seed_defaults(cursor, webserver_http_port, insecure_sip_port):
         ),
         ("show_online_docs", "1", "Show GUI links to docs.openpagingserver.org (0/1)"),
         ("allow_multicast_gateway", "1", "Allow Multicast Gateway connections to this server (0/1)"),
+        ("sound_system_enabled", "1", "Enable the sound card output system (0/1)"),
         ("disable_all_recipients", "0", ""),
         ("allow_user_custom_css", "1", "Allow users to set their own custom CSS (0/1)"),
         ("internal_streaming_codec", internal_streaming_codec, "This parameter defines which codec the paging server uses between internal processes"),

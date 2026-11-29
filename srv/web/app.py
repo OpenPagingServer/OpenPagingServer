@@ -2795,6 +2795,17 @@ def filter_group_rows_for_user(user, rows):
     return [row for row in rows or [] if str((row or {}).get("id") or "").strip() in allowed]
 
 
+def filter_group_rows_for_user_interface(user, rows):
+    visible = []
+    for row in rows or []:
+        group = row or {}
+        hidden = str(group.get("hidden_from_users") or "").strip().lower() in {"1", "true", "yes", "on"}
+        show_to_admins = str(group.get("show_hidden_to_admins") or "").strip().lower() in {"1", "true", "yes", "on"}
+        if not hidden or (is_admin_user(user) and show_to_admins):
+            visible.append(group)
+    return visible
+
+
 def filter_message_rows_for_user(user, rows):
     allowed = accessible_message_ids_for_user(user)
     if allowed is None:
@@ -5205,7 +5216,6 @@ def desktop_eligible_users():
         """
         SELECT id, username, role
         FROM users
-        WHERE role IS NULL OR role = '' OR role NOT IN ('receiver', 'tempreceiver')
         ORDER BY username ASC
         """
     )
@@ -5290,8 +5300,9 @@ def endpoint_availability_map(endpoint_payload):
 def all_group_ids_value(user=None):
     if all_recipients_disabled(settings()):
         return ""
-    rows = query_all("SELECT id, owner_user_id FROM `groups` ORDER BY name ASC")
+    rows = query_all("SELECT * FROM `groups` ORDER BY name ASC")
     rows = filter_group_rows_for_user(user, rows)
+    rows = filter_group_rows_for_user_interface(user, rows)
     ids = [str(row.get("id") or "").strip() for row in rows if str(row.get("id") or "").strip()]
     return ".".join(ids) if ids else "0"
 
@@ -5378,6 +5389,7 @@ def builtin_endpoint_modules():
     multicast_web_mod, multicast_web_error = safe_load_endpoint_web_module(endpoints.MULTICAST_RTP_MODULE, trusted=True)
     http_request_web_mod, http_request_web_error = safe_load_endpoint_web_module(endpoints.HTTP_REQUEST_MODULE, trusted=True)
     service_monitor_web_mod, service_monitor_web_error = safe_load_endpoint_web_module(endpoints.SERVICE_MONITOR_MODULE, trusted=True)
+    sound_card_web_mod, sound_card_web_error = safe_load_endpoint_web_module(endpoints.SOUND_CARD_MODULE, trusted=True)
     return {
         "siptrunks": {
             "module": "siptrunks",
@@ -5450,6 +5462,24 @@ def builtin_endpoint_modules():
             "web_load_error": service_monitor_web_error,
             "has_settings_page": False,
             "has_forms": bool(getattr(service_monitor_web_mod, "forms", None)) if service_monitor_web_mod else False,
+        },
+        endpoints.SOUND_CARD_MODULE: {
+            "module": endpoints.SOUND_CARD_MODULE,
+            "name": endpoints.SOUND_CARD_NAME,
+            "description": endpoints.SOUND_CARD_DESCRIPTION,
+            "developer": "Open Paging Server",
+            "input_type": "Output",
+            "version": endpoints.OPS_VERSION,
+            "enabled": True,
+            "loaded": True,
+            "trusted": True,
+            "can_load": True,
+            "system_builtin": True,
+            "input_capable": False,
+            "output_capable": True,
+            "web_load_error": sound_card_web_error,
+            "has_settings_page": False,
+            "has_forms": bool(getattr(sound_card_web_mod, "forms", None)) if sound_card_web_mod else False,
         },
     }
 
@@ -6878,6 +6908,11 @@ def settings_polices():
 @alias("/admin/settings/multicast-gateway", methods=["GET", "POST"])
 def settings_multicast_gateway():
     return dispatch_web_page("admin/settings/multicast-gateway")
+
+
+@alias("/admin/settings/sound-card", methods=["GET", "POST"])
+def settings_sound_card():
+    return dispatch_web_page("admin/settings/sound-card")
 
 
 @alias("/admin/settings/identity", methods=["GET", "POST"])

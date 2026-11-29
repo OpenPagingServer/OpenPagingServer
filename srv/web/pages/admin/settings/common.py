@@ -152,6 +152,7 @@ def settings_tabs(active):
         ("polices", "Polices", "/admin/settings/polices"),
         ("login", "Login", "/admin/settings/login"),
         ("identity", "Identity", "/admin/settings/identity"),
+        ("sound-card", "Sound card", "/admin/settings/sound-card"),
         ("sip", "SIP", "/admin/settings/sip"),
         ("web", "Web", "/admin/settings/web"),
         ("api", "API", "/admin/settings/api"),

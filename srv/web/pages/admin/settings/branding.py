@@ -121,6 +121,16 @@ def handle_request():
     .message-icon-asset-status{{font-size:.83em;margin-top:8px;color:var(--ops-accent)}}
     .message-icon-asset-card.unsupported .message-icon-asset-status{{color:#a50e0e}}
     .message-icon-picker-empty{{grid-column:1/-1;padding:28px;border:1px dashed #dadce0;border-radius:16px;text-align:center;color:#5f6368;background:#f8fafd}}
+    html[data-theme="light"] .message-icon-preview{{background:#f8fafd;border-color:#e0e0e0;color:#5f6368}}
+    html[data-theme="light"] .message-icon-meta,html[data-theme="light"] .message-icon-asset-meta{{color:#666}}
+    html[data-theme="light"] .login-settings button.message-icon-clear{{background:#fff;border-color:#dadce0;color:#374151}}
+    html[data-theme="light"] .message-icon-picker-modal{{background:#fff}}
+    html[data-theme="light"] .message-icon-picker-header{{border-bottom-color:#eee}}
+    html[data-theme="light"] .login-settings button.message-icon-picker-close{{color:#666}}
+    html[data-theme="light"] .login-settings button.message-icon-asset-card{{background:#fff;border-color:#dadce0;box-shadow:0 1px 2px rgba(60,64,67,.08)}}
+    html[data-theme="light"] .login-settings button.message-icon-asset-card:hover{{background:#fff;border-color:#b6c8e1;box-shadow:0 4px 10px rgba(60,64,67,.12)}}
+    html[data-theme="light"] .message-icon-asset-preview{{background:#f1f3f4;color:#5f6368}}
+    html[data-theme="light"] .message-icon-picker-empty{{background:#f8fafd;border-color:#dadce0;color:#5f6368}}
     @media(max-width:767px){{.message-icon-picker-modal{{width:calc(100vw - 20px);max-height:calc(100vh - 20px)}}.message-icon-picker-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}
     @media(prefers-color-scheme:dark){{.message-icon-preview{{background:#252525;border-color:#333;color:#bbb}}.message-icon-meta{{color:#aaa}}.login-settings button.message-icon-clear{{background:#252525;border-color:#444;color:#e5e7eb}}.message-icon-picker-modal{{background:#1e1e1e}}.message-icon-picker-header{{border-bottom-color:#333}}.login-settings button.message-icon-picker-close{{color:#aaa}}.login-settings button.message-icon-asset-card{{background:#252525;border-color:#3a3a3a;box-shadow:none}}.login-settings button.message-icon-asset-card:hover{{background:#252525;border-color:#4a4a4a;box-shadow:none}}.login-settings button.message-icon-asset-card.selected{{border-color:var(--ops-accent);box-shadow:0 0 0 2px rgba(200,101,76,.22)}}.message-icon-asset-preview{{background:#2a2a2a;color:#bbb}}.message-icon-asset-meta{{color:#aaa}}.message-icon-asset-card.unsupported .message-icon-asset-status{{color:#ef9a9a}}.login-settings button.message-icon-asset-card.unsupported:hover{{background:#252525;border-color:#3a3a3a;box-shadow:none}}.message-icon-picker-empty{{background:#202020;border-color:#333;color:#bbb}}}}
     </style>

@@ -237,6 +237,13 @@ def handle_request():
     if not isinstance(user, dict):
         return user
     ctx = legacy_user_context(user)
+    theme = str((ctx.get("user") or {}).get("theme") or "system").strip().lower()
+    if theme == "dark":
+        about_logo = '<img src="/assets/OPENPAGINGSERVER-768x576-DARKMODE.png" class="server-image" alt="Open Paging Server">'
+    elif theme == "light":
+        about_logo = '<img src="/assets/OPENPAGINGSERVER-768x576-LIGHTMODE.png" class="server-image" alt="Open Paging Server">'
+    else:
+        about_logo = '<picture><source srcset="/assets/OPENPAGINGSERVER-768x576-DARKMODE.png" media="(prefers-color-scheme: dark)"><img src="/assets/OPENPAGINGSERVER-768x576-LIGHTMODE.png" class="server-image" alt="Open Paging Server"></picture>'
     version = read_version()
     hostname = socket.gethostname()
     os_name = os_details()
@@ -265,10 +272,7 @@ def handle_request():
     memory_row = f'<div class="info-row"><span class="info-label">Total Memory</span><span>{h(memory)}</span></div>'
     body = f"""
     <div id="about" class="tab-content active">
-        <picture>
-            <source srcset="/assets/OPENPAGINGSERVER-768x576-DARKMODE.png" media="(prefers-color-scheme: dark)">
-            <img src="/assets/OPENPAGINGSERVER-768x576-LIGHTMODE.png" class="server-image" alt="Open Paging Server">
-        </picture>
+        {about_logo}
         <p>Open Paging Server{(" " + h(version)) if version else ""}</p>
         <p>Open Paging Server is licensed under the GNU General Public License v2.0. Third-party components, modules, and software used by Open Paging Server are subject to their own licenses. <a href="/admin/settings/acknowledgments" target="_blank" rel="noopener noreferrer">Acknowledgments</a></p>
         <p>Open Paging Server is provided "as is" without any warranties, express or implied, including but not limited to fitness for a particular purpose or non-infringement.</p>

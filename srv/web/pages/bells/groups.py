@@ -24,7 +24,9 @@ def handle_request():
         return redirect("/bells/groups?" + urlencode({"schedule_id": sid}))
 
     selected = {str(row["group_id"]) for row in query_all("SELECT group_id FROM bell_schedule_groups WHERE schedule_id=%s", (sid,))}
-    groups = query_all("SELECT id, name FROM groups ORDER BY name ASC")
+    groups = query_all("SELECT * FROM groups ORDER BY name ASC")
+    if not is_admin_user(user):
+        groups = filter_group_rows_for_user_interface(user, groups)
 
     checks = "".join(
         f'''

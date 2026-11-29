@@ -59,6 +59,8 @@ def _active_records_for(user_id):
     for record in list_active_broadcasts(limit=500):
         if str(record.get("delivery") or "") == "failed":
             continue
+        if str(record.get("runtime_kind") or "").strip().lower() in {"livepage", "linein"} and str(record.get("delivery") or "").strip().lower() not in {"live", "pending"} and not str(record.get("delivery") or "").strip().lower().startswith("sending"):
+            continue
         expires = str(record.get("expires") or "").strip()
         if expires and expires <= now_text:
             continue
@@ -128,7 +130,8 @@ def _message_card(record):
         meta_parts.append(f'Issued <span class="msg-ts" data-ts="{h(issued)}">{h(issued)}</span>')
     if expires:
         meta_parts.append(f'Expires <span class="msg-ts" data-ts="{h(expires)}">{h(expires)}</span>')
-    meta_parts.append(f"Sent by {h(sender)}")
+    if str(record.get("runtime_kind") or "").strip().lower() != "linein":
+        meta_parts.append(f"Sent by {h(sender)}")
     meta = ' <span class="msg-dot">&middot;</span> '.join(meta_parts)
     style = f' style="background:{h(color)};color:{h(text_color)};"' if color else ""
     default_cls = " msg-card-default" if not color else ""

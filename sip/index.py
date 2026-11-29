@@ -2572,6 +2572,13 @@ class SipServer:
         )
         return selected
 
+    def platform_specific_optimizations_enabled(self):
+        try:
+            value = str(self.read_setting("enable_platform_specific_optimizations") or "1").strip().lower()
+        except Exception:
+            value = "1"
+        return value not in {"", "0", "false", "no", "off"}
+
     def cisco_cucm_headers(self, headers):
         for header_name in ("User-Agent", "Server"):
             value = str(self.get_first(headers, header_name) or "").strip()
@@ -2598,7 +2605,7 @@ class SipServer:
         return ""
 
     def cucm_intercept_codecs(self):
-        return [codec for codec in self.sip_codec_preferences() if codec in {"PCMU", "PCMA"}] or ["PCMU"]
+        return ["PCMU"]
 
     def build_invite_sdp(
         self,
@@ -3115,7 +3122,7 @@ class SipServer:
                         state["active_route"] = dict(route)
                         state["server_index"] = index
                         state["server_agent"] = self.response_server_agent(response)
-                        state["cucm_narrowband"] = self.cisco_cucm_response(response)
+                        state["cucm_narrowband"] = self.platform_specific_optimizations_enabled() and self.cisco_cucm_response(response)
                         alias_values = {
                             str(route.get("host") or "").strip(),
                             str(route.get("domain") or "").strip(),
@@ -3821,7 +3828,7 @@ class SipServer:
         )
         peer_agent = state.get("server_agent") if state is not None else ""
         call.peer_agent = self.cisco_cucm_agent(peer_agent) or self.cisco_cucm_agent(trunk.get("status"))
-        call.cucm_narrowband = bool(state.get("cucm_narrowband")) if state is not None else bool(call.peer_agent)
+        call.cucm_narrowband = self.platform_specific_optimizations_enabled() and (bool(state.get("cucm_narrowband")) if state is not None else bool(call.peer_agent))
         call.invite_route = dict(route)
         sip_debug(
             f"outbound rtp offer call={call.call_id} local={sip_sockname(local_media_socket)} "
@@ -4359,7 +4366,7 @@ class SipServer:
             session = call["session"]
             nat_mode = call.get("nat_mode")
 
-        cucm_narrowband = bool(call.get("cucm_narrowband"))
+        cucm_narrowband = bool(call.get("cucm_narrowband")) and self.platform_specific_optimizations_enabled() and self.platform_specific_optimizations_enabled()
         codec_preferences = self.cucm_intercept_codecs() if cucm_narrowband else None
 
         hold = self.sdp_offer_is_hold(body) if body else False
@@ -4472,7 +4479,7 @@ class SipServer:
         user = self.request_user_from_uri(uri)
         
         db_status, trigger, passcode, trigger_groups = self.get_endpoint_trigger(user)
-        cucm_peer = self.cisco_cucm_headers(headers)
+        cucm_peer = self.platform_specific_optimizations_enabled() and self.cisco_cucm_headers(headers)
         cucm_narrowband = False
         codec_preferences = None
 

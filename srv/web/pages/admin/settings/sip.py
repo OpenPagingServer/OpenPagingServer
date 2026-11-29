@@ -14,6 +14,7 @@ SIP_CODEC_DEFAULT_ENABLED = {"PCMU", "G722"}
 SIP_CODEC_LEGACY_DEFAULT_ORDER = ("PCMU", "G722", "PCMA", "OPUS")
 SIP_BLOCK_SCANNERS_SETTING = "sip_block_scanners"
 SIP_INTRUSION_PREVENTION_SETTING = "sip_intrusion_prevention"
+PLATFORM_OPTIMIZATIONS_SETTING = "enable_platform_specific_optimizations"
 SIP_SECURITY_FALSE_VALUES = {"0", "false", "off", "disable", "disabled", "no"}
 SIP_SECURITY_UNLOCK_SESSION_KEY = "sip_security_unlock_until"
 SIP_SECURITY_UNLOCK_IP_SESSION_KEY = "sip_security_unlock_ip"
@@ -100,6 +101,12 @@ def ensure_sip_rtp_port_settings(data):
     if not str(data.get("sip_rtp_port_end", "") or "").strip():
         save_setting("sip_rtp_port_end", SIP_RTP_DEFAULT_PORT_END, "SIP RTP port range end")
         data["sip_rtp_port_end"] = SIP_RTP_DEFAULT_PORT_END
+
+
+def ensure_platform_optimizations_setting(data):
+    if not str(data.get(PLATFORM_OPTIMIZATIONS_SETTING, "") or "").strip():
+        save_setting(PLATFORM_OPTIMIZATIONS_SETTING, "1", "Enable platform-specific optimizations (0/1)")
+        data[PLATFORM_OPTIMIZATIONS_SETTING] = "1"
 
 
 def ensure_sip_security_settings(data):
@@ -319,6 +326,11 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
     allow_sip_abuse = sip_abuse_override_enabled()
     scanners_enabled = effective_sip_security_enabled(data, SIP_BLOCK_SCANNERS_SETTING, default=True)
     intrusion_enabled = effective_sip_security_enabled(data, SIP_INTRUSION_PREVENTION_SETTING, default=True)
+    platform_optimizations_enabled = setting_enabled_with_default(data, PLATFORM_OPTIMIZATIONS_SETTING, default=True)
+    platform_optimizations_checked = " checked" if platform_optimizations_enabled else ""
+    platform_optimizations_description = "Optimize certain features based on user-agent to ensure best possible user experience."
+    if str(data.get("show_online_docs", "0") or "0") == "1":
+        platform_optimizations_description += " Consult online documentation for more information."
     security_unlocked = bool(unlock_page_token)
     scanners_locked = scanners_enabled and (not allow_sip_abuse or not security_unlocked)
     intrusion_locked = intrusion_enabled and (not allow_sip_abuse or not security_unlocked)
@@ -378,7 +390,7 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
         background-color:var(--ops-accent);
     }}
     .sip-security-divider {{
-        border-top:1px solid #E5E5E5;
+        border-top:1px solid #808080;
         margin:8px 0 12px 0;
     }}
     .sip-sensitive-modal-backdrop {{
@@ -552,7 +564,7 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
             background-color:var(--ops-accent);
         }}
         .sip-security-divider {{
-            border-top-color:#333;
+            border-top-color:#808080;
         }}
         .sip-sensitive-login-box {{
             background:#1E1E1E;
@@ -617,6 +629,7 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
                         <span id="tlsPortError" class="port-error-text">Please enter a valid port (1-65535).</span>
                     </div>
                 </div>
+                <div class="sip-security-divider"></div>
                 <div class="info-row" style="align-items:center; gap:16px; flex-wrap:wrap;">
                     <span class="info-label">RTP Port Range</span>
                     <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-left:auto;">
@@ -682,6 +695,14 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
                         <input type="hidden" name="{h(SIP_INTRUSION_PREVENTION_SETTING)}" id="intrusionPreventionValue" value="{"1" if intrusion_enabled else "0"}">
                         {intrusion_switch_html}
                     </span>
+                </div>
+                <div class="sip-security-divider"></div>
+                <div class="info-row" style="border-bottom:none; padding-bottom:0;">
+                    <span>
+                        <span class="info-label">Enable platform-specific optimizations</span>
+                        <span class="info-description">{h(platform_optimizations_description)}</span>
+                    </span>
+                    <span><label class="switch"><input type="checkbox" name="{h(PLATFORM_OPTIMIZATIONS_SETTING)}" id="platformOptimizationsToggle"{platform_optimizations_checked}><span class="slider"></span></label></span>
                 </div>
                 <input type="hidden" name="save_sip_settings" value="1">
                 <input type="hidden" name="{h(SIP_SECURITY_UNLOCK_PAGE_TOKEN_FORM_KEY)}" id="sipSecurityUnlockPageToken" value="{h(unlock_page_token)}">
@@ -1262,6 +1283,7 @@ def handle_request():
     data = ensure_certificate_schema(settings())
     ensure_sip_rtp_port_settings(data)
     ensure_sip_security_settings(data)
+    ensure_platform_optimizations_setting(data)
     allow_sip_abuse = sip_abuse_override_enabled()
     detected_external_ipv4 = detect_external_ipv4()
     if request.method == "POST":
@@ -1302,6 +1324,7 @@ def handle_request():
         sip_codecs_enabled = request.form.get("sip_codecs_enabled", str(data.get("sip_codecs_enabled", "") or "")).strip()
         block_scanners = normalize_toggle_value(request.form.get(SIP_BLOCK_SCANNERS_SETTING, data.get(SIP_BLOCK_SCANNERS_SETTING, "1")), default="1")
         intrusion_prevention = normalize_toggle_value(request.form.get(SIP_INTRUSION_PREVENTION_SETTING, data.get(SIP_INTRUSION_PREVENTION_SETTING, "1")), default="1")
+        platform_optimizations = normalize_toggle_value(request.form.get(PLATFORM_OPTIMIZATIONS_SETTING), default="0")
         scanners_were_enabled = effective_sip_security_enabled(data, SIP_BLOCK_SCANNERS_SETTING, default=True)
         intrusion_were_enabled = effective_sip_security_enabled(data, SIP_INTRUSION_PREVENTION_SETTING, default=True)
         if not allow_sip_abuse:
@@ -1375,6 +1398,7 @@ def handle_request():
                     "sip_codecs_enabled": sip_codecs_enabled,
                     SIP_BLOCK_SCANNERS_SETTING: block_scanners,
                     SIP_INTRUSION_PREVENTION_SETTING: intrusion_prevention,
+                    PLATFORM_OPTIMIZATIONS_SETTING: platform_optimizations,
                 }
             )
             return settings_page(
@@ -1409,6 +1433,7 @@ def handle_request():
         save_setting("sip_rtp_port_end", rtp_port_end, "SIP RTP port range end")
         save_setting("sip_codecs_order", sip_codecs_order, "SIP codec priority order")
         save_setting("sip_codecs_enabled", sip_codecs_enabled, "Enabled SIP codecs")
+        save_setting(PLATFORM_OPTIMIZATIONS_SETTING, platform_optimizations, "Enable platform-specific optimizations (0/1)")
         save_setting(SIP_BLOCK_SCANNERS_SETTING, block_scanners, "WARNING!!! Disabling this setting WILL compromise the security of this server, especially if the SIP port is exposed to WAN. There's usually no reason to disable this in production. The Open Paging Server project is NOT responsible for any financial loss caused by abuse of telephone service by malicious bots. CONTINUE AT YOUR OWN RISK!!!")
         save_setting(
             SIP_INTRUSION_PREVENTION_SETTING,

@@ -27,6 +27,8 @@ GROUP_FEATURE_COLUMNS = (
     "page_pre_tone",
     "page_post_tone",
     "suspend_bells_on_emergency",
+    "hidden_from_users",
+    "show_hidden_to_admins",
 )
 
 
@@ -144,6 +146,10 @@ def ensure_group_feature_schema():
                 statements.append(
                     "ALTER TABLE `groups` ADD COLUMN suspend_bells_on_emergency TINYINT(1) NOT NULL DEFAULT 0"
                 )
+            if "hidden_from_users" not in columns:
+                statements.append("ALTER TABLE `groups` ADD COLUMN hidden_from_users TINYINT(1) NOT NULL DEFAULT 0")
+            if "show_hidden_to_admins" not in columns:
+                statements.append("ALTER TABLE `groups` ADD COLUMN show_hidden_to_admins TINYINT(1) NOT NULL DEFAULT 0")
             for statement in statements:
                 cur.execute(statement)
         conn.commit()
@@ -171,6 +177,8 @@ def _normalize_group_row(row, columns=None):
         "page_pre_tone": str(source.get("page_pre_tone") or "").strip() if "page_pre_tone" in available else "",
         "page_post_tone": str(source.get("page_post_tone") or "").strip() if "page_post_tone" in available else "",
         "suspend_bells_on_emergency": truthy(source.get("suspend_bells_on_emergency")) if "suspend_bells_on_emergency" in available else False,
+        "hidden_from_users": truthy(source.get("hidden_from_users")) if "hidden_from_users" in available else False,
+        "show_hidden_to_admins": truthy(source.get("show_hidden_to_admins")) if "show_hidden_to_admins" in available else False,
     }
 
 
@@ -340,7 +348,7 @@ def build_monitor_message_child_records(cursor, base_record):
 
 
 def record_is_livepage(record):
-    return str((record or {}).get("runtime_kind") or "").strip().lower() == "livepage"
+    return str((record or {}).get("runtime_kind") or "").strip().lower() in {"livepage", "linein"}
 
 
 def record_is_bell(record):

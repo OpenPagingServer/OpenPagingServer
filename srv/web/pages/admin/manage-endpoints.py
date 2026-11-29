@@ -95,6 +95,8 @@ def endpoint_display_line(endpoint):
     module = str(endpoint.get("module_display") or "").strip()
     endpoint_type = str(endpoint.get("type") or "").strip()
     model = str(endpoint.get("model") or "").strip()
+    if endpoint.get("module") == "soundcard":
+        return model or "Local audio (Sound card)"
     if endpoint.get("module") == "siptrunks":
         label = endpoint_type or model or "SIP Trunk"
         if label == "SIP Trunk Extension":
@@ -147,14 +149,8 @@ def endpoint_rows(payload):
 
 
 def endpoint_filter_options(rows):
-    options = [("all", "All"), ("siptrunks", "SIP Trunks"), (endpoints.MULTICAST_RTP_MODULE, endpoints.MULTICAST_RTP_NAME)]
-    seen = {key for key, _label in options}
-    for module_name, info in endpoint_module_catalog(include_system=True).items():
-        if module_name in seen:
-            continue
-        label = str(info.get("name") or module_name).strip() or module_name
-        options.append((module_name, label))
-        seen.add(module_name)
+    options = [("all", "All")]
+    seen = {"all"}
     for row in rows:
         module_name = str(row.get("module") or "").strip()
         if not module_name or module_name in seen:

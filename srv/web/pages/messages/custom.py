@@ -152,10 +152,10 @@ def handle_request():
         elif not error:
             allowed_group_ids = {
                 str(group.get("id") or "").strip()
-                for group in filter_group_rows_for_user(
+                for group in filter_group_rows_for_user_interface(user, filter_group_rows_for_user(
                     user,
-                    query_all("SELECT id FROM `groups` ORDER BY name ASC"),
-                )
+                    query_all("SELECT * FROM `groups` ORDER BY name ASC"),
+                ))
                 if str(group.get("id") or "").strip()
             }
             selected = [group_id for group_id in form_state["groups"] if group_id in allowed_group_ids]
@@ -204,6 +204,7 @@ def handle_request():
     finally:
         conn.close()
     groups = filter_group_rows_for_user(user, groups)
+    groups = filter_group_rows_for_user_interface(user, groups)
     expiration_messages = filter_message_rows_for_user(
         user,
         query_all("SELECT messageid, name FROM messages ORDER BY name ASC, messageid ASC"),

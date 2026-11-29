@@ -65,9 +65,11 @@ LIVE_PAGE_MAX_BUFFER_FRAMES = 8
 LIVE_PAGE_TARGET_BUFFER_FRAMES = 3
 
 
-def endpoint_stream_prepare_command(stream_id, group_id, targets, internal_codec):
+def endpoint_stream_prepare_command(stream_id, group_id, targets, internal_codec, runtime_kind=None):
     command = "PREPARELIVEPCM" if internal_streaming_uses_pcm(internal_codec) else "PREPARELIVE"
-    return f"{command} {stream_id} {group_id} {' '.join(targets)}\n"
+    kind = str(runtime_kind or "").strip().lower()
+    marker = " __OPS_RUNTIME_KIND_MULTICAST_LINEIN__" if kind == "multicast_linein" else (" __OPS_RUNTIME_KIND_LINEIN__" if kind == "linein" else "")
+    return f"{command} {stream_id} {group_id} {' '.join(targets)}{marker}\n"
 
 
 def page_debug(message):
@@ -349,6 +351,7 @@ class LivePageSession:
         self.endpoint_stream_pcm = False
         self.internal_streaming_codec = INTERNAL_STREAMING_CODEC_PCM
         self.desktop_stream_sock = None
+        self.direct_bridge_playbacks = []
         self.stream_id = uuid.uuid4().hex
         self.stop_event = threading.Event()
         self.thread = None
@@ -360,6 +363,7 @@ class LivePageSession:
         self.post_tones = []
         self.cleanup_lock = threading.Lock()
         self.forward_lock = threading.Lock()
+        self.direct_bridge_lock = threading.Lock()
         self.pre_tone_mix_lock = threading.Lock()
         self.cleaned_up = False
         self.rtp_packets_received = 0
@@ -373,6 +377,9 @@ class LivePageSession:
         self.stop_monitor_thread = None
         self.cleanup_after_run = True
         self.skip_post_tones = False
+        self.skip_page_tones = False
+        self.broadcast_name = "Live Page"
+        self.broadcast_type = "Page"
         page_debug(
             f"session_init stream={self.stream_id} remote={self.remote_ip}:{self.remote_port} "
             f"group={self.group_id!r} sender={self.sender!r} local_port={self.local_port}"
@@ -383,8 +390,8 @@ class LivePageSession:
         try:
             with conn.cursor() as cur:
                 self.group_names = group_names_for_value(cur, self.resolved_group_id)
-                self.pre_tones = paging_tone_sequence(cur, self.resolved_group_id, "pre")
-                self.post_tones = paging_tone_sequence(cur, self.resolved_group_id, "post")
+                self.pre_tones = [] if self.skip_page_tones else paging_tone_sequence(cur, self.resolved_group_id, "pre")
+                self.post_tones = [] if self.skip_page_tones else paging_tone_sequence(cur, self.resolved_group_id, "post")
         finally:
             conn.close()
 
@@ -393,7 +400,7 @@ class LivePageSession:
             return True
         record = {
             "id": self.stream_id,
-            "name": "Live Page",
+            "name": self.broadcast_name or "Live Page",
             "shortmessage": "",
             "longmessage": "",
             "icon": "fa-solid fa-microphone",
@@ -401,20 +408,23 @@ class LivePageSession:
             "vendor_specific": "",
             "template_id": "",
             "expires_rule": "manual",
-            "type": "Page",
+            "type": self.broadcast_type or "Page",
             "expires": None,
             "issued": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "groups": self.resolved_group_id,
             "image": "",
             "audio": "",
-            "sender": self.sender or "Live Page",
+            "sender": self.sender or self.broadcast_name or "Live Page",
             "priority": "Normal",
             "delivery": "live",
-            "runtime_kind": "livepage",
+            "runtime_kind": "multicast_linein" if self.broadcast_type == "Multicast Line-in" else ("linein" if self.broadcast_type == "Line-in" else "livepage"),
         }
         try:
             put_active_broadcast(record)
             self.livepage_record_registered = True
+            for sink in self.direct_bridge_playbacks:
+                if isinstance(sink, tuple):
+                    sink[0].register_broadcast(self.stream_id, "Normal", "linein", record)
             return True
         except Exception as exc:
             page_debug(
@@ -625,6 +635,26 @@ class LivePageSession:
             return self.forward_pcm_payload(mixed, ignore_pause=True)
         return self.forward_pcm_payload(data)
 
+    def forward_linein_source_pcm(self, pcm, encoded_payload):
+        self.write_direct_bridge_pcm(pcm)
+        if self.source_pcm:
+            return self.forward_live_pcm_payload(pcm)
+        return self.forward_live_payload(encoded_payload)
+
+    def write_direct_bridge_pcm(self, pcm):
+        data = bytes(pcm or b"")
+        if not data:
+            return
+        with self.direct_bridge_lock:
+            for playback in list(self.direct_bridge_playbacks):
+                try:
+                    if isinstance(playback, tuple):
+                        playback[0].receive_audio(playback[1], data)
+                    else:
+                        playback.write(data)
+                except Exception as exc:
+                    page_debug(f"direct_bridge_write_error stream={self.stream_id} error={exc.__class__.__name__}: {exc}")
+
     def play_tone_sequence(self, tones):
         if not tones:
             return
@@ -635,6 +665,9 @@ class LivePageSession:
         next_send_time = time.perf_counter()
         for tone in tones:
             for frame in frame_source(tone):
+                if self.direct_bridge_playbacks:
+                    bridge_pcm = frame if self.endpoint_stream_pcm else ulaw_to_endpoint_pcm(frame)
+                    self.write_direct_bridge_pcm(bridge_pcm)
                 if self.endpoint_stream_pcm:
                     self.forward_pcm_payload(frame, ignore_pause=True, ignore_stop=True)
                 else:
@@ -661,6 +694,9 @@ class LivePageSession:
                 for frame in frame_source(tone):
                     if self.stop_event.is_set() and not self.end_requested.is_set():
                         return
+                    if self.direct_bridge_playbacks:
+                        bridge_pcm = frame if self.endpoint_stream_pcm else ulaw_to_endpoint_pcm(frame)
+                        self.write_direct_bridge_pcm(bridge_pcm)
                     self.begin_pre_tone_slot(frame)
                     self.before_pre_tone_slot(frame)
                     next_send_time += frame_duration
@@ -733,6 +769,41 @@ class LivePageSession:
             raise RuntimeError("503 Service Unavailable")
         self.internal_streaming_codec = configured_internal_streaming_codec()
         self.endpoint_stream_pcm = internal_streaming_uses_pcm(self.internal_streaming_codec)
+        if self.broadcast_type in {"Line-in", "Multicast Line-in"}:
+            from endpoints import INTERNAL_STREAMING_CODEC_PCM, SoundCardPlayback, normalize_targets, sound_card_rows_for_targets, sound_system_direct_bridge_is_enabled, sound_card_runtime
+
+            if sound_system_direct_bridge_is_enabled():
+                target_map = normalize_targets(self.targets)
+                sound_targets = target_map.get("soundcard", [])
+                if sound_targets:
+                    rows = sound_card_rows_for_targets(sound_targets)
+                    for row in rows:
+                        try:
+                            channel = sound_card_runtime.ensure_output_channel(row, force_linein_broadcast=True) if sound_card_runtime is not None else None
+                            if channel is not None:
+                                source = channel.attach_source(self.stream_id, "Normal", "linein", linein_gain="0")
+                                if source is not None:
+                                    self.direct_bridge_playbacks.append((channel, self.stream_id))
+                            else:
+                                self.direct_bridge_playbacks.append(SoundCardPlayback(row, INTERNAL_STREAMING_CODEC_PCM, linein_gain="0"))
+                        except Exception as exc:
+                            page_debug(f"direct_bridge_open_error stream={self.stream_id} endpoint={row.get('id')} error={exc.__class__.__name__}: {exc}")
+                    if rows and len(self.direct_bridge_playbacks) == len(rows):
+                        endpoint_targets = [target for target in endpoint_targets if not target.lower().startswith("soundcard/")]
+                    elif rows:
+                        opened_count = len(self.direct_bridge_playbacks)
+                        for playback in self.direct_bridge_playbacks:
+                            try:
+                                if isinstance(playback, tuple):
+                                    playback[0].detach_source(playback[1])
+                                else:
+                                    playback.close()
+                            except Exception:
+                                pass
+                        self.direct_bridge_playbacks = []
+                        page_debug(f"direct_bridge_fallback_to_stream stream={self.stream_id} opened={opened_count} expected={len(rows)}")
+        if self.broadcast_type in {"Line-in", "Multicast Line-in"}:
+            self.register_livepage_record()
         if endpoint_targets:
             try:
                 self.control_sock = connect_endpoint_ipc(timeout=10)
@@ -741,6 +812,7 @@ class LivePageSession:
                     self.group_id,
                     endpoint_targets,
                     self.internal_streaming_codec,
+                    runtime_kind="multicast_linein" if self.broadcast_type == "Multicast Line-in" else ("linein" if self.broadcast_type == "Line-in" else None),
                 )
                 page_debug(
                     f"preflight_connect stream={self.stream_id} command={command.strip()!r}"
@@ -778,7 +850,7 @@ class LivePageSession:
                 f"resolved_group={self.resolved_group_id!r} error={exc.__class__.__name__}: {exc}"
             )
             self.desktop_clients = 0
-        if self.control_sock is None and self.desktop_clients <= 0:
+        if self.control_sock is None and self.desktop_clients <= 0 and not self.direct_bridge_playbacks:
             page_debug(f"preflight_no_working_targets stream={self.stream_id} group={self.group_id!r}")
             raise RuntimeError("503 Service Unavailable")
         page_debug(f"preflight_ok stream={self.stream_id}")
@@ -885,6 +957,15 @@ class LivePageSession:
         except OSError:
             pass
         self.desktop_stream_sock = None
+        for playback in self.direct_bridge_playbacks:
+            try:
+                if isinstance(playback, tuple):
+                    playback[0].detach_source(playback[1])
+                else:
+                    playback.close()
+            except Exception:
+                pass
+        self.direct_bridge_playbacks = []
         if self.livepage_record_registered:
             try:
                 mark_active_broadcast_delivery(self.stream_id, "stopped")

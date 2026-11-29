@@ -378,6 +378,7 @@ def handle_request():
     finally:
         conn.close()
     groups = filter_group_rows_for_user(user, groups)
+    groups = filter_group_rows_for_user_interface(user, groups)
 
     endpoint_data = endpoint_ipc("LIST_ENDPOINTS")
     endpoint_error = None if endpoint_data.get("ok", True) else endpoint_data.get("error") or "Endpoint manager returned an error."

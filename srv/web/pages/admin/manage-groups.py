@@ -332,6 +332,11 @@ function clearTone(field) {
 document.addEventListener('DOMContentLoaded', function() {
   syncToneCard('pre');
   syncToneCard('post');
+  const hiddenToggle = document.querySelector('input[name="hidden_from_users"]');
+  const adminOption = document.getElementById('showHiddenToAdminsOption');
+  if (hiddenToggle && adminOption) {
+    hiddenToggle.addEventListener('change', function() { adminOption.style.display = hiddenToggle.checked ? 'flex' : 'none'; });
+  }
 });
 """
 
@@ -500,6 +505,8 @@ def handle_request():
             page_pre_tone = request.form.get("page_pre_tone", "").strip()
             page_post_tone = request.form.get("page_post_tone", "").strip()
             suspend_bells = "1" if request.form.get("suspend_bells_on_emergency") else "0"
+            hidden_from_users = "1" if request.form.get("hidden_from_users") else "0"
+            show_hidden_to_admins = "1" if request.form.get("show_hidden_to_admins") else "0"
             if name:
                 params = (
                     name,
@@ -509,11 +516,13 @@ def handle_request():
                     page_pre_tone,
                     page_post_tone,
                     suspend_bells,
+                    hidden_from_users,
+                    show_hidden_to_admins,
                 )
                 if not gid:
                     gid = next_group_id()
                     columns = table_columns("groups")
-                    insert_columns = ["id", "name", "members", "monitor_members", "monitor_categories", "page_pre_tone", "page_post_tone", "suspend_bells_on_emergency"]
+                    insert_columns = ["id", "name", "members", "monitor_members", "monitor_categories", "page_pre_tone", "page_post_tone", "suspend_bells_on_emergency", "hidden_from_users", "show_hidden_to_admins"]
                     insert_values = [gid, *params]
                     if "owner_user_id" in columns:
                         insert_columns.append("owner_user_id")
@@ -526,7 +535,7 @@ def handle_request():
                     execute(
                         """
                         UPDATE `groups`
-                        SET name=%s, members=%s, monitor_members=%s, monitor_categories=%s, page_pre_tone=%s, page_post_tone=%s, suspend_bells_on_emergency=%s
+                        SET name=%s, members=%s, monitor_members=%s, monitor_categories=%s, page_pre_tone=%s, page_post_tone=%s, suspend_bells_on_emergency=%s, hidden_from_users=%s, show_hidden_to_admins=%s
                         WHERE id=%s
                         """,
                         params + (gid,),
@@ -618,6 +627,18 @@ def handle_request():
                 <span class="checkbox-text"><span>Suspend bells while an emergency message is in effect</span></span>
             </label>
         </div>
+        <div class="form-section checkbox-list">
+            <label class="md-checkbox-container">
+                <input type="checkbox" name="hidden_from_users" value="1"{" checked" if (edit_group or {}).get("hidden_from_users") else ""}>
+                <span class="md-checkmark"></span>
+                <span class="checkbox-text"><span>Hide this group from users</span><span class="checkbox-note">If enabled, this group will remain available to automations, plugins, input modules, and SIP trunks</span></span>
+            </label>
+            <label id="showHiddenToAdminsOption" class="md-checkbox-container" style="margin-left:32px;display:{'flex' if (edit_group or {}).get("hidden_from_users") else 'none'};">
+                <input type="checkbox" name="show_hidden_to_admins" value="1"{" checked" if (edit_group or {}).get("show_hidden_to_admins") else ""}>
+                <span class="md-checkmark"></span>
+                <span class="checkbox-text"><span>Show in user interface for <strong>Administrator</strong>’s</span></span>
+            </label>
+        </div>
         <div class="field-actions">
             <button class="btn-primary" type="submit"><i class="fa-solid fa-floppy-disk"></i> Save Group</button>
             <a class="btn-secondary" href="/admin/manage-groups">Cancel</a>
@@ -641,11 +662,13 @@ def handle_request():
                 count = group_member_count(group.get("members"))
                 edit_href = "javascript:openDemoModePopup('manage-groups')" if demo else f"/admin/manage-groups?edit={h(group.get('id'))}"
                 delete_onsubmit = "openDemoModePopup('manage-groups'); return false;" if demo else "return confirm('Delete this group?')"
+                hidden_markup = '<div class="group-members"><em>Hidden</em></div>' if group.get("hidden_from_users") else ""
                 rows.append(
                     f"""<li class="group-item">
     <div class="group-main">
         <div class="group-name">{h(group.get("name"))}</div>
         <div class="group-members">{count} member{'s' if count != 1 else ''}</div>
+        {hidden_markup}
     </div>
     <div class="group-actions">
         <a class="icon-action" href="{edit_href}" title="Edit"><i class="fa-solid fa-pen-to-square"></i></a>

@@ -62,6 +62,7 @@
     font-weight: 400;
     flex: 1;
     color: #FFF;
+    border-bottom: 0;
 }
 
 #mobile-header .sidebar-brand-inner {
@@ -73,8 +74,34 @@
 }
 
 #mobile-header .sidebar-brand-logo img {
-    max-width: 190px;
-    max-height: 38px;
+    max-width: 200px;
+    max-height: 44px;
+}
+
+html[data-theme="light"] #mobile-header {
+    background: #FFF;
+    color: var(--ops-sidebar-text);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+
+html[data-theme="light"] #mobile-header h2,
+html[data-theme="light"] #mobile-header .hamburger,
+html[data-theme="light"] #mobile-header .sidebar-brand {
+    color: var(--ops-sidebar-text);
+}
+
+@media (prefers-color-scheme: light) {
+    html[data-theme="system"] #mobile-header {
+        background: #FFF;
+        color: var(--ops-sidebar-text);
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+    }
+
+    html[data-theme="system"] #mobile-header h2,
+    html[data-theme="system"] #mobile-header .hamburger,
+    html[data-theme="system"] #mobile-header .sidebar-brand {
+        color: var(--ops-sidebar-text);
+    }
 }
 
 @media (prefers-color-scheme: dark) {
