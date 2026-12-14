@@ -2,6 +2,7 @@ import base64
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -82,6 +83,44 @@ def join_audio_entries(entries):
     return ":".join(str(entry or "").strip() for entry in entries if str(entry or "").strip())
 
 
+SILENCE_UNITS = {
+    "milliseconds": 1,
+    "seconds": 1000,
+    "minutes": 60000,
+    "hours": 3600000,
+}
+MAX_SILENCE_MS = 2**53 - 1
+_SILENCE_TOKEN = re.compile(r"silence/([0-9]{1,16})/(milliseconds|seconds|minutes|hours)")
+
+
+def decode_silence_token(token):
+    match = _SILENCE_TOKEN.fullmatch(str(token or ""))
+    if match:
+        milliseconds = int(match[1])
+        if 0 < milliseconds <= MAX_SILENCE_MS:
+            return milliseconds, match[2]
+    return None
+
+
+def silence_duration(token, frame_ms=None):
+    """Return seconds, or a frame count when a frame length is supplied."""
+    silence = decode_silence_token(token)
+    if silence:
+        milliseconds, _ = silence
+        if frame_ms is None:
+            return milliseconds / 1000
+        return math.ceil(milliseconds / frame_ms)
+
+    if token.startswith("%silence(") and token.endswith(")"):
+        try:
+            seconds = float(token[9:-1])
+        except ValueError:
+            return None
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds if frame_ms is None else int(seconds * 1000 / frame_ms)
+    return None
+
+
 def _tts_b64encode(value):
     encoded = base64.urlsafe_b64encode(value).decode("ascii")
     return encoded.rstrip("=")
@@ -132,9 +171,9 @@ def decode_tts_token(token):
         return None
     try:
         payload = json.loads(_tts_b64decode(raw[len(TTS_TOKEN_PREFIX):-len(TTS_TOKEN_SUFFIX)]).decode("utf-8"))
+        return normalize_tts_payload(payload) if isinstance(payload, dict) else None
     except Exception:
         return None
-    return normalize_tts_payload(payload)
 
 
 def is_tts_token(token):

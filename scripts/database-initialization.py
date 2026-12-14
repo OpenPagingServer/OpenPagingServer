@@ -353,11 +353,13 @@ def execute_schema(cursor):
             shortmessage TEXT DEFAULT NULL,
             longmessage TEXT DEFAULT NULL,
             audio TEXT DEFAULT NULL,
-            image VARCHAR(255) DEFAULT '',
+            image TEXT DEFAULT NULL,
             color VARCHAR(7) DEFAULT NULL,
             icon VARCHAR(255) DEFAULT '',
             expires VARCHAR(100) DEFAULT NULL,
             vendor_specific TEXT DEFAULT NULL,
+            response_form MEDIUMTEXT DEFAULT NULL,
+            font VARCHAR(255) DEFAULT NULL,
             owner_user_id INT DEFAULT NULL,
             priority ENUM('Low','Normal','High','Emergency') DEFAULT NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
@@ -367,8 +369,10 @@ def execute_schema(cursor):
             id INT AUTO_INCREMENT PRIMARY KEY,
             username VARCHAR(100) UNIQUE NOT NULL,
             email VARCHAR(255) UNIQUE,
+            email_verified TINYINT UNSIGNED NOT NULL DEFAULT 1,
             password VARCHAR(64) NOT NULL,
             salt VARCHAR(64) NOT NULL,
+            password_changed_at DATETIME DEFAULT NULL,
             role ENUM('admin','tempadmin','user','tempuser','receiver','tempreceiver') NOT NULL,
             auth_provider VARCHAR(32) NOT NULL DEFAULT 'local',
             external_id VARCHAR(255) DEFAULT NULL,
@@ -388,8 +392,12 @@ def execute_schema(cursor):
             restrict_messages TINYINT(1) NOT NULL DEFAULT 0,
             restrict_bell_schedules TINYINT(1) NOT NULL DEFAULT 0,
             require_password_change TINYINT(1) NOT NULL DEFAULT 0,
+            self_registered TINYINT(1) NOT NULL DEFAULT 0,
             theme VARCHAR(16) NOT NULL DEFAULT 'system',
             accent_color VARCHAR(32) NOT NULL DEFAULT 'orange',
+            ui_font VARCHAR(16) NOT NULL DEFAULT 'roboto',
+            notification_preferences TEXT DEFAULT NULL,
+            dashboards LONGTEXT DEFAULT NULL,
             `CSS` LONGTEXT DEFAULT NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
         """,
@@ -426,6 +434,8 @@ def execute_schema(cursor):
             monitor_categories VARCHAR(64) DEFAULT NULL,
             page_pre_tone TEXT DEFAULT NULL,
             page_post_tone TEXT DEFAULT NULL,
+            record_pages TINYINT(1) NOT NULL DEFAULT 0,
+            record_linein TINYINT(1) NOT NULL DEFAULT 0,
             owner_user_id INT DEFAULT NULL,
             suspend_bells_on_emergency TINYINT(1) NOT NULL DEFAULT 0,
             hidden_from_users TINYINT(1) NOT NULL DEFAULT 0,
@@ -440,18 +450,24 @@ def execute_schema(cursor):
             icon VARCHAR(100) DEFAULT NULL,
             color VARCHAR(100) DEFAULT NULL,
             vendor_specific TEXT DEFAULT NULL,
+            response_form MEDIUMTEXT DEFAULT NULL,
+            sender_user_id BIGINT DEFAULT NULL,
+            INDEX broadcast_sender_user (sender_user_id, issued),
+            font VARCHAR(255) DEFAULT NULL,
             type ENUM('Page','AudioMessage','TextMessage','Text+AudioMessage') DEFAULT NULL,
             expires DATETIME DEFAULT NULL,
             issued DATETIME DEFAULT NULL,
             `groups` TEXT DEFAULT NULL,
-            image VARCHAR(100) DEFAULT NULL,
+            image TEXT DEFAULT NULL,
             audio TEXT DEFAULT NULL,
             sender VARCHAR(100) DEFAULT NULL,
             priority ENUM('Low','Normal','High','Emergency') DEFAULT NULL,
             delivery VARCHAR(100) DEFAULT NULL,
             name VARCHAR(100) DEFAULT NULL,
             template_id VARCHAR(64) DEFAULT NULL,
-            expires_rule VARCHAR(64) DEFAULT NULL
+            expires_rule VARCHAR(64) DEFAULT NULL,
+            runtime_kind VARCHAR(32) DEFAULT NULL,
+            page_recording VARCHAR(255) DEFAULT NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
         """,
         """
@@ -697,13 +713,13 @@ def seed_defaults(cursor, webserver_http_port, insecure_sip_port):
         ("sip_codecs_enabled", "PCMU,G722,OPUS", "Enabled SIP codecs"),
         ("sip_intrusion_prevention", "1", "WARNING!!! Disabling this setting WILL compromise the security of this server, especially if the SIP port is exposed to WAN. There's usually no reason to disable this in production. The Open Paging Server project is NOT responsible for any financial loss caused by abuse of telephone service by malicious bots. CONTINUE AT YOUR OWN RISK!!!"),
         ("sip_block_scanners", "1", "WARNING!!! Disabling this setting WILL compromise the security of this server, especially if the SIP port is exposed to WAN. There's usually no reason to disable this in production. The Open Paging Server project is NOT responsible for any financial loss caused by abuse of telephone service by malicious bots. CONTINUE AT YOUR OWN RISK!!!"),
-        ("login_banner_enabled", "1", "Enable or disable the login page banner (0/1)"),
+        ("login_banner_enabled", "0", "Enable or disable the login page banner (0/1)"),
         (
             "login_banner_message",
             "",
             "Message text for the login page banner",
         ),
-        ("login_banner_title", "Welcome to Open Paging Server Beta!!!", "Optional title for the login page banner"),
+        ("login_banner_title", "", "Optional title for the login page banner"),
         ("login_captcha_external_only", "1", "Require login CAPTCHA only for external IP addresses (0/1)"),
         (
             "login_logo_dark",
@@ -716,6 +732,7 @@ def seed_defaults(cursor, webserver_http_port, insecure_sip_port):
             "Light mode logo. Path to file within web server.",
         ),
         ("product_name", "Open Paging Server", "Name of this server."),
+        ("organization_name", "", ""),
         ("secure_sip_port", "5061", "Port for TLS SIP"),
         (
             "separate_dark_logo",
@@ -726,8 +743,13 @@ def seed_defaults(cursor, webserver_http_port, insecure_sip_port):
         ("allow_multicast_gateway", "1", "Allow Multicast Gateway connections to this server (0/1)"),
         ("sound_system_enabled", "1", "Enable the sound card output system (0/1)"),
         ("disable_all_recipients", "0", ""),
-        ("allow_user_custom_css", "1", "Allow users to set their own custom CSS (0/1)"),
+        ("play_recording_tone", "1", "Play a periodic tone to callers on recorded SIP pages (0/1)"),
+        ("call_recording_enabled", "0", "Enable SIP trunk call recording (0/1)"),
+        ("page_time_limit_seconds", "0", "Maximum live page duration in seconds (0 disables)"),
+        ("allow_user_custom_css", "0", "Allow users to set their own custom CSS (0/1)"),
+        ("allow_user_ui_font", "0", "Allow users to change their UI font (0/1)"),
         ("internal_streaming_codec", internal_streaming_codec, "This parameter defines which codec the paging server uses between internal processes"),
+        ("email_broadcasts", "1", "Allow sending broadcasts via email"),
         ("use_logo_in_sidebar", "1", "Use a logo in the sidebar, if disabled the product name will show"),
         ("sidebar_logo_light", "/assets/OPENPAGINGSERVER-768x576-LIGHTMODE.png", "Light mode logo for the sidebar"),
         ("sidebar_logo_dark", "/assets/OPENPAGINGSERVER-768x576-DARKMODE.png", "Dark mode logo for the sidebar"),
@@ -811,7 +833,11 @@ def seed_defaults(cursor, webserver_http_port, insecure_sip_port):
         INSERT INTO systemsettings (parameter, value, description)
         VALUES (%s, %s, %s)
         ON DUPLICATE KEY UPDATE
-            value = IF(parameter IN ('analytics_server_id', 'analytics_server_secret') AND value <> '', value, VALUES(value)),
+            value = CASE
+                WHEN parameter IN ('login_banner_enabled', 'login_banner_message', 'login_banner_title', 'play_recording_tone', 'page_time_limit_seconds', 'call_recording_enabled', 'allow_user_ui_font', 'email_broadcasts') THEN value
+                WHEN parameter IN ('analytics_server_id', 'analytics_server_secret') AND value <> '' THEN value
+                ELSE VALUES(value)
+            END,
             description = VALUES(description)
         """,
         systemsettings,

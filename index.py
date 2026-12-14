@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -20,6 +21,7 @@ from pathlib import Path
 from srv import developer_log_message
 
 import endpoints
+from srv.bell_feature import read_bells_enabled
 
 try:
     import pymysql
@@ -47,6 +49,7 @@ loaded_modules = {}
 messaged_proc = None
 livepaged_proc = None
 belld_proc = None
+scheduled_plugins_proc = None
 analytics_proc = None
 webd_proc = None
 multicastgateway_proc = None
@@ -71,6 +74,30 @@ def get_db_connection():
         password=DB_PASS,
         database=DB_NAME,
     )
+
+
+def sync_bell_worker():
+    global belld_proc
+    try:
+        enabled = read_bells_enabled(get_db_connection)
+    except Exception as exc:
+        core.log(f"bell setting read error: {exc}")
+        return
+    running = belld_proc is not None and belld_proc.poll() is None
+    if enabled and not running:
+        path = BASE_DIR / "belld.py"
+        if path.is_file():
+            belld_proc = subprocess.Popen([sys.executable, str(path)], cwd=BASE_DIR)
+            core.log(f"bell scheduler worker started pid={belld_proc.pid}")
+    elif not enabled and running:
+        belld_proc.terminate()
+        try:
+            belld_proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            belld_proc.kill()
+            belld_proc.wait()
+        belld_proc = None
+        core.log("bell scheduler worker stopped")
 
 
 def analytics_enabled():
@@ -1114,6 +1141,9 @@ def shutdown(sig, frame):
     if belld_proc:
         belld_proc.terminate()
 
+    if scheduled_plugins_proc:
+        scheduled_plugins_proc.terminate()
+
     if webd_proc:
         webd_proc.terminate()
 
@@ -1133,10 +1163,14 @@ def shutdown(sig, frame):
 
 def main():
     global messaged_proc, livepaged_proc, belld_proc, webd_proc, multicastgateway_proc, endpoint_manager, sip_server
+    global scheduled_plugins_proc
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
 
     import sip.index as sip_module
+    from srv import plugin_sip
+
+    plugin_sip.runtime_token = secrets.token_urlsafe(32)
 
     sip_server = sip_module
 
@@ -1154,14 +1188,13 @@ def main():
         livepaged_proc = subprocess.Popen([sys.executable, str(livepaged_path)], cwd=BASE_DIR)
         core.log(f"live paging websocket worker started pid={livepaged_proc.pid}")
 
-    belld_path = BASE_DIR / "belld.py"
-    if belld_path.exists():
-        belld_proc = subprocess.Popen([sys.executable, str(belld_path)], cwd=BASE_DIR)
-        core.log(f"bell scheduler worker started pid={belld_proc.pid}")
+    sync_bell_worker()
+    scheduled_plugins_proc = subprocess.Popen([sys.executable, "-m", "srv.plugins"], cwd=BASE_DIR)
 
     webd_path = BASE_DIR / "webd.py"
     if webd_path.exists():
-        webd_proc = subprocess.Popen([sys.executable, str(webd_path)], cwd=BASE_DIR)
+        web_env = {**os.environ, plugin_sip.TOKEN_ENV: plugin_sip.runtime_token}
+        webd_proc = subprocess.Popen([sys.executable, str(webd_path)], cwd=BASE_DIR, env=web_env)
         core.log(f"web worker started pid={webd_proc.pid}")
 
     multicastgateway_path = BASE_DIR / "multicastgatewayd.py"
@@ -1174,6 +1207,7 @@ def main():
 
     while True:
         try:
+            sync_bell_worker()
             sync_modules()
             sync_analytics()
             if endpoint_manager and hasattr(endpoint_manager, "sync_modules"):

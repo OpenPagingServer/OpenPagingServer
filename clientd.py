@@ -3,6 +3,8 @@ import hashlib
 import hmac
 import json
 import os
+import logging
+import queue
 import socket
 import sqlite3
 import struct
@@ -10,6 +12,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -18,7 +21,10 @@ import pymysql
 from dotenv import load_dotenv
 
 from active_broadcast_store import fetch_active_broadcast, list_active_broadcasts
-from tts import decode_tts_token, iter_tts_ffmpeg_chunks, split_audio_entries
+from srv.broadcast_engagement import broadcast_form, is_audio_only
+from srv.email_verification import email_sign_in_allowed
+from srv.notification_preferences import broadcast_allowed
+from tts import decode_tts_token, iter_tts_ffmpeg_chunks, silence_duration, split_audio_entries
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -53,6 +59,13 @@ watcher_lock = threading.Lock()
 ipc_started = False
 ipc_lock = threading.Lock()
 recent_broadcasts = {}
+recent_broadcasts_lock = threading.Lock()
+active_streams = {}
+streams_lock = threading.RLock()
+PCM_CODEC = "pcm_s16le_48k_stereo"
+PCM_FALLBACK_QUEUE_FRAMES = 8
+PCM_RETRY_SECONDS = 120
+logger = logging.getLogger(__name__)
 AUDIO_FRAME_PREFIX = b"A"
 AUDIO_END_PREFIX = b"E"
 group_cache = {}
@@ -71,24 +84,25 @@ def _runtime_cutoff(seconds):
     return (datetime.now() - timedelta(seconds=max(1, int(seconds)))).strftime(DATE_FORMAT)
 
 
+@contextmanager
 def _runtime_connect():
     _ensure_runtime_dir()
-    conn = sqlite3.connect(str(RUNTIME_DB_PATH), timeout=5)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = NORMAL")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS desktop_clients (
-            connection_id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
-            last_seen TEXT NOT NULL
+    with closing(sqlite3.connect(str(RUNTIME_DB_PATH), timeout=5)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS desktop_clients (
+                connection_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                last_seen TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_desktop_clients_user_id ON desktop_clients (user_id)")
-    return conn
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_desktop_clients_user_id ON desktop_clients (user_id)")
+        yield conn
 
 
 def _prune_runtime(conn):
@@ -209,6 +223,8 @@ def parse_datetime(value):
 
 def desktop_stream_settings(codec=None):
     normalized = str(codec or DESKTOP_STREAM_CODEC or "g722").strip().lower()
+    if normalized == PCM_CODEC:
+        return {"codec": PCM_CODEC, "sample_rate": 48000, "ffmpeg_format": "s16le", "frame_size": 3840}
     if normalized == "g722":
         return {"codec": "g722", "sample_rate": 16000, "ffmpeg_format": "g722", "frame_size": 160}
     return {"codec": "mulaw", "sample_rate": 8000, "ffmpeg_format": "mulaw", "frame_size": 160}
@@ -330,14 +346,17 @@ def user_from_desktop_payload(payload):
     conn = db()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT id, username, role, email, accountexpire, loginsleft, auth_provider FROM users WHERE id=%s LIMIT 1",
-                (user_id,),
-            )
+            fields = "id, username, role, email, accountexpire, loginsleft, auth_provider"
+            try:
+                cur.execute(f"SELECT {fields}, email_verified FROM users WHERE id=%s LIMIT 1", (user_id,))
+            except pymysql.err.OperationalError as exc:
+                if exc.args[0] != 1054:
+                    raise
+                cur.execute(f"SELECT {fields} FROM users WHERE id=%s LIMIT 1", (user_id,))
             user = cur.fetchone()
     finally:
         conn.close()
-    if not user:
+    if not user or not email_sign_in_allowed(user):
         return None
     expire_text = str(user.get("accountexpire") or "").strip()[:10]
     if (
@@ -461,10 +480,23 @@ def first_audio_name(broadcast):
     return ""
 
 
-def desktop_payload_for_broadcast(user, broadcast, server_origin):
+def desktop_notification_allowed(user_id, priority):
+    if not str(user_id).isdecimal() or str(priority or "").strip().lower() == "emergency":
+        return True
+    try:
+        with db() as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT notification_preferences FROM users WHERE id=%s LIMIT 1", (user_id,))
+            row = cursor.fetchone()
+    except pymysql.MySQLError:
+        row = None
+    return broadcast_allowed((row or {}).get("notification_preferences"), priority, "desktop")
+
+
+def desktop_payload_for_broadcast(user, broadcast, server_origin, groups=None):
     color = normalize_color((broadcast or {}).get("color"))
     audio_name = first_audio_name(broadcast)
     stream = desktop_stream_settings()
+    form = broadcast_form(broadcast)
     return {
         "type": "broadcast",
         "broadcast_id": str(broadcast.get("id") or ""),
@@ -474,6 +506,12 @@ def desktop_payload_for_broadcast(user, broadcast, server_origin):
         "name": str(broadcast.get("name") or ""),
         "expires": str(broadcast.get("expires") or ""),
         "priority": str(broadcast.get("priority") or "Normal"),
+        "desktop_notification": desktop_notification_allowed(user.get("id"), broadcast.get("priority")),
+        "collect_responses": bool(form),
+        "response_required": bool(form.get("required")),
+        "audio_only": is_audio_only(broadcast),
+        "has_image": bool(broadcast.get("image")),
+        "has_font": bool(broadcast.get("font")),
         "color": color,
         "icon": str(broadcast.get("icon") or ""),
         "sender": str(broadcast.get("sender") or ""),
@@ -484,7 +522,7 @@ def desktop_payload_for_broadcast(user, broadcast, server_origin):
         "audio_codec": stream["codec"] if audio_name else "",
         "audio_sample_rate": stream["sample_rate"] if audio_name else 0,
         "has_audio": bool(audio_name),
-        "groups": groups_for_user(user.get("id")),
+        "groups": groups if groups is not None else groups_for_user(user.get("id")),
     }
 
 
@@ -520,7 +558,7 @@ def websocket_accept_key(key):
     return base64.b64encode(hashlib.sha1(source).digest()).decode("ascii")
 
 
-def send_ws_frame(sock, opcode, payload=b""):
+def encode_ws_frame(opcode, payload=b""):
     if isinstance(payload, str):
         payload = payload.encode("utf-8")
     header = bytearray([0x80 | opcode])
@@ -533,7 +571,11 @@ def send_ws_frame(sock, opcode, payload=b""):
     else:
         header.append(127)
         header.extend(struct.pack("!Q", length))
-    sock.sendall(bytes(header) + payload)
+    return bytes(header) + payload
+
+
+def send_ws_frame(sock, opcode, payload=b""):
+    sock.sendall(encode_ws_frame(opcode, payload))
 
 
 def send_ws_json(sock, payload):
@@ -541,27 +583,26 @@ def send_ws_json(sock, payload):
 
 
 def read_ws_frame(sock):
-    header = sock.recv(2)
-    if len(header) < 2:
+    header = recv_exact(sock, 2)
+    if len(header) != 2:
         return None, b""
     first, second = header
     opcode = first & 0x0F
     masked = bool(second & 0x80)
     length = second & 0x7F
-    if length == 126:
-        length = struct.unpack("!H", sock.recv(2))[0]
-    elif length == 127:
-        length = struct.unpack("!Q", sock.recv(8))[0]
-    mask = sock.recv(4) if masked else b""
-    payload = b""
-    while len(payload) < length:
-        chunk = sock.recv(length - len(payload))
-        if not chunk:
-            break
-        payload += chunk
-    if masked:
-        payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-    return opcode, payload
+    if length in (126, 127):
+        size = 2 if length == 126 else 8
+        extended = recv_exact(sock, size)
+        if len(extended) != size:
+            return None, b""
+        length = int.from_bytes(extended, "big")
+    if not masked or length > 65536 or (opcode >= 8 and length > 125):
+        return None, b""
+    mask = recv_exact(sock, 4)
+    payload = recv_exact(sock, length)
+    if len(mask) != 4 or len(payload) != length:
+        return None, b""
+    return opcode, bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
 
 
 def parse_ws_request(request_bytes):
@@ -582,11 +623,15 @@ def _remember_broadcast(broadcast):
     broadcast_id = str((broadcast or {}).get("id") or "").strip()
     if not broadcast_id:
         return
-    recent_broadcasts[broadcast_id] = {"broadcast": broadcast, "seen_at": time.time()}
-    cutoff = time.time() - 3600
-    expired = [key for key, value in recent_broadcasts.items() if value.get("seen_at", 0) < cutoff]
-    for key in expired:
-        recent_broadcasts.pop(key, None)
+    now = time.monotonic()
+    with recent_broadcasts_lock:
+        recent_broadcasts.pop(broadcast_id, None)
+        recent_broadcasts[broadcast_id] = {"broadcast": broadcast, "seen_at": now}
+        while recent_broadcasts:
+            oldest = next(iter(recent_broadcasts))
+            if len(recent_broadcasts) <= 4096 and recent_broadcasts[oldest]["seen_at"] >= now - 3600:
+                break
+            del recent_broadcasts[oldest]
 
 
 def make_json_safe(value):
@@ -621,7 +666,8 @@ def lookup_broadcast(broadcast_id):
     if broadcast:
         _remember_broadcast(broadcast)
         return broadcast
-    remembered = recent_broadcasts.get(str(broadcast_id or "").strip()) or {}
+    with recent_broadcasts_lock:
+        remembered = recent_broadcasts.get(str(broadcast_id or "").strip()) or {}
     return remembered.get("broadcast")
 
 
@@ -644,22 +690,24 @@ def resolve_broadcast_for_dispatch(broadcast_id, provided=None):
 def register_connection(connection):
     with connections_lock:
         connections.append(connection)
-    mark_connected(connection.connection_id, connection.user.get("id"))
-    connection.last_runtime_touch = time.time()
+    maybe_touch_connected(connection)
 
 
 def unregister_connection(connection):
     with connections_lock:
         if connection in connections:
             connections.remove(connection)
-    mark_disconnected(connection.connection_id)
+    try:
+        mark_disconnected(connection.connection_id)
+    except (OSError, sqlite3.Error):
+        logger.debug("Could not remove desktop presence", exc_info=True)
 
 
 def connection_group_ids(connection, force=False):
     now = time.time()
     if (
         force
-        or not getattr(connection, "group_ids_cache", None)
+        or not connection.groups_loaded_at
         or (now - float(getattr(connection, "groups_loaded_at", 0.0) or 0.0)) >= DESKTOP_GROUP_CACHE_SECONDS
     ):
         groups = cached_groups_for_user(connection.user.get("id"), force=force)
@@ -698,8 +746,16 @@ def maybe_touch_connected(connection, now=None):
     last_touch = float(getattr(connection, "last_runtime_touch", 0.0) or 0.0)
     if (now - last_touch) < DESKTOP_TOUCH_INTERVAL_SECONDS:
         return
-    touch_connected(connection.connection_id)
-    connection.last_runtime_touch = now
+    try:
+        if last_touch:
+            touch_connected(connection.connection_id)
+        else:
+            mark_connected(connection.connection_id, connection.user.get("id"))
+    except (OSError, sqlite3.Error):
+        connection.last_runtime_touch = 0.0
+        logger.debug("Could not update desktop presence", exc_info=True)
+    else:
+        connection.last_runtime_touch = now
 
 
 def send_binary_packet(sock, packet_type, broadcast_id, payload=b""):
@@ -707,19 +763,20 @@ def send_binary_packet(sock, packet_type, broadcast_id, payload=b""):
     send_ws_frame(sock, 0x2, packet_type + token + (payload or b""))
 
 
+def rtp_stream_message(broadcast_id, command, codec, sample_rate, stream_kind):
+    return {
+        "type": "rtp_stream",
+        "command": str(command or "").strip().lower(),
+        "broadcast_id": str(broadcast_id or "").strip(),
+        "stream_kind": str(stream_kind or "broadcast").strip().lower(),
+        "audio_mode": "websocket",
+        "audio_codec": str(codec or "mulaw").strip().lower(),
+        "audio_sample_rate": int(sample_rate or 8000),
+    }
+
+
 def send_rtp_stream_command(sock, broadcast_id, command, codec="mulaw", sample_rate=8000, stream_kind="broadcast"):
-    send_ws_json(
-        sock,
-        {
-            "type": "rtp_stream",
-            "command": str(command or "").strip().lower(),
-            "broadcast_id": str(broadcast_id or "").strip(),
-            "stream_kind": str(stream_kind or "broadcast").strip().lower(),
-            "audio_mode": "websocket",
-            "audio_codec": str(codec or "mulaw").strip().lower(),
-            "audio_sample_rate": int(sample_rate or 8000),
-        },
-    )
+    send_ws_json(sock, rtp_stream_message(broadcast_id, command, codec, sample_rate, stream_kind))
 
 
 def clientd_ipc_send(payload):
@@ -747,16 +804,19 @@ def recv_line(sock, limit=65536):
 
 def open_clientd_stream(payload):
     sock = socket.create_connection(("127.0.0.1", CLIENTD_IPC_PORT), timeout=5)
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    sock.sendall(json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n")
-    response = recv_line(sock)
-    parsed = json.loads(response.decode("utf-8") or "{}")
-    if not parsed.get("ok"):
-        try:
-            sock.close()
-        except Exception:
-            pass
-    return sock, parsed
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.sendall(json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n")
+        response = recv_line(sock)
+        parsed = json.loads(response.decode("utf-8") or "{}")
+        if parsed.get("ok"):
+            sock.settimeout(1)
+            return sock, parsed
+    except Exception:
+        sock.close()
+        raise
+    sock.close()
+    return None, parsed
 
 
 def send_stream_frame(sock, frame):
@@ -809,90 +869,143 @@ def desktop_livepage_payload(connection, stream_id, groups_value, sender="", cod
         "audio_codec": codec,
         "audio_sample_rate": sample_rate,
         "has_audio": True,
-        "groups": groups_for_user(connection.user.get("id")),
+        "groups": list(connection.groups_cache),
     }
 
 
-def start_livepage_for_group(stream_id, groups_value, sender="", codec="mulaw", sample_rate=8000):
-    started = 0
-    now = time.time()
-    with connections_lock:
-        current_connections = list(connections)
-    for connection in current_connections:
-        if connection.closed.is_set():
-            continue
-        if not connection_in_groups(connection, groups_value):
-            continue
-        try:
-            payload = desktop_livepage_payload(
-                connection,
-                stream_id,
-                groups_value,
-                sender,
-                codec=codec,
-                sample_rate=sample_rate,
-            )
-            payload["groups"] = list(getattr(connection, "groups_cache", []) or cached_groups_for_user(connection.user.get("id")))
-            with connection.send_lock:
-                send_ws_json(connection.sock, payload)
-                send_rtp_stream_command(
-                    connection.sock,
-                    stream_id,
-                    "start",
-                    codec=codec,
-                    sample_rate=sample_rate,
-                    stream_kind="livepage",
-                )
-            connection.last_activity = now
-            maybe_touch_connected(connection, now)
-            started += 1
-        except OSError:
-            connection.closed.set()
-    return started
+class DesktopStream:
+    def __init__(self, stream_id, codec, sample_rate, *, broadcast=None, groups="", sender=""):
+        self.id = stream_id
+        self.codec = str(codec).strip().lower()
+        self.sample_rate = int(sample_rate)
+        self.broadcast = broadcast
+        self.groups = groups
+        self.sender = sender
+        self.recipients = {}
+        self.lock = threading.Lock()
+        self.finished = False
+        self.kind = "broadcast" if broadcast is not None else "livepage"
 
+    def targets(self, connection):
+        if self.broadcast is None:
+            return connection_in_groups(connection, self.groups)
+        return connection_in_broadcast(connection, self.broadcast)
 
-def send_livepage_audio(stream_id, groups_value, frame):
-    now = time.time()
-    with connections_lock:
-        current_connections = list(connections)
-    for connection in current_connections:
-        if connection.closed.is_set():
-            continue
-        if not connection_in_groups(connection, groups_value):
-            continue
-        try:
-            with connection.send_lock:
-                send_binary_packet(connection.sock, AUDIO_FRAME_PREFIX, stream_id, frame)
-            connection.last_activity = now
-            maybe_touch_connected(connection, now)
-        except OSError:
-            connection.closed.set()
+    def attach(self, connection):
+        if connection.closed.is_set() or not self.targets(connection):
+            return
+        user = connection.user
+        if self.broadcast is None:
+            payload = desktop_livepage_payload(connection, self.id, self.groups, self.sender)
+        else:
+            if self.id not in connection.resume_streams and broadcast_seen_by_user(user.get("id"), self.broadcast):
+                return
+            payload = desktop_payload_for_broadcast(user, self.broadcast, connection.server_origin, list(connection.groups_cache))
+        fallback = self.codec == PCM_CODEC and (
+            not connection.supports_pcm or time.monotonic() < connection.pcm_retry_at
+        )
+        codec, rate = ("mulaw", 8000) if fallback else (self.codec, self.sample_rate)
+        payload.update(audio_mode="websocket", audio_codec=codec, audio_sample_rate=rate, has_audio=True)
+        with self.lock:
+            if self.finished or connection in self.recipients or connection.closed.is_set():
+                return
+            try:
+                with connection.send_lock:
+                    send_ws_json(connection, payload)
+                    send_rtp_stream_command(connection, self.id, "start", codec=codec, sample_rate=rate, stream_kind=self.kind)
+                    connection.remember_sent(self.id)
+                self.recipients[connection] = fallback
+            except OSError:
+                connection.abort()
 
+    def detach(self, connection):
+        with self.lock:
+            self.recipients.pop(connection, None)
 
-def finish_livepage(stream_id, groups_value, codec="mulaw", sample_rate=8000):
-    now = time.time()
-    with connections_lock:
-        current_connections = list(connections)
-    for connection in current_connections:
-        if connection.closed.is_set():
-            continue
-        if not connection_in_groups(connection, groups_value):
-            continue
+    def revalidate(self, connection):
+        with self.lock:
+            if connection not in self.recipients:
+                return
+        if self.targets(connection):
+            return
+        with self.lock:
+            if self.recipients.pop(connection, None) is not None:
+                self.send_end(connection)
+
+    def send_end(self, connection):
         try:
             with connection.send_lock:
-                send_rtp_stream_command(
-                    connection.sock,
-                    stream_id,
-                    "end",
-                    codec=codec,
-                    sample_rate=sample_rate,
-                    stream_kind="livepage",
-                )
-                send_binary_packet(connection.sock, AUDIO_END_PREFIX, stream_id, b"")
-            connection.last_activity = now
-            maybe_touch_connected(connection, now)
+                send_rtp_stream_command(connection, self.id, "end", stream_kind=self.kind)
+                send_binary_packet(connection, AUDIO_END_PREFIX, self.id)
+            return True
         except OSError:
-            connection.closed.set()
+            connection.abort()
+            return False
+
+    def frame(self, data):
+        with self.lock:
+            legacy = None
+            count = 0
+            for connection, fallback in list(self.recipients.items()):
+                if connection.closed.is_set():
+                    self.recipients.pop(connection, None)
+                    continue
+                try:
+                    if (
+                        self.codec == PCM_CODEC and not fallback and connection.adaptive_audio
+                        and connection.outgoing.qsize() >= PCM_FALLBACK_QUEUE_FRAMES
+                    ):
+                        with connection.send_lock:
+                            connection.downgrade_queued_pcm(self.id, self.kind)
+                        connection.pcm_retry_at = time.monotonic() + PCM_RETRY_SECONDS
+                        self.recipients[connection] = fallback = True
+                        logger.info("Switched desktop stream %s to G.711 after audio backpressure", self.id)
+                    if fallback and legacy is None:
+                        from endpoints import endpoint_pcm_to_ulaw
+
+                        legacy = endpoint_pcm_to_ulaw(data)
+                    send_binary_packet(connection, AUDIO_FRAME_PREFIX, self.id, legacy if fallback else data)
+                    count += 1
+                except OSError:
+                    connection.abort()
+                    self.recipients.pop(connection, None)
+            return count
+
+    def finish(self):
+        with self.lock:
+            self.finished = True
+            count = sum(self.send_end(connection) for connection in self.recipients)
+            self.recipients.clear()
+            return count
+
+
+def begin_desktop_stream(stream):
+    with streams_lock:
+        old = active_streams.get(stream.id)
+        if old:
+            raise ValueError(f"Desktop stream already active: {stream.id}")
+        active_streams[stream.id] = stream
+        with connections_lock:
+            recipients = list(connections)
+    for connection in recipients:
+        try:
+            stream.attach(connection)
+        except Exception:
+            logger.exception("Unable to prepare desktop stream %s for a receiver", stream.id)
+    with stream.lock:
+        return len(stream.recipients)
+
+
+def desktop_stream_frame(stream_id, frame):
+    with streams_lock:
+        stream = active_streams.get(stream_id)
+    return stream.frame(frame) if stream else 0
+
+
+def end_desktop_stream(stream_id):
+    with streams_lock:
+        stream = active_streams.pop(stream_id, None)
+    return stream.finish() if stream else 0
 
 
 def ffmpeg_stream_frames(source_args, codec):
@@ -906,7 +1019,7 @@ def ffmpeg_stream_frames(source_args, codec):
             "-ar",
             str(settings["sample_rate"]),
             "-ac",
-            "1",
+            "2" if settings["codec"] == PCM_CODEC else "1",
             "-f",
             settings["ffmpeg_format"],
             "-flush_packets",
@@ -934,20 +1047,18 @@ def desktop_audio_frames(audio_files_str, codec=None):
     settings = desktop_stream_settings(codec)
     frame_size = settings["frame_size"]
     stream_codec = settings["codec"]
+    frame_ms = 1000 * frame_size / settings["sample_rate"] if stream_codec == "mulaw" else None
     for audio_file in split_audio_entries(audio_files_str):
         if not audio_file:
             continue
-        if audio_file.startswith("%silence(") and audio_file.endswith(")"):
-            try:
-                duration = float(audio_file[9:-1])
-            except ValueError:
-                continue
+        silence = silence_duration(audio_file, frame_ms=frame_ms)
+        if silence is not None:
             if stream_codec == "mulaw":
-                for _ in range(int(duration * settings["sample_rate"] / frame_size)):
+                for _ in range(silence):
                     yield b"\xff" * frame_size
             else:
                 yield from ffmpeg_stream_frames(
-                    ["-f", "lavfi", "-i", f"anullsrc=r={settings['sample_rate']}:cl=mono", "-t", str(duration)],
+                    ["-f", "lavfi", "-i", f"anullsrc=r={settings['sample_rate']}:cl=mono", "-t", str(silence)],
                     stream_codec,
                 )
             continue
@@ -988,89 +1099,15 @@ def dispatch_broadcast_start(broadcast_id, codec="mulaw", sample_rate=8000, broa
     broadcast = resolve_broadcast_for_dispatch(broadcast_id, broadcast)
     if not broadcast:
         return 0
-    started = 0
-    now = time.time()
-    with connections_lock:
-        current_connections = list(connections)
-    for connection in current_connections:
-        if connection.closed.is_set():
-            continue
-        if not connection_in_broadcast(connection, broadcast):
-            continue
-        if broadcast_seen_by_user(connection.user.get("id"), broadcast):
-            continue
-        try:
-            if str(broadcast_id or "").strip() not in connection.sent_ids:
-                payload = desktop_payload_for_broadcast(connection.user, broadcast, connection.server_origin)
-                payload["audio_codec"] = str(codec or "mulaw").strip().lower()
-                payload["audio_sample_rate"] = int(sample_rate or 8000)
-                payload["groups"] = list(getattr(connection, "groups_cache", []) or cached_groups_for_user(connection.user.get("id")))
-                with connection.send_lock:
-                    send_ws_json(connection.sock, payload)
-                    send_rtp_stream_command(connection.sock, broadcast_id, "start", codec=codec, sample_rate=sample_rate, stream_kind="broadcast")
-                connection.sent_ids.add(str(broadcast_id or "").strip())
-            else:
-                with connection.send_lock:
-                    send_rtp_stream_command(connection.sock, broadcast_id, "start", codec=codec, sample_rate=sample_rate, stream_kind="broadcast")
-            connection.last_activity = now
-            maybe_touch_connected(connection, now)
-            started += 1
-        except OSError:
-            connection.closed.set()
-    return started
+    return begin_desktop_stream(DesktopStream(str(broadcast_id).strip(), codec, sample_rate, broadcast=broadcast))
 
 
-def dispatch_broadcast_frame(broadcast_id, frame, broadcast=None):
-    broadcast = normalize_ipc_broadcast_payload(broadcast, fallback_id=broadcast_id) or lookup_broadcast(broadcast_id)
-    if not broadcast:
-        return 0
-    sent = 0
-    now = time.time()
-    with connections_lock:
-        current_connections = list(connections)
-    for connection in current_connections:
-        if connection.closed.is_set():
-            continue
-        if not connection_in_broadcast(connection, broadcast):
-            continue
-        if str(broadcast_id or "").strip() not in connection.sent_ids:
-            continue
-        try:
-            with connection.send_lock:
-                send_binary_packet(connection.sock, AUDIO_FRAME_PREFIX, broadcast_id, frame)
-            connection.last_activity = now
-            maybe_touch_connected(connection, now)
-            sent += 1
-        except OSError:
-            connection.closed.set()
-    return sent
+def dispatch_broadcast_frame(broadcast_id, frame):
+    return desktop_stream_frame(broadcast_id, frame)
 
 
-def dispatch_broadcast_end(broadcast_id, broadcast=None):
-    broadcast = normalize_ipc_broadcast_payload(broadcast, fallback_id=broadcast_id) or lookup_broadcast(broadcast_id)
-    if not broadcast:
-        return 0
-    sent = 0
-    now = time.time()
-    with connections_lock:
-        current_connections = list(connections)
-    for connection in current_connections:
-        if connection.closed.is_set():
-            continue
-        if not connection_in_broadcast(connection, broadcast):
-            continue
-        if str(broadcast_id or "").strip() not in connection.sent_ids:
-            continue
-        try:
-            with connection.send_lock:
-                send_rtp_stream_command(connection.sock, broadcast_id, "end", stream_kind="broadcast")
-                send_binary_packet(connection.sock, AUDIO_END_PREFIX, broadcast_id, b"")
-            connection.last_activity = now
-            maybe_touch_connected(connection, now)
-            sent += 1
-        except OSError:
-            connection.closed.set()
-    return sent
+def dispatch_broadcast_end(broadcast_id):
+    return end_desktop_stream(broadcast_id)
 
 
 def recv_exact(sock, size):
@@ -1085,50 +1122,32 @@ def recv_exact(sock, size):
 
 def handle_streaming_ipc(conn, payload):
     action = str((payload or {}).get("action") or "").strip().lower()
+    codec = payload.get("codec") or "mulaw"
+    sample_rate = payload.get("sample_rate") or 8000
     if action == "stream_broadcast":
-        broadcast_id = str(payload.get("broadcast_id") or "").strip()
-        codec = payload.get("codec") or "mulaw"
-        sample_rate = payload.get("sample_rate") or 8000
-        broadcast = resolve_broadcast_for_dispatch(broadcast_id, payload.get("broadcast"))
-        response = dispatch_broadcast_start(broadcast_id, codec=codec, sample_rate=sample_rate, broadcast=broadcast)
-        conn.sendall(json.dumps({"ok": True, "matched": response}, separators=(",", ":")).encode("utf-8") + b"\n")
-        while True:
-            header = recv_exact(conn, 2)
-            if len(header) < 2:
-                break
-            frame_len = struct.unpack("!H", header)[0]
-            frame = recv_exact(conn, frame_len)
-            if len(frame) < frame_len:
-                break
-            dispatch_broadcast_frame(broadcast_id, frame, broadcast=broadcast)
-        dispatch_broadcast_end(broadcast_id, broadcast=broadcast)
-        return
-    if action == "stream_livepage":
+        stream_id = str(payload.get("broadcast_id") or "").strip()
+        matched = dispatch_broadcast_start(stream_id, codec, sample_rate, broadcast=payload.get("broadcast"))
+    else:
         stream_id = str(payload.get("stream_id") or "").strip()
-        groups = str(payload.get("groups") or "").strip()
-        sender = payload.get("sender") or "Live Page"
-        codec = str(payload.get("codec") or "mulaw").strip().lower()
-        sample_rate = int(payload.get("sample_rate") or 8000)
-        matched = start_livepage_for_group(
-            stream_id,
-            groups,
-            sender,
-            codec=codec,
-            sample_rate=sample_rate,
-        )
+        matched = begin_desktop_stream(DesktopStream(
+            stream_id, codec, sample_rate,
+            groups=str(payload.get("groups") or "").strip(),
+            sender=payload.get("sender") or "Live Page",
+        ))
+    try:
         conn.sendall(json.dumps({"ok": True, "matched": matched}, separators=(",", ":")).encode("utf-8") + b"\n")
         while True:
             header = recv_exact(conn, 2)
-            if len(header) < 2:
+            if len(header) != 2:
                 break
             frame_len = struct.unpack("!H", header)[0]
             frame = recv_exact(conn, frame_len)
-            if len(frame) < frame_len:
+            if len(frame) != frame_len:
                 break
-            send_livepage_audio(stream_id, groups, frame)
-        finish_livepage(stream_id, groups, codec=codec, sample_rate=sample_rate)
-        return
-    conn.sendall(json.dumps({"ok": False, "error": f"unknown streaming action: {action}"}, separators=(",", ":")).encode("utf-8") + b"\n")
+            if frame:
+                desktop_stream_frame(stream_id, frame)
+    finally:
+        end_desktop_stream(stream_id)
 
 
 def handle_clientd_ipc_payload(payload):
@@ -1159,16 +1178,14 @@ def _handle_clientd_ipc_conn(conn):
             handle_streaming_ipc(conn, payload)
             return
         response = handle_clientd_ipc_payload(payload)
-    except Exception as exc:
-        response = {"ok": False, "error": str(exc)}
-    try:
         conn.sendall(json.dumps(response, separators=(",", ":")).encode("utf-8"))
-    except Exception:
-        pass
-    try:
+    except Exception as exc:
+        try:
+            conn.sendall(json.dumps({"ok": False, "error": str(exc)}, separators=(",", ":")).encode("utf-8"))
+        except OSError:
+            pass
+    finally:
         conn.close()
-    except Exception:
-        pass
 
 
 def clientd_ipc_loop():
@@ -1223,12 +1240,12 @@ def broadcast_watcher_loop():
                         if late:
                             payload["late"] = True
                         with connection.send_lock:
-                            send_ws_json(connection.sock, payload)
-                        connection.sent_ids.add(broadcast_id)
-                        connection.last_activity = now
-                        maybe_touch_connected(connection, now)
+                            if broadcast_id in connection.sent_ids:
+                                continue
+                            send_ws_json(connection, payload)
+                            connection.remember_sent(broadcast_id)
                     except OSError:
-                        connection.closed.set()
+                        connection.abort()
             time.sleep(0.15)
         except Exception:
             time.sleep(0.25)
@@ -1253,12 +1270,17 @@ def ensure_clientd_ipc_started():
 
 
 class DesktopConnection:
-    def __init__(self, sock, user, server_origin):
+    def __init__(self, sock, user, server_origin, supports_pcm=False, adaptive_audio=False):
         self.sock = sock
         self.user = user
         self.server_origin = server_origin
         self.connection_id = new_connection_id()
-        self.sent_ids = set()
+        self.sent_ids = {}
+        self.supports_pcm = supports_pcm
+        self.adaptive_audio = adaptive_audio
+        self.resume_streams = set()
+        self.pcm_retry_at = 0.0
+        self.outgoing = queue.Queue(maxsize=64)
         self.closed = threading.Event()
         self.last_activity = time.time()
         self.last_runtime_touch = 0.0
@@ -1267,6 +1289,84 @@ class DesktopConnection:
         self.groups_cache = []
         self.group_ids_cache = set()
         self.groups_loaded_at = 0.0
+
+
+    def remember_sent(self, broadcast_id):
+        self.sent_ids[broadcast_id] = None
+        if len(self.sent_ids) > 8192:
+            del self.sent_ids[next(iter(self.sent_ids))]
+
+    def sendall(self, data):
+        if self.closed.is_set():
+            raise OSError("Desktop WebSocket closed")
+        try:
+            self.outgoing.put_nowait(data)
+        except queue.Full as exc:
+            logger.warning("Closing desktop receiver with a full audio queue")
+            raise OSError("Desktop WebSocket write queue full") from exc
+
+    def downgrade_queued_pcm(self, stream_id, stream_kind):
+        from endpoints import endpoint_pcm_to_ulaw
+
+        token = str(stream_id).encode("ascii", errors="ignore")[:32].ljust(32, b" ")
+        audio_prefix = AUDIO_FRAME_PREFIX + token
+        prefix = encode_ws_frame(0x2, audio_prefix + bytes(3840))[:-3840]
+        metadata = rtp_stream_message(stream_id, "start", "mulaw", 8000, stream_kind)
+        control = encode_ws_frame(0x1, json.dumps(metadata, separators=(",", ":")))
+        pending = self.outgoing
+        with pending.mutex:
+            if self.closed.is_set() or len(pending.queue) >= pending.maxsize:
+                raise OSError("Desktop WebSocket cannot queue the codec change")
+            replacement = []
+            announced = False
+            for data in pending.queue:
+                if data is not None and data.startswith(prefix):
+                    if not announced:
+                        replacement.append(control)
+                        announced = True
+                    data = encode_ws_frame(0x2, audio_prefix + endpoint_pcm_to_ulaw(data[len(prefix):]))
+                replacement.append(data)
+            if not announced:
+                replacement.append(control)
+            pending.queue.clear()
+            pending.queue.extend(replacement)
+            pending.unfinished_tasks += 1
+            pending.not_empty.notify()
+
+    def abort(self):
+        if self.closed.is_set():
+            return
+        self.closed.set()
+        try:
+            self.outgoing.put_nowait(None)
+        except queue.Full:
+            pass
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def write_loop(self):
+        try:
+            next_ping = time.monotonic() + 10
+            while not self.closed.is_set():
+                wait = next_ping - time.monotonic()
+                if wait <= 0:
+                    send_ws_frame(self.sock, 0x9)
+                    next_ping = time.monotonic() + 10
+                    continue
+                try:
+                    data = self.outgoing.get(timeout=wait)
+                except queue.Empty:
+                    continue
+                try:
+                    if data is None:
+                        break
+                    self.sock.sendall(data)
+                finally:
+                    self.outgoing.task_done()
+        except OSError:
+            self.abort()
 
 
 def handle_desktop_websocket_client(conn, addr, request=None):
@@ -1295,12 +1395,23 @@ def handle_desktop_websocket_client(conn, addr, request=None):
         conn.sendall(response.encode("ascii"))
         ensure_watcher_started()
         ensure_clientd_ipc_started()
-        desktop_conn = DesktopConnection(conn, user, http_origin(headers))
+        supports_pcm = PCM_CODEC in (query.get("audio_codec") or [])
+        adaptive_audio = "1" in (query.get("adaptive_audio") or [])
+        desktop_conn = DesktopConnection(conn, user, http_origin(headers), supports_pcm, adaptive_audio)
+        if adaptive_audio:
+            desktop_conn.resume_streams = {
+                bid for bid in (query.get("resume") or [])[:32] if 0 < len(bid) <= 32 and bid.isascii()
+            }
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        register_connection(desktop_conn)
+        if adaptive_audio and supports_pcm:
+            try:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32 * 1024)
+            except OSError:
+                pass
+        conn.settimeout(60)
         connection_group_ids(desktop_conn, force=True)
         send_ws_json(
-            conn,
+            desktop_conn,
             {
                 "type": "ready",
                 "user": {"id": user.get("id"), "username": user.get("username"), "role": user.get("role")},
@@ -1309,15 +1420,34 @@ def handle_desktop_websocket_client(conn, addr, request=None):
                 "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             },
         )
+        threading.Thread(target=desktop_conn.write_loop, daemon=True).start()
+        register_connection(desktop_conn)
+        with streams_lock:
+            streams = list(active_streams.values())
+        for stream in streams:
+            stream.attach(desktop_conn)
+        if adaptive_audio:
+            send_ws_json(desktop_conn, {"type": "stream_sync"})
+        last_check = time.monotonic()
         while not desktop_conn.closed.is_set():
             opcode, payload = read_ws_frame(conn)
             if opcode is None or opcode == 0x8:
                 break
             desktop_conn.last_activity = time.time()
             maybe_touch_connected(desktop_conn)
+            now = time.monotonic()
+            if now - last_check >= DESKTOP_GROUP_CACHE_SECONDS:
+                last_check = now
+                with streams_lock:
+                    streams = list(active_streams.values())
+                for stream in streams:
+                    stream.revalidate(desktop_conn)
             if opcode == 0x9:
-                send_ws_frame(conn, 0xA, payload)
+                send_ws_frame(desktop_conn, 0xA, payload)
                 continue
+            if opcode == 0xA and user.get("desktop_session_provider") in {"chrome_verified_access", "kerberos"}:
+                if not active_session_for_token(user["desktop_session_id"], user["id"]):
+                    break
             if opcode == 0x1:
                 try:
                     message = json.loads(payload.decode("utf-8"))
@@ -1328,17 +1458,17 @@ def handle_desktop_websocket_client(conn, addr, request=None):
                         user["desktop_session_id"], user["id"]
                     ):
                         break
-                    send_ws_json(conn, {"type": "pong", "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+                    send_ws_json(desktop_conn, {"type": "pong", "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
     except Exception:
         pass
     finally:
         if desktop_conn is not None:
-            desktop_conn.closed.set()
+            desktop_conn.abort()
             unregister_connection(desktop_conn)
-        try:
-            send_ws_frame(conn, 0x8, b"")
-        except Exception:
-            pass
+            with streams_lock:
+                streams = list(active_streams.values())
+            for stream in streams:
+                stream.detach(desktop_conn)
         try:
             conn.close()
         except Exception:

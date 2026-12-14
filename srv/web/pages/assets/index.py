@@ -8,7 +8,7 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 ALLOWED_EXTS = {"txt", "jpg", "png", "bmp", "wav", "mp3"}
 
 ASSETS_STYLE = r"""
-body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:300; background-color:#F8FAFD; height:100%; color:#202124; }
+body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#F8FAFD; height:100%; color:#202124; }
 #sidebar { width:220px; background-color:var(--ops-accent); color:#FFF; height:100vh; position:fixed; top:0; left:0; display:flex; flex-direction:column; box-shadow:2px 0 8px rgba(0,0,0,0.2); transition:transform 0.3s ease; z-index:1200; }
 @media (max-width:767px){ #sidebar{ transform:translateX(-100%); } #sidebar.open{ transform:translateX(0); } }
 #sidebar h2 { text-align:center; padding:20px 0; margin:0; font-weight:500; background-color:var(--ops-accent-hover); font-size:1.2em; color:#FFF; }
@@ -281,7 +281,7 @@ def messages_using_asset(filename):
     for row in query_all("SELECT messageid, name, icon, image, audio FROM messages"):
         if (
             asset_value_has_reference(row.get("icon"), filename)
-            or asset_value_has_reference(row.get("image"), filename)
+            or row.get("image") == filename
             or asset_value_has_reference(row.get("audio"), filename)
         ):
             matches.append(row)
@@ -292,7 +292,7 @@ def replace_message_references(old_name, new_name):
     rows = query_all("SELECT messageid, icon, image, audio FROM messages")
     for row in rows:
         icon = asset_value_replace_reference(row.get("icon"), old_name, new_name)
-        image = asset_value_replace_reference(row.get("image"), old_name, new_name)
+        image = new_name if row.get("image") == old_name else row.get("image")
         audio = asset_value_replace_reference(row.get("audio"), old_name, new_name)
         if icon != row.get("icon") or image != row.get("image") or audio != row.get("audio"):
             execute(
@@ -324,6 +324,10 @@ def render_asset_card(asset, demo=False):
     else:
         preview = '<i class="fa-solid fa-file-circle-question"></i>'
         icon = "file-circle-question"
+    if low_data_mode_enabled() and asset["kind"] in {"image", "audio"}:
+        preview_box = f'<div class="preview-box">{media_preview_html(preview)}</div>'
+    else:
+        preview_box = f'<a class="preview-box" href="{h(raw_url)}" target="_blank" rel="noopener">{preview}</a>'
     rename = ""
     if can_manage:
         if demo:
@@ -354,7 +358,7 @@ def render_asset_card(asset, demo=False):
                             </form>"""
     return f"""
                 <article class="asset-card">
-                    <a class="preview-box" href="{h(raw_url)}" target="_blank" rel="noopener">{preview}</a>
+                    {preview_box}
                     <div class="asset-info">
                         <div class="asset-icon"><i class="fa-solid fa-{icon}"></i></div>
                         <div class="asset-name-wrap">

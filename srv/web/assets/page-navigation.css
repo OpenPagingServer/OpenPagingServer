@@ -1,0 +1,38 @@
+@view-transition {
+  navigation: auto;
+}
+
+::view-transition-group(root) {
+  animation-duration: 150ms;
+}
+
+#ops-navigation-progress {
+  position: fixed;
+  z-index: 2147483647;
+  inset: 0 0 auto;
+  height: 3px;
+  pointer-events: none;
+  background: var(--ops-accent);
+  transform: scaleX(0);
+  transform-origin: left;
+}
+
+#ops-navigation-progress.is-loading {
+  animation: ops-navigation-progress 5s cubic-bezier(.12, .75, .25, 1) forwards;
+}
+
+@keyframes ops-navigation-progress {
+  from { transform: scaleX(.08); }
+  to { transform: scaleX(.94); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(root) {
+    animation-duration: 0s;
+  }
+
+  #ops-navigation-progress.is-loading {
+    animation: none;
+    transform: scaleX(.5);
+  }
+}

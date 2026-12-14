@@ -5,20 +5,15 @@
   try {
     page = String((document.body && document.body.getAttribute("data-page")) || "").toLowerCase();
   } catch (_e) {}
-  if (page === "dashboard") return;
+  if (page === "dashboard" || window.__DASH_POLL_PATH__) return;
 
   var sync = {
     ws: null,
     pingTimer: null,
     reconnectTimer: null,
     liveBid: "",
-    livePaused: false,
-    liveQueue: [],
-    livePrimed: false,
     liveCodec: "mulaw",
-    liveSampleRate: 8000,
-    audioCtx: null,
-    audioNode: null,
+    audio: new window.OpsBroadcastAudio(),
     notificationEnabled: false,
     seenNotifications: {},
     bootstrapped: false,
@@ -47,106 +42,15 @@
     } catch (_e) {}
   }
 
-  function ulawByteToFloat(byte) {
-    var u = (~byte) & 0xff;
-    var sign = u & 0x80;
-    var exponent = (u >> 4) & 0x07;
-    var mantissa = u & 0x0f;
-    var sample = ((mantissa << 3) + 0x84) << exponent;
-    sample = sign ? 0x84 - sample : sample - 0x84;
-    return Math.max(-1, Math.min(1, sample / 32768));
-  }
-
-  function decodeUlawFrame(payload) {
-    var out = new Float32Array(payload.length);
-    for (var i = 0; i < payload.length; i += 1) out[i] = ulawByteToFloat(payload[i]);
-    return out;
-  }
-
-  function normalizeLiveCodec(codec) {
-    var token = String(codec || "").trim().toLowerCase();
-    if (token === "pcm_s16le_48k_stereo" || token === "s16le48" || token === "pcm") {
-      return "pcm_s16le_48k_stereo";
-    }
-    return "mulaw";
-  }
-
-  function decodePcmS16leStereoFrame(payload) {
-    var frames = Math.floor(payload.length / 4);
-    var out = new Float32Array(frames);
-    var view = new DataView(payload.buffer, payload.byteOffset, frames * 4);
-    for (var i = 0; i < frames; i += 1) {
-      var left = view.getInt16(i * 4, true);
-      var right = view.getInt16(i * 4 + 2, true);
-      out[i] = Math.max(-1, Math.min(1, (left + right) / 65536));
-    }
-    return out;
-  }
-
-  function decodeLiveFrame(payload) {
-    return sync.liveCodec === "pcm_s16le_48k_stereo"
-      ? decodePcmS16leStereoFrame(payload)
-      : decodeUlawFrame(payload);
-  }
-
-  function setLiveFormat(codec, sampleRate) {
-    var normalized = normalizeLiveCodec(codec);
-    var rate = Number(sampleRate) || (normalized === "pcm_s16le_48k_stereo" ? 48000 : 8000);
-    if (normalized === sync.liveCodec && rate === sync.liveSampleRate) return;
-    sync.liveCodec = normalized;
-    sync.liveSampleRate = rate;
-    sync.liveQueue = [];
-    sync.livePrimed = false;
-    if (sync.audioNode) {
-      try { sync.audioNode.disconnect(); } catch (_e) {}
-    }
-    if (sync.audioCtx) {
-      try { sync.audioCtx.close(); } catch (_e) {}
-    }
-    sync.audioCtx = null;
-    sync.audioNode = null;
-  }
-
-  function ensureLiveAudioContext() {
-    if (sync.audioCtx && sync.audioNode) return;
-    var AudioContextCtor = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContextCtor) return;
-    sync.audioCtx = new AudioContextCtor({sampleRate: sync.liveSampleRate});
-    // At 8 kHz a 1024-sample callback is 128 ms, which is too coarse for
-    // 20 ms paging frames and makes short tones sound broken up.
-    var callbackSamples = sync.liveSampleRate <= 8000 ? 256 : 1024;
-    var node = sync.audioCtx.createScriptProcessor(callbackSamples, 0, 1);
-    node.onaudioprocess = function (event) {
-      var output = event.outputBuffer.getChannelData(0);
-      output.fill(0);
-      if (sync.livePaused || !sync.liveQueue.length) return;
-      if (!sync.livePrimed) {
-        if (sync.liveQueue.length < 2) return;
-        sync.livePrimed = true;
-      }
-      var offset = 0;
-      while (offset < output.length && sync.liveQueue.length > 0) {
-        var frame = sync.liveQueue[0];
-        var take = Math.min(frame.length, output.length - offset);
-        for (var i = 0; i < take; i += 1) output[offset + i] = frame[i];
-        offset += take;
-        if (take >= frame.length) {
-          sync.liveQueue.shift();
-        } else {
-          sync.liveQueue[0] = frame.slice(take);
-        }
-      }
-      if (!sync.liveQueue.length) sync.livePrimed = false;
-    };
-    node.connect(sync.audioCtx.destination);
-    sync.audioNode = node;
-  }
-
   function tryUnlockAudio() {
-    ensureLiveAudioContext();
-    if (sync.audioCtx && sync.audioCtx.state === "suspended") {
-      sync.audioCtx.resume().catch(function () {});
-    }
+    sync.audio.unlock();
+  }
+
+  function startLive(bid, codec) {
+    if (sync.liveBid && sync.liveBid !== bid) sync.audio.stop();
+    sync.liveBid = bid;
+    sync.liveCodec = codec;
+    tryUnlockAudio();
   }
 
   ["click", "keydown", "touchstart", "pointerdown"].forEach(function (name) {
@@ -161,17 +65,6 @@
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "visible") tryUnlockAudio();
   });
-
-  function queueLiveFrame(bid, payload) {
-    if (!bid) return;
-    if (!sync.liveBid) sync.liveBid = bid;
-    if (sync.liveBid !== bid || sync.livePaused) return;
-    ensureLiveAudioContext();
-    if (!sync.audioCtx) return;
-    if (sync.audioCtx.state === "suspended") sync.audioCtx.resume().catch(function () {});
-    sync.liveQueue.push(decodeLiveFrame(payload));
-    if (sync.liveQueue.length > 6) sync.liveQueue.splice(0, sync.liveQueue.length - 2);
-  }
 
   function notificationBody(payload) {
     var shortmessage = String(payload.shortmessage || "").trim();
@@ -206,11 +99,7 @@
     if (!bid) return;
     var mode = String(payload.audio_mode || "").toLowerCase();
     if (mode === "live" || mode === "websocket" || mode === "mulaw" || mode === "ulaw" || mode === "rtp") {
-      setLiveFormat(payload.audio_codec, payload.audio_sample_rate);
-      sync.liveBid = bid;
-      sync.livePaused = false;
-      sync.livePrimed = false;
-      tryUnlockAudio();
+      startLive(bid, payload.audio_codec);
     }
   }
 
@@ -236,32 +125,14 @@
     var bid = String(message.broadcast_id || "").trim();
     if (!bid) return;
     var command = String(message.command || "").trim().toLowerCase();
-    if (command === "start") {
-      setLiveFormat(message.audio_codec, message.audio_sample_rate);
-      sync.liveBid = bid;
-      sync.livePaused = false;
-      sync.livePrimed = false;
-      tryUnlockAudio();
-      return;
-    }
-    if (command === "end" && sync.liveBid === bid) {
-      sync.liveQueue = [];
-      sync.livePrimed = false;
-      sync.livePaused = true;
-    }
+    if (command === "start") startLive(bid, message.audio_codec);
+    if (command === "end" && sync.liveBid === bid) sync.liveBid = "";
   }
 
   function onBroadcastFrame(decoded) {
-    if (!decoded || !decoded.bid) return;
-    if (decoded.type === "A") {
-      queueLiveFrame(decoded.bid, decoded.payload || new Uint8Array(0));
-      return;
-    }
-    if (decoded.type === "E" && sync.liveBid === decoded.bid) {
-      sync.liveQueue = [];
-      sync.livePrimed = false;
-      sync.livePaused = true;
-    }
+    if (!decoded || !decoded.bid || sync.liveBid !== decoded.bid) return;
+    if (decoded.type === "A") sync.audio.push(decoded.payload, sync.liveCodec);
+    if (decoded.type === "E") sync.liveBid = "";
   }
 
   function clearReconnectTimer() {
@@ -300,7 +171,7 @@
           return;
         }
         var proto = window.location.protocol === "https:" ? "wss://" : "ws://";
-        var url = proto + window.location.host + info.websocket_path + "?token=" + encodeURIComponent(String(info.token)) + "&source=web";
+        var url = proto + window.location.host + info.websocket_path + "?token=" + encodeURIComponent(String(info.token)) + "&source=web&audio_codec=pcm_s16le_48k_stereo";
         sync.ws = new WebSocket(url);
         sync.ws.binaryType = "arraybuffer";
         sync.ws.onopen = function () {
@@ -330,6 +201,7 @@
             sync.pingTimer = null;
           }
           sync.ws = null;
+          sync.liveBid = "";
           scheduleReconnect(1500);
         };
         sync.ws.onerror = function () {};

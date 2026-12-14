@@ -1,15 +1,22 @@
+from srv.broadcast_engagement import form_value
 from srv.web.app import *
+from srv.web.font_support import normalize_message_font
 from srv.web.pages.messages.form_common import (
+    MARKDOWN_ASSETS,
+    long_message_editor_html,
     MESSAGE_FORM_SCRIPT,
     MESSAGE_FORM_STYLE,
     audio_transfer_html,
     message_icon_field_html,
+    message_image_field_html,
+    resolve_message_image_value,
     resolve_message_icon_value,
     message_expiration_field_html,
     message_expiration_from_form,
     message_variable_field_html,
     message_variable_guide_html,
     message_multiline_text,
+    message_font_field_html,
     vendor_specific_editor_html,
     vendor_specific_from_form,
 )
@@ -32,10 +39,20 @@ def handle_request():
         shortmessage = request.form.get("shortmessage", "")
         longmessage = message_multiline_text(request.form.get("longmessage", ""))
         has_audio = bool(audio)
-        has_text = bool(shortmessage.strip() or longmessage.strip())
-        if not has_audio and not has_text:
-            error = "Enter a message, add audio, or both."
-        else:
+        try:
+            image = resolve_message_image_value(request.form.get("image", ""))
+        except RuntimeError as exc:
+            error = str(exc)
+            image = ""
+        has_text = bool(shortmessage.strip() or longmessage.strip() or image)
+        if not error and not has_audio and not has_text:
+            error = "Enter a message or add audio or an image."
+        if not error:
+            try:
+                response_form = form_value(request.form)
+            except ValueError as exc:
+                error = str(exc)
+        if not error:
             msg_type = "text+audio" if (has_audio and has_text) else ("audio" if has_audio else "text")
             values = {
                 "messageid": next_message_id(),
@@ -46,13 +63,16 @@ def handle_request():
                 "color": request.form.get("color", "").lstrip("#") if has_text else "",
                 "icon": resolve_message_icon_value(request.form.get("icon", "")) if has_text else "",
                 "audio": audio,
+                "image": image,
                 "expires": message_expiration_from_form(request.form),
                 "priority": request.form.get("priority", "Normal"),
+                "font": normalize_message_font(request.form.get("font", "")),
                 "vendor_specific": vendor_specific_from_form(request.form),
+                "response_form": response_form,
             }
 
             columns = table_columns("messages")
-            wanted = ["messageid", "name", "type", "shortmessage", "longmessage", "color", "icon", "audio", "expires", "priority", "vendor_specific", "owner_user_id"]
+            wanted = ["messageid", "name", "type", "shortmessage", "longmessage", "color", "icon", "image", "audio", "expires", "priority", "vendor_specific", "response_form", "font", "owner_user_id"]
             insert = {k: values.get(k, "") for k in wanted if k in columns}
             if "owner_user_id" in insert:
                 insert["owner_user_id"] = user.get("id")
@@ -86,10 +106,12 @@ def handle_request():
         + message_variable_field_html(
             "longmessage",
             "Long Message",
-            f'<textarea name="longmessage" id="longmessage" class="form-control textarea-long" rows="7" wrap="soft">{h(request.form.get("longmessage", ""))}</textarea>',
+            long_message_editor_html(request.form.get("longmessage", "")),
             'Enter the long text message. Usually shown on apps, and in a "more details" section. This should contain as much information as a user would need to know about the situation or incident associated with the message.',
         )
         + message_icon_field_html()
+        + message_image_field_html(request.form.get("image", ""))
+        + message_font_field_html(request.form.get("font", ""))
         + """            <div class="form-group">
                 <label class="main-label">Color</label>
                 <p class="help-text">Certain endpoints can show a color-coded message.</p>
@@ -126,6 +148,9 @@ def handle_request():
             </div>
 
 {vendor_specific_html}
+<section class="ops-response-editor" data-response-editor>
+    <input type="hidden" name="response_form" value="{h(request.form.get('response_form') or '{}')}">
+</section>
             <div class="form-actions">
                 <button type="submit" class="btn-primary">Create Message</button>
                 <a href="/messages/" style="color:#777; text-decoration:none;">Cancel</a>
@@ -134,4 +159,4 @@ def handle_request():
     </div>
 {message_variable_guide_html()}"""
 
-    return legacy_page("New Message", ctx, "messages", MESSAGE_FORM_STYLE, content, MESSAGE_FORM_SCRIPT)
+    return legacy_page("New Message", ctx, "messages", MESSAGE_FORM_STYLE, content, MESSAGE_FORM_SCRIPT, MARKDOWN_ASSETS)

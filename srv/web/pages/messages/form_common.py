@@ -1,24 +1,60 @@
 import inspect
 import json
+from html import escape
 from pathlib import Path
 from urllib.parse import urlencode
 
 from broadcasts import (
+    MESSAGE_IMAGE_HEIGHT,
+    MESSAGE_IMAGE_WIDTH,
+    raster_image_metadata,
     message_expiration_state,
     parse_vendor_specific,
     safe_module_key,
     serialize_message_expiration,
     serialize_vendor_specific,
 )
-from srv.web.app import ASSET_DIR, asset_filename, asset_inline_image_data_url, asset_path, current_user, h, user_can_access_asset, visible_asset_paths_for_user
-from tts import available_tts_voices, decode_tts_token, tts_preview_text, tts_voice_id_for_payload
+from srv.web.app import (
+    ASSET_DIR,
+    REVEAL_PICKER_PREVIEW,
+    asset_filename,
+    asset_inline_image_data_url,
+    asset_path,
+    current_user,
+    h,
+    low_data_mode_enabled,
+    media_preview_html,
+    user_can_access_asset,
+    visible_asset_paths_for_user,
+)
+from tts import (
+    SILENCE_UNITS,
+    available_tts_voices,
+    decode_silence_token,
+    decode_tts_token,
+    tts_preview_text,
+    tts_voice_id_for_payload,
+)
+
+
+MARKDOWN_STYLESHEET = '<link rel="stylesheet" href="/assets/message-markdown.css">'
+MARKDOWN_ASSETS = MARKDOWN_STYLESHEET + '\n<script defer src="/assets/message-markdown.js"></script>'
+
+
+def long_message_editor_html(value, *, maxlength=None):
+    markdown = escape("" if value is None else str(value))
+    length_limit = f' maxlength="{maxlength}"' if type(maxlength) is int and maxlength > 0 else ""
+    return (
+        '<textarea name="longmessage" id="longmessage" data-markdown-editor '
+        f'class="form-control textarea-long" rows="7" wrap="soft"{length_limit}>\n{markdown}</textarea>'
+    )
 
 
 MESSAGE_ICON_MAX_DIMENSION = 1080
 
 
 MESSAGE_FORM_STYLE = r"""
-body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:300; background-color:#FFF; height:100%; overflow:hidden; }
+body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; overflow:hidden; }
 #sidebar { width:220px; background-color:var(--ops-accent); color:#FFF; height:100vh; position:fixed; top:0; left:0; display:flex; flex-direction:column; box-shadow:2px 0 8px rgba(0,0,0,0.2); transition:transform 0s; z-index:1200; }
 @media (max-width:767px){ #sidebar{ transform:translateX(-100%); } #sidebar.open{ transform:translateX(0); } }
 #sidebar h2 { text-align:center; padding:20px 0; margin:0; font-weight:500; background-color:var(--ops-accent-hover); font-size:1.2em; color:#FFF; }
@@ -46,6 +82,7 @@ body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:3
 .form-group:last-child { border-bottom: none; margin-bottom: 0; padding-bottom: 0; }
 .form-group label.main-label { display: block; margin-bottom: 4px; font-weight: 500; font-size: 1.1em; }
 .form-control { width: 100%; padding: 10px; border: 1px solid #DDD; border-radius: 4px; box-sizing: border-box; background: #FFF; color: #000; font-family: inherit; }
+#shortmessage { font-family: var(--message-preview-font, inherit); }
 .form-control.textarea-long { min-height: 140px; resize: vertical; white-space: pre-wrap; }
 .help-text { font-size: 0.9em; color: #666; margin-top: 0; margin-bottom: 8px; line-height: 1.4; }
 .form-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;}
@@ -85,6 +122,10 @@ body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:3
 .audio-block-item.dragging{opacity:0.5;}
 .audio-block-grip{width:18px;display:flex;align-items:center;justify-content:center;color:#777;cursor:grab;flex:0 0 auto;}
 .audio-block-content{min-width:0;flex:1;}
+.audio-silence-controls{display:flex;align-items:center;gap:6px;}
+.audio-silence-controls .audio-block-label{flex-shrink:0;}
+.audio-silence-controls .form-control{width:auto;min-width:0;height:calc(1em + 8px);padding:0 4px;font:inherit;}
+.audio-silence-controls input.form-control{width:5em;}
 .audio-block-label{display:block;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:0.95em;}
 .audio-block-actions{display:flex;align-items:center;gap:4px;flex:0 0 auto;}
 .audio-block-secondary,.audio-block-delete{border:1px solid #DADCE0;background:#FFF;color:#374151;border-radius:6px;padding:8px 11px;cursor:pointer;font:inherit;}
@@ -128,7 +169,7 @@ body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:3
 .message-variable-wrap-long .message-variable-badge { top: auto; bottom: 10px; right: 10px; transform: none; font-weight: 700; }
 .message-variable-modal-backdrop { display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); z-index: 1600; }
 .message-variable-modal-backdrop.open { display: block; }
-.message-variable-modal { display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 40px); overflow-y: auto; background: #FFF; border-radius: 14px; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28); z-index: 1650; font-family: "Tahoma", sans-serif; }
+.message-variable-modal { display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 40px); overflow-y: auto; background: #FFF; border-radius: 14px; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28); z-index: 1650; font-family: var(--ops-ui-font, "Tahoma", sans-serif); }
 .message-variable-modal.open { display: block; }
 .message-variable-modal-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 20px; border-bottom: 1px solid #EEE; }
 .message-variable-modal-header h2 { margin: 0; font-size: 1.2em; font-weight: 500; }
@@ -139,7 +180,7 @@ body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:3
 .message-variable-modal-back.visible { display: inline-flex; align-items: center; }
 .message-variable-modal-body { padding: 20px; }
 .message-variable-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
-.message-variable-choice { width: 100%; border: 1px solid #DDE6F1; border-radius: 12px; background: #F8FBFF; color: #0F3F77; padding: 18px 16px; text-align: left; font-size: 1em; font-weight: 600; cursor: pointer; font-family: "Tahoma", sans-serif; }
+.message-variable-choice { width: 100%; border: 1px solid #DDE6F1; border-radius: 12px; background: #F8FBFF; color: #0F3F77; padding: 18px 16px; text-align: left; font-size: 1em; font-weight: 600; cursor: pointer; font-family: var(--ops-ui-font, "Tahoma", sans-serif); }
 .message-variable-choice:hover { background: #EDF5FF; border-color: #BCD2EC; }
 .message-variable-wizard { display: none; }
 .message-variable-wizard.open { display: block; }
@@ -148,10 +189,10 @@ body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:3
 .message-variable-row label { display: block; margin-bottom: 6px; font-weight: 500; }
 .message-variable-row .hint { font-size: 0.9em; color: #666; margin-top: 6px; }
 .message-variable-option-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-.message-variable-option { width: 100%; border: 1px solid #DDE6F1; border-radius: 12px; background: #FAFCFF; color: #1F2937; padding: 14px; text-align: left; cursor: pointer; font-family: "Tahoma", sans-serif; }
+.message-variable-option { width: 100%; border: 1px solid #DDE6F1; border-radius: 12px; background: #FAFCFF; color: #1F2937; padding: 14px; text-align: left; cursor: pointer; font-family: var(--ops-ui-font, "Tahoma", sans-serif); }
 .message-variable-option:hover { background: #F0F7FF; border-color: #BCD2EC; }
-.message-variable-option strong { display: block; font-size: 1em; font-weight: 600; margin-bottom: 4px; color: #0F3F77; font-family: "Tahoma", sans-serif; }
-.message-variable-option span { display: block; font-size: 0.92em; color: #5B6470; font-family: "Tahoma", sans-serif; }
+.message-variable-option strong { display: block; font-size: 1em; font-weight: 600; margin-bottom: 4px; color: #0F3F77; font-family: var(--ops-ui-font, "Tahoma", sans-serif); }
+.message-variable-option span { display: block; font-size: 0.92em; color: #5B6470; font-family: var(--ops-ui-font, "Tahoma", sans-serif); }
 .message-variable-preview { display: block; margin-top: 8px; font-family: "Consolas", monospace; font-size: 0.88em; color: #334155; }
 .message-variable-actions { display: flex; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
 .message-variable-secondary { background: #F3F4F6; color: #374151; border: 1px solid #D1D5DB; border-radius: 8px; padding: 9px 12px; cursor: pointer; }
@@ -166,7 +207,7 @@ body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:3
 .message-variable-modal input,
 .message-variable-modal textarea,
 .message-variable-modal select {
-    font-family: "Tahoma", sans-serif;
+    font-family: var(--ops-ui-font, "Tahoma", sans-serif);
 }
 .md-checkbox-container{display:flex;align-items:center;position:relative;cursor:pointer;font-size:14px;font-weight:500;color:#555;user-select:none;width:100%;padding:5px 0;gap:12px;}
 .md-checkbox-container input{position:absolute;opacity:0;cursor:pointer;height:0;width:0;}
@@ -619,13 +660,13 @@ function closeAudioFilePicker() {
     if (backdrop) backdrop.classList.remove('open');
 }
 function audioBlockItemTemplate(data) {
-    const kind = data.kind === 'tts' ? 'tts' : 'file';
+    const kind = data.kind;
     const voiceLabel = kind === 'tts'
         ? audioTtsVoiceName({ engine: data.engine, display_name: data.voiceLabel, voice: data.voice }, data.voice || 'Voice')
         : '';
     const label = kind === 'tts'
         ? ('TTS - ' + voiceLabel + ': ' + summarizeAudioBlockText(data.text || '', 72))
-        : ('Asset - ' + (data.title || data.value || ''));
+        : (kind === 'plugin' ? data.title : ('Asset - ' + (data.title || data.value || '')));
     const editButton = kind === 'tts'
         ? `<button type="button" class="audio-block-row-button" onclick="editAudioTtsBlock(this)" title="Edit TTS"${data.voiceId ? '' : ' disabled'}><i class="fa-solid fa-pen"></i></button>`
         : '';
@@ -645,7 +686,7 @@ function createAudioBlockElement(data) {
     const item = document.createElement('div');
     item.className = 'audio-block-item';
     item.draggable = true;
-    item.setAttribute('data-kind', data.kind === 'tts' ? 'tts' : 'file');
+    item.setAttribute('data-kind', data.kind === 'tts' || data.kind === 'plugin' ? data.kind : 'file');
     item.setAttribute('data-value', data.value || '');
     item.setAttribute('ondragstart', 'audioBlockDragStart(event)');
     if (data.kind === 'tts') {
@@ -656,6 +697,7 @@ function createAudioBlockElement(data) {
         item.setAttribute('data-voice-id', data.voiceId || '');
     }
     item.innerHTML = audioBlockItemTemplate(data);
+    if (data.kind === 'plugin') addPluginAudioLanguagePicker(item);
     return item;
 }
 function appendAudioBlockItem(item) {
@@ -672,6 +714,40 @@ function addAudioFileBlockFromPicker(button) {
     if (!name || !supported) return;
     appendAudioBlockItem(createAudioBlockElement({ kind: 'file', title: name, value: name }));
     closeAudioFilePicker();
+}
+function addPluginAudioLanguagePicker(item) {
+    const template = document.getElementById('pluginAudioLanguageTemplate');
+    if (!template) return;
+    const picker = template.content.firstElementChild.cloneNode(true);
+    picker.value = item.dataset.value;
+    if (picker.selectedIndex === -1) {
+        picker.add(new Option('Other clip', item.dataset.value, true, true));
+    }
+    picker.addEventListener('change', () => {
+        item.dataset.value = picker.value;
+        item.querySelector('input[name="audio_files[]"]').value = picker.value;
+    });
+    item.querySelector('.audio-block-content').appendChild(picker);
+}
+function addPluginAudioBlock(button) {
+    appendAudioBlockItem(createAudioBlockElement({kind: 'plugin', title: button.dataset.label, value: button.dataset.clip}));
+}
+function addAudioSilenceBlock() {
+    const template = document.getElementById('audioSilenceTemplate');
+    const item = template.content.firstElementChild.cloneNode(true);
+    appendAudioBlockItem(item);
+    item.querySelector('input[type="number"]').focus();
+}
+function updateAudioSilenceBlock(control) {
+    const item = control.closest('.audio-block-item');
+    const amount = item.querySelector('input[type="number"]');
+    const unit = item.querySelector('select');
+    const milliseconds = Math.round(amount.valueAsNumber * Number(unit.selectedOptions[0].dataset.milliseconds));
+    const valid = Number.isSafeInteger(milliseconds) && milliseconds > 0;
+    amount.setCustomValidity(valid ? '' : 'Enter a duration of at least one millisecond within the supported range.');
+    const value = valid ? 'silence/' + milliseconds + '/' + unit.value : '';
+    item.dataset.value = value;
+    item.querySelector('input[type="hidden"]').value = value;
 }
 function removeAudioBlock(button) {
     const item = button && button.closest('.audio-block-item');
@@ -943,6 +1019,10 @@ function insertVariableSnippet(snippet) {
         closeVariableGuide();
         return;
     }
+    if (field.insertMarkdownVariable?.(snippet)) {
+        closeVariableGuide();
+        return;
+    }
     const currentValue = field.value || '';
     const start = typeof field.selectionStart === 'number' ? field.selectionStart : currentValue.length;
     const end = typeof field.selectionEnd === 'number' ? field.selectionEnd : currentValue.length;
@@ -1156,16 +1236,52 @@ function chooseMessageIconAsset(button) {
     );
     closeMessageIconPicker();
 }
+function toggleMessageImagePicker(open) {
+    for (const id of ['messageImagePickerModal', 'messageImagePickerBackdrop']) {
+        document.getElementById(id)?.classList.toggle('open', open);
+    }
+}
+function setMessageImageSelection(name, url) {
+    document.getElementById('messageImageValue').value = name;
+    document.getElementById('messageImageName').textContent = name || 'No image selected';
+    const preview = document.getElementById('messageImagePreview');
+    const element = document.createElement(url ? 'img' : 'i');
+    if (url) {
+        element.src = url;
+        element.alt = '';
+    } else {
+        element.className = 'fa-solid fa-image';
+    }
+    preview.replaceChildren(element);
+}
+function chooseMessageImageAsset(button) {
+    if (button.dataset.supported !== '1') return;
+    setMessageImageSelection(button.dataset.name, button.dataset.url);
+    toggleMessageImagePicker(false);
+}
 document.addEventListener('keydown', function(event) {
     if (event.key === 'Escape') {
         closeVariableGuide();
         closeMessageIconPicker();
+        toggleMessageImagePicker(false);
         closeAudioFilePicker();
         closeAudioTtsModal();
     }
 });
 document.addEventListener('DOMContentLoaded', function() {
+    document.querySelectorAll('.audio-block-item[data-kind="plugin"]').forEach(addPluginAudioLanguagePicker);
     syncMessageExpiration();
+    const fontPicker = document.getElementById('font');
+    if (fontPicker) {
+        const updateFontPreview = () => {
+            const family = fontPicker.selectedOptions[0]?.style.fontFamily || '';
+            fontPicker.style.fontFamily = family;
+            fontPicker.form?.style.setProperty('--message-preview-font', family);
+        };
+        fontPicker.addEventListener('change', updateFontPreview);
+        fontPicker.form?.addEventListener('reset', () => requestAnimationFrame(updateFontPreview));
+        updateFontPreview();
+    }
 });
 document.addEventListener('submit', function(event) {
     if (!event.target || !event.target.querySelector) return;
@@ -1174,7 +1290,8 @@ document.addEventListener('submit', function(event) {
         event.target.querySelector('#shortmessage') ||
         event.target.querySelector('#longmessage')
     );
-    if (hasMessageFields) {
+    const enabled = event.target.querySelector('[data-broadcast-enabled]');
+    if (hasMessageFields && (!enabled || enabled.checked)) {
         const shortField = event.target.querySelector('#shortmessage');
         const longField = event.target.querySelector('#longmessage');
         const audioFields = Array.from(event.target.querySelectorAll('input[name="audio_files[]"]'));
@@ -1185,8 +1302,9 @@ document.addEventListener('submit', function(event) {
         const hasAudio = audioFields.some(function(field) {
             return !!String(field.value || '').trim();
         });
-        if (!hasText && !hasAudio) {
-            alert('Enter a message, add audio, or both.');
+        const hasImage = !!event.target.querySelector('#messageImageValue')?.value;
+        if (!hasText && !hasAudio && !hasImage) {
+            alert('Enter a message or add audio or an image.');
             event.preventDefault();
             return;
         }
@@ -1200,6 +1318,24 @@ document.addEventListener('submit', function(event) {
 
 def message_multiline_text(value):
     return str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def message_font_field_html(selected=""):
+    from srv.web.font_support import message_font_picker
+
+    options, faces = message_font_picker(selected)
+    return f'''            <div class="form-group">
+                <style>
+                    {faces}
+                    @supports (appearance: base-select) {{
+                        #font, #font::picker(select) {{ appearance: base-select; }}
+                        #font::picker(select) {{ max-height: min(60vh, 32rem); overflow: auto; font-family: var(--ops-ui-font, system-ui); }}
+                    }}
+                </style>
+                <label class="main-label" for="font">Font</label>
+                <select name="font" id="font" class="form-control">{options}</select>
+            </div>
+'''
 
 
 def message_variable_field_html(field_id, label, control_html, help_text=""):
@@ -1517,98 +1653,19 @@ def message_expiration_from_form(form):
     )
 
 
-def _png_image_metadata(path):
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return None
-    if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return None
-    width = int.from_bytes(data[16:20], "big")
-    height = int.from_bytes(data[20:24], "big")
-    color_type = data[25]
-    transparent = color_type in {4, 6}
-    offset = 8
-    while offset + 8 <= len(data):
-        chunk_length = int.from_bytes(data[offset:offset + 4], "big")
-        chunk_type = data[offset + 4:offset + 8]
-        chunk_end = offset + 8 + chunk_length
-        if chunk_end + 4 > len(data):
-            break
-        if chunk_type == b"tRNS":
-            transparent = True
-        if chunk_type == b"IDAT":
-            break
-        offset = chunk_end + 4
-    return {"width": width, "height": height, "transparent": transparent, "format": "PNG"}
-
-
-def _jpeg_image_metadata(path):
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return None
-    if len(data) < 4 or not data.startswith(b"\xff\xd8"):
-        return None
-    offset = 2
-    sof_markers = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
-    while offset + 3 < len(data):
-        while offset < len(data) and data[offset] != 0xFF:
-            offset += 1
-        while offset < len(data) and data[offset] == 0xFF:
-            offset += 1
-        if offset >= len(data):
-            break
-        marker = data[offset]
-        offset += 1
-        if marker in {0xD8, 0xD9}:
-            continue
-        if offset + 2 > len(data):
-            break
-        segment_length = int.from_bytes(data[offset:offset + 2], "big")
-        if segment_length < 2 or offset + segment_length > len(data):
-            break
-        if marker in sof_markers and segment_length >= 7:
-            height = int.from_bytes(data[offset + 3:offset + 5], "big")
-            width = int.from_bytes(data[offset + 5:offset + 7], "big")
-            return {"width": width, "height": height, "transparent": False, "format": "JPG"}
-        offset += segment_length
-    return None
-
-
-def _bmp_image_metadata(path):
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return None
-    if len(data) < 26 or not data.startswith(b"BM"):
-        return None
-    dib_header_size = int.from_bytes(data[14:18], "little")
-    if dib_header_size == 12 and len(data) >= 26:
-        width = int.from_bytes(data[18:20], "little")
-        height = int.from_bytes(data[20:22], "little")
-    elif dib_header_size >= 40 and len(data) >= 26:
-        width = abs(int.from_bytes(data[18:22], "little", signed=True))
-        height = abs(int.from_bytes(data[22:26], "little", signed=True))
-    else:
-        return None
-    return {"width": width, "height": height, "transparent": False, "format": "BMP"}
-
-
-def message_icon_asset_metadata(path):
+def message_icon_asset_metadata(path, *, image=False):
     name = path.name
     ext = path.suffix.lower().lstrip(".")
     preview_kind = "file"
     metadata = None
-    if ext == "png":
-        metadata = _png_image_metadata(path)
+    if ext in {"png", "jpg", "bmp"}:
         preview_kind = "image"
-    elif ext == "jpg":
-        metadata = _jpeg_image_metadata(path)
-        preview_kind = "image"
-    elif ext == "bmp":
-        metadata = _bmp_image_metadata(path)
-        preview_kind = "image"
+        try:
+            metadata = raster_image_metadata(path.read_bytes())
+        except OSError:
+            pass
+        if metadata and metadata["format"].lower() != ext:
+            metadata = None
     elif ext in {"wav", "mp3", "ogg"}:
         preview_kind = "audio"
     elif ext == "txt":
@@ -1623,11 +1680,13 @@ def message_icon_asset_metadata(path):
         transparent = bool(metadata.get("transparent"))
         format_name = metadata.get("format") or ext.upper()
         meta_text = f"{width}x{height} - {format_name}"
-        if width <= MESSAGE_ICON_MAX_DIMENSION and height <= MESSAGE_ICON_MAX_DIMENSION:
+        max_width = MESSAGE_IMAGE_WIDTH if image else MESSAGE_ICON_MAX_DIMENSION
+        max_height = MESSAGE_IMAGE_HEIGHT if image else MESSAGE_ICON_MAX_DIMENSION
+        if 0 < width <= max_width and 0 < height <= max_height:
             supported = True
             reason = ""
         else:
-            reason = "Image is more than 1080x1080 pixels"
+            reason = f"Image must fit within {max_width}x{max_height} pixels"
     elif preview_kind == "audio":
         meta_text = "Audio asset"
     elif preview_kind == "text":
@@ -1655,7 +1714,16 @@ def _visible_asset_files():
     return visible_asset_paths_for_user(_asset_picker_user())
 
 
-def resolve_message_icon_value(raw_value, current_value=""):
+def resolve_message_image_value(raw_value, current_value=""):
+    value = str(raw_value or "").strip()
+    if value == str(current_value or "").strip():
+        return value
+    if any(char in value for char in "/\\:"):
+        raise RuntimeError("Select an image from Assets.")
+    return resolve_message_icon_value(value, image=True)
+
+
+def resolve_message_icon_value(raw_value, current_value="", *, image=False):
     selected = asset_filename(raw_value)
     if not selected:
         return ""
@@ -1675,7 +1743,7 @@ def resolve_message_icon_value(raw_value, current_value=""):
         if current and path.name.lower() == current.lower():
             return current_value or path.name
         raise RuntimeError("Asset unavailable")
-    metadata = message_icon_asset_metadata(Path(path))
+    metadata = message_icon_asset_metadata(Path(path), image=image)
     if metadata.get("supported"):
         return path.name
     if current and path.name.lower() == current.lower():
@@ -1705,7 +1773,7 @@ def _message_icon_summary(current_value):
             if user is not None and not user_can_access_asset(user, selected_path.name):
                 selected_meta["preview_url"] = (
                     asset_inline_image_data_url(selected_path)
-                    if selected_meta.get("preview_kind") == "image"
+                    if selected_meta.get("preview_kind") == "image" and not low_data_mode_enabled()
                     else ""
                 )
             selected_meta["selected"] = True
@@ -1724,9 +1792,10 @@ def _message_icon_summary(current_value):
     return canonical_selected, selected_meta, options
 
 
-def _message_icon_preview_html(meta):
+def _message_icon_preview_html(meta, *, picker=False):
     if meta and meta.get("preview_kind") == "image" and meta.get("preview_url"):
-        return f'<img src="{h(meta["preview_url"])}" alt="{h(meta.get("name") or "Selected icon")}">'
+        image = f'<img src="{h(meta["preview_url"])}" alt="{h(meta.get("name") or "Selected icon")}">'
+        return media_preview_html(image, picker=picker)
     if meta and meta.get("preview_kind") == "audio":
         return '<i class="fa-solid fa-music"></i>'
     if meta and meta.get("preview_kind") == "text":
@@ -1750,8 +1819,8 @@ def message_icon_field_html(current_value=""):
         if not item.get("supported"):
             classes.append("unsupported")
         asset_cards.append(
-            f"""                    <button type="button" class="{' '.join(classes)}" data-name="{h(item['name'])}" data-url="{h(item.get('preview_url') or '')}" data-supported="{'1' if item.get('supported') else '0'}" data-reason="{h(item.get('reason') or '')}" data-transparent="{'1' if item.get('transparent') else '0'}" data-preview-kind="{h(item.get('preview_kind') or 'file')}" data-meta="{h(item.get('meta_text') or '')}" onclick="chooseMessageIconAsset(this)">
-                        <div class="message-icon-asset-preview">{_message_icon_preview_html(item)}</div>
+            f"""                    <button type="button" class="{' '.join(classes)}" data-name="{h(item['name'])}" data-url="{h(item.get('preview_url') or '')}" data-supported="{'1' if item.get('supported') else '0'}" data-reason="{h(item.get('reason') or '')}" data-transparent="{'1' if item.get('transparent') else '0'}" data-preview-kind="{h(item.get('preview_kind') or 'file')}" data-meta="{h(item.get('meta_text') or '')}" onclick="{REVEAL_PICKER_PREVIEW}chooseMessageIconAsset(this)">
+                        <div class="message-icon-asset-preview">{_message_icon_preview_html(item, picker=True)}</div>
                         <div class="message-icon-asset-info">
                             <div class="message-icon-asset-name" title="{h(item['name'])}">{h(item['name'])}</div>
                             <div class="message-icon-asset-meta">{h(item.get('meta_text') or '')}</div>
@@ -1850,12 +1919,50 @@ def _audio_picker_options():
     return options
 
 
-def _audio_file_picker_item_html(item):
+def message_image_field_html(current_value=""):
+    items = []
+    selected_name = str(current_value or "").strip()
+    preview = None
+    for path in _visible_asset_files():
+        item = message_icon_asset_metadata(path, image=True)
+        if item["preview_kind"] != "image":
+            continue
+        if item["name"] == selected_name:
+            preview = item
+        items.append(_audio_file_picker_item_html(item, "chooseMessageImageAsset"))
+    cards = "".join(items) or '<p class="message-icon-picker-empty">No image assets are available.</p>'
+    return f"""
+            <div class="form-group">
+                <label class="main-label">Image</label>
+                <p class="help-text">Select an image up to 1920 × 1080 pixels.</p>
+                <input type="hidden" name="image" id="messageImageValue" value="{h(selected_name)}">
+                <div class="message-icon-selection">
+                    <div class="message-icon-summary">
+                        <div id="messageImagePreview" class="message-icon-preview">{_message_icon_preview_html(preview)}</div>
+                        <div class="message-icon-name" id="messageImageName">{h(selected_name or "No image selected")}</div>
+                    </div>
+                    <div class="message-icon-actions">
+                        <button type="button" class="btn-primary" onclick="toggleMessageImagePicker(true)">Select Image</button>
+                        <button type="button" class="message-icon-clear" onclick="setMessageImageSelection('', '')">Clear</button>
+                    </div>
+                </div>
+                <div id="messageImagePickerBackdrop" class="message-icon-picker-backdrop" onclick="toggleMessageImagePicker(false)"></div>
+                <div id="messageImagePickerModal" class="message-icon-picker-modal" role="dialog" aria-modal="true" aria-labelledby="messageImagePickerTitle">
+                    <div class="message-icon-picker-header">
+                        <h2 id="messageImagePickerTitle">Select Image</h2>
+                        <button type="button" class="message-icon-picker-close" onclick="toggleMessageImagePicker(false)" aria-label="Close">&times;</button>
+                    </div>
+                    <div class="message-icon-picker-body"><div class="message-icon-picker-grid">{cards}</div></div>
+                </div>
+            </div>"""
+
+
+def _audio_file_picker_item_html(item, select_handler="addAudioFileBlockFromPicker"):
     classes = ["message-icon-asset-card"]
     if not item.get("supported"):
         classes.append("unsupported")
-    return f"""                    <button type="button" class="{' '.join(classes)}" data-name="{h(item['name'])}" data-supported="{'1' if item.get('supported') else '0'}" onclick="addAudioFileBlockFromPicker(this)">
-                        <div class="message-icon-asset-preview">{_message_icon_preview_html(item)}</div>
+    return f"""                    <button type="button" class="{' '.join(classes)}" data-name="{h(item['name'])}" data-supported="{'1' if item.get('supported') else '0'}" data-url="{h(item.get("preview_url") or "")}" onclick="{REVEAL_PICKER_PREVIEW}{select_handler}(this)">
+                        <div class="message-icon-asset-preview">{_message_icon_preview_html(item, picker=True)}</div>
                         <div class="message-icon-asset-info">
                             <div class="message-icon-asset-name" title="{h(item['name'])}">{h(item['name'])}</div>
                             <div class="message-icon-asset-meta">{h(item.get('meta_text') or '')}</div>
@@ -1864,7 +1971,31 @@ def _audio_file_picker_item_html(item):
                     </button>"""
 
 
-def _audio_block_item_html(value, tts_voices):
+def _silence_block_html(value, milliseconds, unit):
+    amount = f"{milliseconds / SILENCE_UNITS[unit]:.9f}".rstrip("0").rstrip(".")
+    units = "".join(
+        f'<option value="{name}" data-milliseconds="{factor}"'
+        f'{" selected" if name == unit else ""}>{name.capitalize()}</option>'
+        for name, factor in SILENCE_UNITS.items()
+    )
+    return f'''                    <div class="audio-block-item" draggable="true" ondragstart="audioBlockDragStart(event)" data-kind="silence" data-value="{h(value)}">
+                        <div class="audio-block-grip"><i class="fa-solid fa-grip-lines"></i></div>
+                        <div class="audio-block-content audio-silence-controls">
+                            <span class="audio-block-label">Silence -</span>
+                            <input type="number" class="form-control" aria-label="Silence duration" value="{amount}" required min="0" step="any" oninput="updateAudioSilenceBlock(this)">
+                            <select class="form-control" aria-label="Silence duration unit" onchange="updateAudioSilenceBlock(this)">{units}</select>
+                        </div>
+                        <div class="audio-block-actions">
+                            <button type="button" class="audio-block-row-button audio-block-delete" onclick="removeAudioBlock(this)" title="Delete silence" aria-label="Delete silence"><i class="fa-solid fa-trash"></i></button>
+                        </div>
+                        <input type="hidden" name="audio_files[]" value="{h(value)}">
+                    </div>'''
+
+
+def _audio_block_item_html(value, tts_voices, plugin_clips=None):
+    silence = decode_silence_token(value)
+    if silence:
+        return _silence_block_html(value, *silence)
     payload = decode_tts_token(value)
     if payload:
         voice_id = tts_voice_id_for_payload(payload, tts_voices)
@@ -1883,8 +2014,10 @@ def _audio_block_item_html(value, tts_voices):
                         <input type="hidden" name="audio_files[]" value="{h(value)}">
                     </div>"""
     file_name = str(value or "").strip()
-    label = f"Asset - {file_name}"
-    return f"""                    <div class="audio-block-item" draggable="true" ondragstart="audioBlockDragStart(event)" data-kind="file" data-value="{h(file_name)}">
+    clip = (plugin_clips or {}).get(file_name)
+    label = clip.label if clip else f"Asset - {file_name}"
+    kind = "plugin" if clip else "file"
+    return f"""                    <div class="audio-block-item" draggable="true" ondragstart="audioBlockDragStart(event)" data-kind="{kind}" data-value="{h(file_name)}">
                         <div class="audio-block-grip"><i class="fa-solid fa-grip-lines"></i></div>
                         <div class="audio-block-content">
                             <span class="audio-block-label" title="{h(label)}">{h(label)}</span>
@@ -1896,11 +2029,23 @@ def _audio_block_item_html(value, tts_voices):
                     </div>"""
 
 
-def audio_transfer_html(available_files, selected_files=None):
+def audio_transfer_html(available_files, selected_files=None, *, offline_only=False, plugin_clips=None, addon=""):
     selected_files = selected_files or []
     tts_voices = available_tts_voices()
-    selected_items = "\n".join(_audio_block_item_html(value, tts_voices) for value in selected_files)
+    if offline_only:
+        tts_voices = [voice for voice in tts_voices if voice.get("engine") != "google"]
+    selected_items = "\n".join(_audio_block_item_html(value, tts_voices, plugin_clips) for value in selected_files)
     picker_options = _audio_picker_options()
+    if offline_only:
+        allowed = set(available_files)
+        picker_options = [item for item in picker_options if item["name"] in allowed]
+    tts_help = "Install a local TTS voice to add speech" if offline_only and not tts_voices else "Add TTS"
+    extra_controls = (
+        f'<button type="button" class="audio-block-header-button" onclick="openAudioTtsModal()"'
+        f'{"" if tts_voices else " disabled"} title="{tts_help}" aria-label="Add TTS"><i class="fa-solid fa-head-side-cough"></i></button>'
+        '<button type="button" class="audio-block-header-button" onclick="addAudioSilenceBlock()" title="Add Silence" aria-label="Add Silence">'
+        '<i class="fa-solid fa-volume-xmark" aria-hidden="true"></i></button>'
+    )
     file_items = "\n".join(_audio_file_picker_item_html(item) for item in picker_options)
     picker_body = (
         f'<div class="message-icon-picker-grid">{file_items}</div>'
@@ -1912,7 +2057,8 @@ def audio_transfer_html(available_files, selected_files=None):
                     <div class="tl-header audio-block-header">
                         <span class="audio-block-header-actions">
                             <button type="button" class="audio-block-header-button" onclick="openAudioFilePicker()" title="Add Audio File" aria-label="Add Audio File"><i class="fa-solid fa-file-audio"></i></button>
-                            <button type="button" class="audio-block-header-button" onclick="openAudioTtsModal()"{"" if tts_voices else " disabled"} title="Add TTS" aria-label="Add TTS"><i class="fa-solid fa-head-side-cough"></i></button>
+                            {extra_controls}
+                            {addon}
                         </span>
                     </div>
                     <div id="audioBlockList" class="tl-list audio-block-list" ondragover="allowAudioBlockDrop(event)" ondrop="dropAudioBlock(event)">
@@ -1920,6 +2066,7 @@ def audio_transfer_html(available_files, selected_files=None):
                         <div id="audioBlockEmpty" class="audio-block-empty"></div>
                     </div>
                 </div>
+                <template id="audioSilenceTemplate">{_silence_block_html("silence/1000/seconds", 1000, "seconds")}</template>
                 <script type="application/json" id="audioTtsVoiceMap">{_audio_tts_voice_map_json(tts_voices)}</script>
                 <div id="audioFilePickerBackdrop" class="message-icon-picker-backdrop" onclick="closeAudioFilePicker()"></div>
                 <div id="audioFilePickerModal" class="message-icon-picker-modal" role="dialog" aria-modal="true" aria-labelledby="audioFilePickerTitle">

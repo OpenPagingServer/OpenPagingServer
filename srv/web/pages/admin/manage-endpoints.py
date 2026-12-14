@@ -1,7 +1,7 @@
 from srv.web.app import *
 
 ENDPOINTS_STYLE = r"""
-body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:300; background-color:#FFF; height:100%; }
+body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; }
 #sidebar { width:220px; background-color:var(--ops-accent); color:#FFF; height:100vh; position:fixed; top:0; left:0; display:flex; flex-direction:column; box-shadow:2px 0 8px rgba(0,0,0,0.2); transition:transform 0.3s ease; z-index:1200; }
 @media (max-width:767px){ #sidebar{ transform:translateX(-100%); } #sidebar.open{ transform:translateX(0); } }
 #sidebar h2 { text-align:center; padding:20px 0; margin:0; font-weight:500; background-color:var(--ops-accent-hover); font-size:1.2em; color:#FFF; }
@@ -19,19 +19,14 @@ body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:3
 #content{ margin-left:220px; padding:24px; height:100vh; overflow-y:auto; width:calc(100% - 220px); box-sizing:border-box; transition:margin-left 0.3s ease; }
 @media(max-width:767px){ #content{ margin-left:0; width:100%; padding-top:70px; } }
 #content h1{ font-weight:400; }
-.header-actions { display:flex; justify-content:space-between; align-items:center; margin-bottom:20px; gap:16px; flex-wrap:wrap; }
+.endpoint-summary { max-width: 280px; }
 .toolbar-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .filter-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:16px; }
 .filter-link { color:var(--ops-accent); text-decoration:none; padding:8px 10px; border-radius:4px; border:1px solid #EEE; font-size:0.9em; }
 .filter-link.active { background:var(--ops-accent); color:#FFF; border-color:var(--ops-accent); }
-.settings-button { color:var(--ops-accent); text-decoration:none; padding:9px 12px; border-radius:4px; border:1px solid var(--ops-accent); font-size:0.9em; display:inline-flex; align-items:center; gap:7px; }
-.settings-button:hover { background:rgba(200,101,76,0.08); }
 .add-button { width:40px; height:40px; border-radius:50%; background:var(--ops-accent); color:#FFF; display:inline-flex; align-items:center; justify-content:center; text-decoration:none; box-shadow:0 2px 5px rgba(0,0,0,0.24); transition:background-color 0.2s, box-shadow 0.2s; }
 .add-button:hover { background:var(--ops-accent-hover); box-shadow:0 4px 8px rgba(0,0,0,0.28); }
 .info-card{ background:#FFF; padding:0; border:1px solid #EEE; border-radius:8px; box-shadow:0 2px 4px rgba(0,0,0,0.1); margin-bottom:16px; overflow:hidden; }
-.summary-grid { display:grid; grid-template-columns:minmax(180px,280px); gap:12px; margin-bottom:16px; }
-.summary-item { border:1px solid #EEE; border-radius:8px; padding:12px; background:#FFF; }
-.summary-item strong { display:block; font-size:1.4em; font-weight:500; }
 .muted { color:#777; font-size:0.9em; }
 .endpoint-list { list-style:none; margin:0; padding:0; }
 .endpoint-item { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:16px 18px; border-bottom:1px solid #EEE; background:#FFF; transition:background-color 0.2s, box-shadow 0.2s; }
@@ -65,12 +60,10 @@ body,html{ background-color:#121212; color:#E0E0E0; }
 #sidebar a.active,#sidebar a:hover{ background-color:#505050; }
 #mobile-header{ background-color:#424242; }
 #content{ background-color:#121212; }
-.info-card,.summary-item{ border:1px solid #333; background-color:#1E1E1E; }
+.info-card{ border:1px solid #333; background-color:#1E1E1E; }
 .muted{ color:#BBB; }
 .filter-link { color:var(--ops-accent); border-color:#333; }
 .filter-link.active { background:var(--ops-accent); color:#FFF; border-color:var(--ops-accent); }
-.settings-button { color:var(--ops-accent); border-color:var(--ops-accent); }
-.settings-button:hover { background:rgba(200,101,76,0.1); }
 .add-button { background:var(--ops-accent); color:#FFF; }
 .add-button:hover { background:var(--ops-accent-hover); }
 .endpoint-item { background:#1E1E1E; border-bottom:1px solid #333; }
@@ -158,8 +151,13 @@ def endpoint_filter_options(rows):
         label = str(row.get("module_display") or module_name).strip() or module_name
         options.append((module_name, label))
         seen.add(module_name)
-    fixed = options[:3]
-    dynamic = sorted(options[3:], key=lambda item: (cmp_key_text(item[1]), cmp_key_text(item[0])))
+    pinned = ("all", "siptrunks", "multicastrtp", "soundcard")
+    labels = dict(options)
+    fixed = [(module, labels[module]) for module in pinned if module in labels]
+    dynamic = sorted(
+        (item for item in options if item[0] not in pinned),
+        key=lambda item: (cmp_key_text(item[1]), cmp_key_text(item[0])),
+    )
     return fixed + dynamic
 
 
@@ -239,16 +237,17 @@ def handle_request():
         endpoint_list = '<ul class="endpoint-list">' + "".join(rendered_rows) + "</ul>"
     else:
         endpoint_list = '<p class="muted" style="text-align:center; padding:20px;">No endpoints found</p>'
-    content = f"""    <div class="header-actions">
+    content = f"""    <link rel="stylesheet" href="/assets/page-overview.css">
+    <div class="overview-header">
         <h1>Manage Endpoints</h1>
         <div class="toolbar-actions">
             <a class="add-button" href="{new_href}" title="New Endpoint"><i class="fa-solid fa-plus"></i></a>
-            <a class="settings-button" href="{settings_href}"><i class="fa-solid fa-sliders"></i> Manage Endpoint Modules</a>
+            <a class="overview-settings" href="{settings_href}"><i class="fa-solid fa-sliders"></i> Manage Endpoint Modules</a>
         </div>
     </div>
     {notices}
-    <div class="summary-grid">
-        <div class="summary-item"><strong>{h(len(rows))}</strong><span class="muted">Endpoints</span></div>
+    <div class="overview-summary-grid endpoint-summary">
+        <div class="overview-summary-item"><strong>{h(len(rows))}</strong><span class="overview-summary-label">Endpoints</span></div>
     </div>
     <div class="filter-bar">
         {filter_links}

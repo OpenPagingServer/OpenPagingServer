@@ -29,16 +29,13 @@ def frame_response(title, body, active="endpoints", user=None, status=200):
     return Response(
         f"""<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{h(title)}</title><link rel="stylesheet" href="/assets/theme.css"></head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{h(title)}</title><link rel="stylesheet" href="/assets/theme.css"><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"></head>
 <body>{body}<script>
 (function() {{
   function sendHeight() {{
     var html = document.documentElement;
     if (html && html.style.overflow === 'hidden') return;
     var body = document.body;
-    // Measure the document body content height only. documentElement
-    // scrollHeight grows to fill the iframe viewport, which combined with the
-    // parent's height padding creates an infinite growth loop.
     var height = body ? Math.max(body.scrollHeight, body.offsetHeight) : (html ? html.offsetHeight : 0);
     if (window.parent && window.parent !== window) {{
       window.parent.postMessage({{ type: 'ops-frame-height', height: height }}, window.location.origin);
@@ -63,9 +60,52 @@ def frame_response(title, body, active="endpoints", user=None, status=200):
 
 
 def chooser_response(module, forms):
-    style = "body{font-family:Tahoma,sans-serif;margin:0;padding:18px;color:#202124;background:#fff}.title{font-size:1.25em;font-weight:500;margin:0 0 14px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}.card{display:flex;flex-direction:column;gap:8px;min-height:112px;padding:16px;border:1px solid #ddd;border-radius:8px;text-decoration:none;color:inherit;background:#fff;box-shadow:0 2px 4px rgba(0,0,0,.08)}.card:hover,.card:focus{border-color:var(--ops-accent);box-shadow:0 0 0 2px rgba(200,101,76,.15);outline:none}.name{font-weight:500}.desc{color:#555;line-height:1.4;font-size:.95em}@media(prefers-color-scheme:dark){body{background:#1e1e1e;color:#e0e0e0}.card{background:#171717;border-color:#333}.card:hover,.card:focus{border-color:var(--ops-accent);box-shadow:0 0 0 2px rgba(200,101,76,.18)}.desc{color:#bbb}}"
-    body = '<h2 class="title">Endpoint type</h2><div class="grid">' + "".join(
-        f"""<a class="card" href="/admin/endpoint-form-frame?{h(urlencode({"module": module, "type": key}))}">
+    if module == "siptrunks" and "transparent" in forms:
+        product_name = settings().get("product_name") or "Open Paging Server"
+        forms = dict(forms)
+        forms["transparent"] = dict(forms["transparent"], description=forms["transparent"]["description"].replace("{productname}", product_name))
+    style = "body{font-family:var(--ops-ui-font, Tahoma,sans-serif);margin:0;padding:18px;color:#202124;background:#fff}.title{font-size:1.25em;font-weight:500;margin:0 0 14px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}.card{display:flex;flex-direction:column;gap:8px;min-height:112px;padding:16px;border:1px solid #ddd;border-radius:8px;text-decoration:none;color:inherit;background:#fff;box-shadow:0 2px 4px rgba(0,0,0,.08)}.card:hover,.card:focus{border-color:var(--ops-accent);box-shadow:0 0 0 2px rgba(200,101,76,.15);outline:none}.name{font-weight:500}.desc{color:#555;line-height:1.4;font-size:.95em}@media(prefers-color-scheme:dark){body{background:#1e1e1e;color:#e0e0e0}.card{background:#171717;border-color:#333}.card:hover,.card:focus{border-color:var(--ops-accent);box-shadow:0 0 0 2px rgba(200,101,76,.18)}.desc{color:#bbb}}"
+    style += """
+.chooser-header:has(.advanced-trigger){display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:40px;margin-bottom:8px}
+.chooser-header:has(.advanced-trigger) .title{margin:0}
+.card[hidden]{display:none}
+.advanced-trigger{
+  display:grid;place-items:center;flex:none;width:40px;height:40px;padding:0;
+  border:0;border-radius:50%;background:transparent;color:inherit;cursor:pointer
+}
+.advanced-trigger:hover,.chooser-header:has(.advanced-menu:popover-open) .advanced-trigger{background:rgba(127,127,127,.16)}
+.advanced-trigger:focus-visible{outline:2px solid var(--ops-accent);outline-offset:2px}
+.advanced-trigger span{
+  width:4px;height:4px;border-radius:50%;background:currentColor;
+  box-shadow:0 -6px currentColor,0 6px currentColor
+}
+.advanced-menu{
+  position:absolute;inset:62px 18px auto auto;margin:0;padding:6px 0;
+  min-width:200px;max-width:calc(100% - 36px);border:0;border-radius:8px;
+  background:#f7f3f5;color:#211f22;
+  box-shadow:0 3px 6px rgba(0,0,0,.16),0 8px 22px rgba(0,0,0,.18)
+}
+.advanced-menu label{
+  display:flex;align-items:center;gap:12px;min-height:48px;padding:0 16px;
+  font-size:14px;cursor:pointer
+}
+.advanced-menu label:hover,.advanced-menu label:focus-within{background:rgba(127,127,127,.15)}
+.advanced-menu input{flex:none;width:18px;height:18px;margin:0;accent-color:var(--ops-accent)}
+@media(prefers-color-scheme:dark){
+  .advanced-menu{background:#303034;color:#f0eef0;box-shadow:0 4px 8px rgba(0,0,0,.35),0 10px 24px rgba(0,0,0,.35)}
+}
+"""
+    advanced_options = ""
+    if any(form.get("advanced") for form in forms.values()):
+        advanced_options = """
+<button type="button" class="advanced-trigger" aria-label="Endpoint type options"
+        popovertarget="advanced-options-menu"><span aria-hidden="true"></span></button>
+<div id="advanced-options-menu" class="advanced-menu" popover>
+  <label><input type="checkbox" id="show-advanced-options" autocomplete="off" autofocus> Show advanced options</label>
+</div>"""
+    body = f'<div class="chooser-header"><h2 class="title">Endpoint type</h2>{advanced_options}</div>'
+    body += '<div class="grid">' + "".join(
+        f"""<a class="card"{' data-advanced hidden' if form.get("advanced") else ''} href="/admin/endpoint-form-frame?{h(urlencode({"module": module, "type": key}))}">
             <span class="name">{h(form.get("label") or key)}</span>
             {f'<span class="desc">{render_description_html(form.get("description") or "")}</span>' if form.get("description") else ""}
         </a>"""
@@ -84,6 +124,15 @@ def chooser_response(module, forms):
   }}
   window.addEventListener('load', sendHeight);
   window.addEventListener('resize', sendHeight);
+  const advancedToggle = document.getElementById('show-advanced-options');
+  if (advancedToggle) {{
+    const advancedCards = document.querySelectorAll('[data-advanced]');
+    advancedToggle.addEventListener('change', function() {{
+      advancedCards.forEach(card => {{ card.hidden = !advancedToggle.checked; }});
+      document.getElementById('advanced-options-menu').hidePopover();
+      sendHeight();
+    }});
+  }}
   setTimeout(sendHeight, 0);
 }})();
 </script></body></html>""",
@@ -209,7 +258,9 @@ def handle_request():
         return Response("Endpoint forms not found", status=404, mimetype="text/plain")
 
     if not form_type:
-        if len(forms) == 1:
+        if module.casefold() == "polycom" and isinstance(forms.get("ptt"), dict):
+            forms = {**forms, "ptt": {**forms["ptt"], "advanced": True}}
+        if len(forms) == 1 and not next(iter(forms.values())).get("advanced"):
             form_type = next(iter(forms))
         else:
             return chooser_response(module, forms)

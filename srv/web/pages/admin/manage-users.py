@@ -1,9 +1,16 @@
 
 from srv.web.app import *
+from srv.web import user_permission_controls as permission_controls
+from srv.web import passkeys
+from srv.web.passkey_views import PASSKEY_DIALOG_STYLE, passkey_script, render_passkey_list
 from group_features import ensure_group_feature_schema
+from srv import plugins
+from srv.email_delivery import mailbox, queue_account_security_email
+from srv.web.account_email import email_is_verified, ensure_schema as ensure_email_schema, set_verified_email
+from srv.email_verification import EMAIL_UNVERIFIED, EMAIL_VERIFIED
 
 USERS_STYLE = r"""
-body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:300; background-color:#FFF; height:100%; }
+body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; }
 #sidebar { width:220px; background-color:var(--ops-accent); color:#FFF; height:100vh; position:fixed; top:0; left:0; display:flex; flex-direction:column; box-shadow:2px 0 8px rgba(0,0,0,0.2); transition:transform 0.3s ease; z-index:1200; }
 @media (max-width:767px){ #sidebar{ transform:translateX(-100%); } #sidebar.open{ transform:translateX(0); } }
 #sidebar h2 { text-align:center; padding:20px 0; margin:0; font-weight:500; background-color:var(--ops-accent-hover); font-size:1.2em; color:#FFF; }
@@ -32,6 +39,9 @@ body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:3
 .field { display:flex; flex-direction:column; gap:6px; margin-bottom:14px; }
 .field label { color:#555; font-size:0.9em; }
 .field input, .field select { border:1px solid #CCC; border-radius:4px; padding:10px; font:inherit; box-sizing:border-box; background:#FFF; }
+.field .email-verified { display:flex; align-items:center; gap:8px; align-self:flex-start; padding:3px 0; }
+.scope-box[hidden] { display:none; }
+.email-verified input { margin:0; padding:0; accent-color:var(--ops-accent); }
 .hint { color:#777; font-size:0.88em; margin-top:-8px; margin-bottom:12px; }
 .btn-primary { background:var(--ops-accent); color:#FFF; border:none; border-radius:4px; padding:10px 14px; cursor:pointer; font:inherit; text-decoration:none; display:inline-flex; align-items:center; gap:8px; }
 .btn-secondary { color:var(--ops-accent); text-decoration:none; padding:10px 12px; display:inline-flex; align-items:center; justify-content:center; background:#FFF; border:1px solid var(--ops-accent); border-radius:4px; cursor:pointer; font:inherit; }
@@ -93,13 +103,13 @@ body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:3
 .sip-sensitive-login-box{background:#fff;padding:30px;border-radius:6px;box-shadow:0 4px 6px rgba(0,0,0,0.1),0 1px 3px rgba(0,0,0,0.08);max-width:390px;width:min(92vw,390px);text-align:center;animation:fadeInPage 1.5s ease-in-out;}
 .sip-sensitive-login-box h2{margin:0 0 20px 0;color:var(--ops-accent);font-weight:500;font-size:1.5em;}
 .sip-sensitive-input-field{position:relative;margin-bottom:20px;}
-.sip-sensitive-input-field input{width:100%;padding:8px 0;border:none;border-bottom:2px solid #ccc;font-size:16px;background:transparent;outline:none;color:#333;font-family:"Roboto", sans-serif;box-sizing:border-box;}
+.sip-sensitive-input-field input{width:100%;padding:8px 0;border:none;border-bottom:2px solid #ccc;font-size:16px;background:transparent;outline:none;color:#333;font-family:var(--ops-ui-font, "Roboto", sans-serif);box-sizing:border-box;}
 .sip-sensitive-input-field input:focus{border-bottom:2px solid var(--ops-accent);}
 .sip-sensitive-input-field input[disabled]{color:#999;border-bottom:2px solid #ddd;}
 .sip-sensitive-input-field label{position:absolute;top:8px;left:0;color:#888;font-size:14px;pointer-events:none;transition:0.2s ease all;}
 .sip-sensitive-input-field input:focus ~ label,.sip-sensitive-input-field input:not(:placeholder-shown) ~ label{top:-16px;left:0;font-size:12px;color:var(--ops-accent);}
 .sip-sensitive-actions{display:flex;flex-direction:column;align-items:center;gap:10px;margin-top:10px;}
-.sip-sensitive-actions button{width:100%;padding:12px;background-color:var(--ops-accent);border:none;color:#fff;font-size:16px;border-radius:4px;cursor:pointer;font-family:"Roboto", sans-serif;text-transform:uppercase;height:45px;display:inline-flex;align-items:center;justify-content:center;}
+.sip-sensitive-actions button{width:100%;padding:12px;background-color:var(--ops-accent);border:none;color:#fff;font-size:16px;border-radius:4px;cursor:pointer;font-family:var(--ops-ui-font, "Roboto", sans-serif);text-transform:uppercase;height:45px;display:inline-flex;align-items:center;justify-content:center;}
 .sip-sensitive-actions button:disabled{opacity:0.7;cursor:default;}
 .sip-sensitive-cancel{color:var(--ops-accent);text-decoration:none;font-size:14px;line-height:1.4;}
 .sip-sensitive-cancel:hover{text-decoration:underline;}
@@ -131,17 +141,6 @@ body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:3
 .md-checkbox-container input:checked ~ .md-checkmark:after { display:block; }
 .md-checkbox-text { flex:1 1 auto; min-width:0; }
 .permission-panel{background:#EEEFF1;}
-.permission-disclosure{border:none;background:transparent;}
-.permission-disclosure summary{list-style:none;display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;color:#5F6368;font-size:1.02em;font-weight:500;}
-.permission-disclosure summary::-webkit-details-marker{display:none;}
-.permission-disclosure summary i{transition:transform .2s ease;color:#5F6368;}
-.permission-disclosure[open] summary i{transform:rotate(180deg);}
-.permission-disclosure-body{margin-top:14px;}
-.permission-stack{display:flex;flex-direction:column;gap:12px;}
-.permission-block{border:1px solid #D8DEE6;border-radius:12px;background:#F8F9FA;padding:12px;}
-.permission-block-title{font-size:0.82em;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:#5F6368;margin-bottom:10px;}
-.permission-choice-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;}
-.permission-choice{display:flex;align-items:flex-start;gap:12px;padding:10px 12px;border:1px solid #DADCE0;border-radius:10px;background:#FFF;color:#3C4043;}
 .scope-panel{display:grid;grid-template-columns:1fr;gap:12px;margin-top:12px;}
 .scope-box{border:1px solid #D8DEE6;border-radius:12px;padding:12px;background:#F8F9FA;margin-top:0;}
 .scope-toggle{display:flex;align-items:center;justify-content:space-between;gap:16px;}
@@ -208,10 +207,9 @@ body,html{ background-color:#121212; color:#E0E0E0; }
 .permission-card h3,.scope-box h3 { color:var(--ops-accent); }
 .permission-card p,.scope-empty,.checkbox-row { color:#BBB; }
 .provider-badge { background:#2A2A2A; color:#E0E0E0; }
-.editor-section,.permission-panel,.permission-block,.scope-box{border-color:#333;background:#1B1D20;}
-.editor-meta,.permission-block-title,.scope-empty,.scope-choice,.switch-copy,.neutral-action{color:#BBB;}
-.permission-disclosure summary,.permission-disclosure summary i{color:#E0E0E0;}
-.permission-choice,.scope-choice{border-color:#3C4043;background:#202124;color:#E0E0E0;}
+.editor-section,.permission-panel,.scope-box{border-color:#333;background:#1B1D20;}
+.editor-meta,.scope-empty,.scope-choice,.switch-copy,.neutral-action{color:#BBB;}
+.scope-choice{border-color:#3C4043;background:#202124;color:#E0E0E0;}
 .toggle-input{color:#E0E0E0;}
 .password-blurred{color:transparent !important;text-shadow:0 0 24px rgba(232,234,237,1),0 0 18px rgba(232,234,237,1),0 0 12px rgba(232,234,237,0.98),0 0 8px rgba(232,234,237,0.98);caret-color:#E0E0E0;filter:blur(10px);-webkit-filter:blur(10px);}
 .password-inline-wrap{border-color:#444;background:#121212;}
@@ -238,11 +236,7 @@ ROLE_OPTIONS = {
     "receiver": "Receiver",
     "tempreceiver": "Temporary Receiver",
 }
-VISIBLE_ROLE_OPTIONS = (
-    ("admin", "Administrator"),
-    ("user", "User"),
-    ("receiver", "Receiver"),
-)
+VISIBLE_ROLE_OPTIONS = permission_controls.ACCOUNT_ROLES
 SELF_DELETE_SESSION_USER_KEY = "manage_users_self_delete_user_id"
 SELF_DELETE_SESSION_STAGE_KEY = "manage_users_self_delete_stage"
 SELF_DELETE_SESSION_EXPIRES_KEY = "manage_users_self_delete_expires_at"
@@ -449,7 +443,7 @@ def fetch_users():
     return query_all(
         """
         SELECT
-            u.id, u.username, u.email, u.role, u.loginsleft, u.accountexpire, u.accountcreated,
+            u.id, u.username, u.email, u.email_verified, u.role, u.loginsleft, u.accountexpire, u.accountcreated,
             u.display_name, u.auth_provider, u.userperm, u.restrict_groups, u.restrict_messages, u.restrict_bell_schedules,
             u.require_password_change,
             COALESCE(ls.logincount, 0) AS logincount, ls.lastlogin
@@ -474,6 +468,15 @@ def fetch_user(user_id):
 
 def flash_message(message, category):
     session["manage_users_flash"] = {"message": message, "type": category}
+
+
+def user_save_csrf_token():
+    session_id = session.get("web_session_id")
+    if not session_id:
+        abort(403)
+    return hmac.new(
+        app.secret_key.encode(), f"manage-users:save:{session_id}".encode(), hashlib.sha256,
+    ).hexdigest()
 
 
 def fetch_api_tokens(user_id):
@@ -548,12 +551,43 @@ def permission_value_from_form(form):
     return ",".join(selected)
 
 
+def plugin_permission_rows(packages, edit_user):
+    user_id = user_id_text(edit_user)
+    grants = plugins.user_grants(edit_user, include_role=False) if user_id and packages else set()
+    effective = plugins.user_grants(edit_user) if packages else set()
+    submitted = request.form.getlist("plugin_permission_scope") if request.method == "POST" else []
+    selections = set(request.form.getlist("plugin_user_permission"))
+    rows = []
+    for package in packages:
+        scope = f"{package.key}/{package.digest}"
+        choices = []
+        selected = set()
+        for value, label in permission_controls.plugin_choices(package):
+            permission = value.rsplit("/", 1)[-1]
+            grant = (package.key, package.digest, permission)
+            checked = value in selections if scope in submitted else grant in grants
+            if checked:
+                selected.add(value)
+            inherited = " (granted by role)" if grant in effective and grant not in grants else ""
+            choices.append((value, label + inherited))
+        scope_input = f'<input type="hidden" name="plugin_permission_scope" value="{h(scope)}">'
+        rows.append(permission_controls.permission_block(package.name, choices, selected,
+                                                         name="plugin_user_permission", extra=scope_input))
+    return "".join(rows)
+
+
 def handle_request():
     user = require_admin()
     if not isinstance(user, dict):
         return user
+    if request.method == "POST" and request.form.get("action") == "delete_passkey":
+        target_id = user_id_int(request.args.get("edit"))
+        if target_id is None:
+            return jsonify(success=False, message="User not found."), 404
+        return passkeys.delete_request(user, target_id, can_manage=can_manage_target_user)
     ensure_api_token_schema()
     ctx = legacy_user_context(user)
+    show_bells = bells_enabled(ctx["settings"])
     api_enabled = (
         str(ctx["settings"].get("api_http_enable", "0")) == "1"
         or str(ctx["settings"].get("api_https_enable", "0")) == "1"
@@ -705,11 +739,18 @@ def handle_request():
                 form_error = "Password confirmation does not match."
             else:
                 password_hash, salt = hash_password_value(new_password)
-                execute("UPDATE users SET password=%s, salt=%s WHERE id=%s", (password_hash, salt, user_id))
+                execute("UPDATE users SET password=%s, salt=%s, password_changed_at=NOW() WHERE id=%s", (password_hash, salt, user_id))
+                queue_account_security_email(target, "password_changed")
                 flash_message("Password updated.", "success")
                 return redirect(f"/admin/manage-users?edit={user_id}")
 
         if action == "save":
+            submitted_token = request.form.get("user_save_csrf", "")
+            if not hmac.compare_digest(user_save_csrf_token().encode(), submitted_token.encode()):
+                flash_message("This form is out of date. Re-enter your changes and save again.", "error")
+                target_id = user_id_int(request.form.get("user_id"))
+                query = "new=1" if target_id is None else f"edit={target_id}"
+                return redirect(f"/admin/manage-users?{query}", code=303)
             editor_tab = "account"
             user_id_raw = request.form.get("user_id", "").strip()
             user_id = user_id_raw or None
@@ -719,6 +760,8 @@ def handle_request():
             basic_identity_only = bool(existing and (editing_self or fixed_admin))
             username = request.form.get("username", "").strip()
             email = request.form.get("email", "").strip()
+            email_verified = bool(existing and request.form.get("email_verified") == "1")
+            original_verified = bool(existing and existing.get("email_verified") == EMAIL_VERIFIED)
             requested_role = request.form.get("role", "").strip()
             password = request.form.get("password", "")
             if basic_identity_only:
@@ -752,12 +795,13 @@ def handle_request():
                     logins_left = 0
                 role_mode = role_permission_mode(role)
                 userperm_value = permission_value_from_form(request.form) if role_mode == "user" else ""
+                if role_mode == "user" and not userperm_value and (existing or {}).get("userperm") == NO_ASSIGNED_USER_PERMISSIONS:
+                    userperm_value = NO_ASSIGNED_USER_PERMISSIONS
                 restrict_groups = "1" if role_mode == "user" and request.form.get("restrict_groups") else "0"
                 restrict_messages = "1" if role_mode == "user" and request.form.get("restrict_messages") else "0"
                 restrict_bell_schedules = "1" if role_mode == "user" and request.form.get("restrict_bell_schedules") else "0"
                 valid_group_ids = {str(row.get("id") or "").strip() for row in fetch_group_options() if str(row.get("id") or "").strip()}
                 valid_message_ids = {str(row.get("messageid") or "").strip() for row in fetch_message_options() if str(row.get("messageid") or "").strip()}
-                valid_schedule_ids = {str(row.get("id") or "").strip() for row in fetch_bell_schedule_options() if str(row.get("id") or "").strip()}
                 allowed_group_ids = [token for token in request.form.getlist("allowed_groups[]") if str(token or "").strip() in valid_group_ids] if role_mode == "user" else []
                 if role_mode == "user" and user_id:
                     hidden_group_ids = {str(row.get("id") or "").strip() for row in query_all("SELECT id FROM `groups` WHERE hidden_from_users=1") if str(row.get("id") or "").strip()}
@@ -765,12 +809,27 @@ def handle_request():
                         if str(group_id) in hidden_group_ids and str(group_id) not in allowed_group_ids:
                             allowed_group_ids.append(str(group_id))
                 allowed_message_ids = [token for token in request.form.getlist("allowed_messages[]") if str(token or "").strip() in valid_message_ids] if role_mode == "user" else []
-                allowed_bell_schedule_ids = [token for token in request.form.getlist("allowed_bell_schedules[]") if str(token or "").strip() in valid_schedule_ids] if role_mode == "user" else []
+                if show_bells and role_mode == "user":
+                    valid_schedule_ids = {str(row["id"]) for row in fetch_bell_schedule_options()}
+                    allowed_bell_schedule_ids = [token for token in request.form.getlist("allowed_bell_schedules[]") if token in valid_schedule_ids]
+                else:
+                    allowed_bell_schedule_ids = []
+                    if not show_bells and role_mode == "user":
+                        if existing:
+                            restrict_bell_schedules = "1" if truthy(existing.get("restrict_bell_schedules")) else "0"
+                            allowed_bell_schedule_ids = list(fetch_user_bell_schedule_access_ids(user_id))
+                        permissions = normalize_permission_tokens(userperm_value)
+                        if existing is None or {"bells", "all"} & user_permission_tokens(existing):
+                            permissions.add("bells")
+                        else:
+                            permissions.discard("bells")
+                        userperm_value = ",".join(sorted(permissions))
                 require_password_change = "1" if request.form.get("require_password_change") else "0"
             edit_user = {
                 "id": user_id or "",
                 "username": username,
                 "email": email,
+                "email_verified": email_verified,
                 "role": role,
                 "accountexpire": expire,
                 "loginsleft": logins_left,
@@ -793,6 +852,8 @@ def handle_request():
                 form_error = "Please choose a valid role."
             elif email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
                 form_error = "Email must be blank or a valid address."
+            elif email_verified and not mailbox(email):
+                form_error = "Enter an email address to mark it verified."
             elif account_expiration_enabled and not expire:
                 form_error = "Account expiration date is required."
             elif expire and not valid_datetime_local_string(expire):
@@ -814,39 +875,56 @@ def handle_request():
             if not form_error:
                 email_value = email or None
                 expire_value = datetime.strptime(expire, "%Y-%m-%dT%H:%M").strftime("%Y-%m-%d %H:%M:%S") if expire else None
+                scopes = set(request.form.getlist("plugin_permission_scope"))
                 try:
-                    if user_id is None:
-                        password_hash, salt = hash_password_value(password)
-                        new_user_id = execute(
-                            """
-                            INSERT INTO users (
-                                username, email, password, salt, role, loginsleft, accountexpire,
-                                auth_provider, userperm, restrict_groups, restrict_messages, restrict_bell_schedules, require_password_change
-                            ) VALUES (%s,%s,%s,%s,%s,%s,%s,'local',%s,%s,%s,%s,%s)
-                            """,
-                            (username, email_value, password_hash, salt, role, logins_left, expire_value, userperm_value, restrict_groups, restrict_messages, restrict_bell_schedules, require_password_change),
+                    changes = []
+                    if not basic_identity_only and role_permission_mode(role) != "admin" and scopes:
+                        changes = plugins.user_permission_changes(
+                            plugins.user_permission_packages(), scopes,
+                            set(request.form.getlist("plugin_user_permission")),
                         )
-                        set_user_group_access_ids(new_user_id, allowed_group_ids)
-                        set_user_message_access_ids(new_user_id, allowed_message_ids)
-                        set_user_bell_schedule_access_ids(new_user_id, allowed_bell_schedule_ids)
-                        flash_message("User created.", "success")
-                    else:
-                        execute(
-                            """
-                            UPDATE users
-                            SET username=%s, email=%s, role=%s, loginsleft=%s, accountexpire=%s,
-                                userperm=%s, restrict_groups=%s, restrict_messages=%s, restrict_bell_schedules=%s, require_password_change=%s
-                            WHERE id=%s
-                            """,
-                            (username, email_value, role, logins_left, expire_value, userperm_value, restrict_groups, restrict_messages, restrict_bell_schedules, require_password_change, user_id),
-                        )
-                        set_user_group_access_ids(user_id, allowed_group_ids)
-                        set_user_message_access_ids(user_id, allowed_message_ids)
-                        set_user_bell_schedule_access_ids(user_id, allowed_bell_schedule_ids)
-                        if editing_self:
-                            session["username"] = username
-                            session["auth_provider"] = str((existing or {}).get("auth_provider") or "local")
-                        flash_message("User updated.", "success")
+                    ensure_identity_access_schema()
+                    ensure_email_schema()
+                    with identity_transaction():
+                        if user_id is None:
+                            password_hash, salt = hash_password_value(password)
+                            new_user_id = execute(
+                                """
+                                INSERT INTO users (
+                                    username, email, email_verified, password, salt, role, loginsleft, accountexpire,
+                                    auth_provider, userperm, restrict_groups, restrict_messages, restrict_bell_schedules, require_password_change
+                                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'local',%s,%s,%s,%s,%s)
+                                """,
+                                (username, email_value, EMAIL_UNVERIFIED, password_hash, salt, role, logins_left,
+                                 expire_value, userperm_value, restrict_groups, restrict_messages, restrict_bell_schedules,
+                                 require_password_change),
+                            )
+                            set_user_group_access_ids(new_user_id, allowed_group_ids)
+                            set_user_message_access_ids(new_user_id, allowed_message_ids)
+                            set_user_bell_schedule_access_ids(new_user_id, allowed_bell_schedule_ids)
+                            if changes:
+                                plugins.save_user_permission_changes(new_user_id, changes)
+                        else:
+                            execute(
+                                """
+                                UPDATE users
+                                SET username=%s, email=%s, role=%s, loginsleft=%s, accountexpire=%s,
+                                    userperm=%s, restrict_groups=%s, restrict_messages=%s, restrict_bell_schedules=%s, require_password_change=%s
+                                WHERE id=%s
+                                """,
+                                (username, email_value, role, logins_left, expire_value, userperm_value, restrict_groups, restrict_messages, restrict_bell_schedules, require_password_change, user_id),
+                            )
+                            set_user_group_access_ids(user_id, allowed_group_ids)
+                            set_user_message_access_ids(user_id, allowed_message_ids)
+                            set_user_bell_schedule_access_ids(user_id, allowed_bell_schedule_ids)
+                            if changes:
+                                plugins.save_user_permission_changes(user_id, changes)
+                            if email != (existing.get("email") or "") or email_verified != original_verified:
+                                set_verified_email(user_id, email, email_verified)
+                    if editing_self:
+                        session["username"] = username
+                        session["auth_provider"] = str((existing or {}).get("auth_provider") or "local")
+                    flash_message("User updated." if user_id else "User created.", "success")
                     return redirect("/admin/manage-users")
                 except Exception:
                     form_error = "That username or email address is already in use."
@@ -880,7 +958,7 @@ def handle_request():
             }
             show_editor = True
     query_tab = request.args.get("tab", "").strip()
-    if query_tab in {"account", "api-keys"}:
+    if query_tab in {"account", "api-keys", "passkeys"}:
         editor_tab = query_tab
     if show_editor and isinstance(edit_user, dict):
         existing_user_id = user_id_text(edit_user)
@@ -891,6 +969,9 @@ def handle_request():
             edit_user["allowed_groups"] = list(fetch_user_group_access_ids(existing_user_id))
             edit_user["allowed_messages"] = list(fetch_user_message_access_ids(existing_user_id))
             edit_user["allowed_bell_schedules"] = list(fetch_user_bell_schedule_access_ids(existing_user_id))
+            if "email_verified" not in edit_user:
+                verified = email_is_verified(existing_user_id, edit_user.get("email"))
+                edit_user["email_verified"] = verified
         else:
             edit_user.setdefault("allowed_groups", [])
             edit_user.setdefault("allowed_messages", [])
@@ -909,7 +990,7 @@ def handle_request():
         edit_user.setdefault("limited_logins_enabled", "1" if limited_logins_enabled else "0")
     group_options = fetch_group_options() if show_editor else []
     message_options = fetch_message_options() if show_editor else []
-    bell_schedule_options = fetch_bell_schedule_options() if show_editor else []
+    bell_schedule_options = fetch_bell_schedule_options() if show_editor and show_bells else []
 
     flash = session.pop("manage_users_flash", None)
     new_api_token = session.pop("manage_users_new_api_token", {})
@@ -924,37 +1005,22 @@ def handle_request():
         fixed_admin = is_fixed_admin_account(edit_user)
         basic_identity_only = bool(existing_user_id and (editing_self or fixed_admin))
         allow_api_keys = bool(existing_user_id and api_enabled and not basic_identity_only)
-        if not allow_api_keys:
+        allow_passkeys = bool(existing_user_id and passkeys.AVAILABLE)
+        if (editor_tab == "api-keys" and not allow_api_keys) or (editor_tab == "passkeys" and not allow_passkeys):
             editor_tab = "account"
-        role_options = "".join(
-            f'<option value="{h(value)}"{" selected" if (edit_user or {}).get("role") == value else ""}{" hidden" if hidden else ""}>{h(label)}</option>'
-            for value, label, hidden in current_role_select_options((edit_user or {}).get("role"))
-        )
+        selected_role = (edit_user or {}).get("role")
+        role_options = permission_controls.role_options(current_role_select_options(selected_role), selected_role)
         password_required = " required" if not existing_user_id else ""
         selected_permission_tokens = effective_editor_permission_tokens(edit_user or {"role": "receiver"})
         if not existing_user_id and not str((edit_user or {}).get("userperm") or "").strip():
             selected_permission_tokens = set(DEFAULT_USER_PAGE_PERMISSIONS.get("user", set()))
-        permission_label_map = dict(USER_PERMISSION_LABELS)
-        permission_sections = [
-            ("Features", ["paging", "messages", "history", "bells", "assets"]),
-            ("Message Administration", ["messages-add", "messages-edit", "messages-delete"]),
-            ("Management", ["asset-edit", "groups-manage", "broadcasts-manage"]),
-        ]
-        permission_rows = "".join(
-            '<div class="permission-block"><div class="permission-block-title">'
-            + h(title)
-            + '</div><div class="permission-choice-grid">'
-            + "".join(
-                f"""<label class="permission-choice md-checkbox-container">
-                    <input type="checkbox" name="userperm[]" value="{h(value)}"{" checked" if ("all" in selected_permission_tokens or value in selected_permission_tokens) else ""}>
-                    <span class="md-checkmark"></span>
-                    <span class="md-checkbox-text">{h(permission_label_map.get(value) or value)}</span>
-                </label>"""
-                for value in values
-            )
-            + "</div></div>"
-            for title, values in permission_sections
+        hidden_permissions = permission_controls.unavailable_permissions(ctx["settings"])
+        permission_rows = permission_controls.builtin_blocks(
+            selected_permission_tokens, name="userperm[]", hidden=hidden_permissions, omit_hidden=True,
         )
+        for value in ("call-recordings", "wake-up-calls"):
+            if value in hidden_permissions and value in selected_permission_tokens:
+                permission_rows += f'<input type="hidden" name="userperm[]" value="{value}">'
         selected_group_access_ids = {str(token) for token in (edit_user or {}).get("allowed_groups") or []}
         selected_message_access_ids = {str(token) for token in (edit_user or {}).get("allowed_messages") or []}
         selected_bell_schedule_access_ids = {str(token) for token in (edit_user or {}).get("allowed_bell_schedules") or []}
@@ -1051,14 +1117,39 @@ def handle_request():
         </div>
     </div>"""
         tabs_html = ""
-        if allow_api_keys:
+        if allow_api_keys or allow_passkeys:
             edit_id = h(existing_user_id)
-            account_class = "subtab-link active" if editor_tab == "account" else "subtab-link"
-            api_class = "subtab-link active" if editor_tab == "api-keys" else "subtab-link"
-            tabs_html = f"""<div class="subtabs">
-                <a class="{account_class}" href="/admin/manage-users?edit={edit_id}&tab=account">Account</a>
-                <a class="{api_class}" href="/admin/manage-users?edit={edit_id}&tab=api-keys">API Keys</a>
-            </div>"""
+            tabs = [("account", "Account")]
+            if allow_api_keys:
+                tabs.append(("api-keys", "API Keys"))
+            if allow_passkeys:
+                tabs.append(("passkeys", "Passkeys"))
+            links = "".join(
+                f'<a class="subtab-link{" active" if editor_tab == tab else ""}" '
+                f'href="/admin/manage-users?edit={edit_id}&amp;tab={tab}">{label}</a>'
+                for tab, label in tabs
+            )
+            tabs_html = f'<div class="subtabs">{links}</div>'
+        passkeys_panel = ""
+        if editor_tab == "passkeys":
+            can_delete = passkeys.can_confirm_password(user)
+            listing = render_passkey_list(
+                existing_user_id, format_datetime,
+                delete_url=f"/admin/manage-users?edit={existing_user_id}&tab=passkeys" if can_delete else "",
+                return_url=f"/admin/manage-users?edit={existing_user_id}&tab=passkeys",
+                delete_action="delete_passkey",
+            )
+            password_notice = (
+                "" if can_delete else
+                '<p class="muted">Your sign-in provider does not support password confirmation here.</p>'
+            )
+            passkeys_panel = f"""
+    <section class="card editor-card" aria-labelledby="managed-passkeys-heading">
+        <h2 id="managed-passkeys-heading">Passkeys for {h(edit_user["username"])}</h2>
+        {password_notice}
+        {listing}
+    </section>
+    {passkey_script() if can_delete else ""}"""
         api_token_panel = ""
         if allow_api_keys:
             token_rows = fetch_api_tokens((edit_user or {}).get("id"))
@@ -1205,7 +1296,11 @@ def handle_request():
         <section class="editor-section compact">
             <div class="field-actions">{password_controls}</div>
         </section>"""
-        permissions_panel_visible = role_supports_user_permissions((edit_user or {}).get("role")) and not basic_identity_only
+        plugin_rows = "" if basic_identity_only else permission_controls.plugin_permission_section(
+            plugin_permission_rows(plugins.user_permission_packages(), edit_user)
+        )
+        show_builtin_permissions = role_supports_user_permissions(edit_user.get("role"))
+        permissions_panel_visible = show_builtin_permissions or (bool(plugin_rows) and not is_admin_role(edit_user.get("role")))
         permissions_panel_html = ""
         if not basic_identity_only:
             permissions_panel_html = f"""
@@ -1213,8 +1308,9 @@ def handle_request():
             <details id="user-permissions-details" class="permission-disclosure">
                 <summary><span>User Permissions</span><i class="fa-solid fa-chevron-down"></i></summary>
                 <div class="permission-disclosure-body">
-                    <div class="permission-stack">{permission_rows}</div>
-                    <div class="scope-panel">
+                    <div id="builtin-permission-choices" class="permission-stack"{'' if show_builtin_permissions else ' style="display:none;"'}>{permission_rows}</div>
+                    {f'<div id="plugin-permission-choices" class="permission-stack">{plugin_rows}</div>' if plugin_rows else ''}
+                    <div id="builtin-permission-scopes" class="scope-panel"{'' if show_builtin_permissions else ' style="display:none;"'}>
                         <div class="scope-box">
                             <div class="scope-toggle">
                                 <span>Restrict Groups</span>
@@ -1229,7 +1325,7 @@ def handle_request():
                             </div>
                             <div id="restrict-messages-list" class="scope-list">{message_rows_html}</div>
                         </div>
-                        <div class="scope-box">
+                        <div class="scope-box"{"" if show_bells else " hidden"}>
                             <div class="scope-toggle">
                                 <span>Restrict Bell Schedules</span>
                                 <label class="switch"><input type="checkbox" id="restrict-bell-schedules-toggle" name="restrict_bell_schedules" value="1"{" checked" if str((edit_user or {}).get("restrict_bell_schedules") or "0") == "1" else ""}><span class="slider"></span></label>
@@ -1243,13 +1339,18 @@ def handle_request():
         account_panel = f"""<form class="card editor-card editor-stack" method="POST" action="/admin/manage-users">
         <h2>{"Edit User" if existing_user_id else "New User"}</h2>
         <input type="hidden" name="action" value="save">
+        <input type="hidden" name="user_save_csrf" value="{user_save_csrf_token()}">
         <input type="hidden" name="user_id" value="{h(existing_user_id)}">
         <input type="hidden" name="editor_tab" value="account">
         {provider_note}
         <section class="editor-section">
             <div class="field-grid">
                 <div class="field"><label for="username">Username</label><input id="username" name="username" value="{h((edit_user or {}).get("username") or "")}" required></div>
-                <div class="field"><label for="email">Email</label><input id="email" name="email" type="email" value="{h((edit_user or {}).get("email") or "")}" placeholder="Optional"></div>
+                <div class="field"><label for="email">Email</label><input id="email" name="email" type="email"
+                    value="{h((edit_user or {}).get("email") or "")}" placeholder="Optional"
+                    {'oninput="this.form.elements.email_verified.checked = false"' if existing_user_id else ''}>
+                    {f'<label class="email-verified"><input type="checkbox" name="email_verified" value="1"{" checked" if edit_user.get("email_verified") else ""}> Verified Email</label>' if existing_user_id else ''}
+                </div>
                 {role_field_html}
             </div>
         </section>
@@ -1344,11 +1445,16 @@ def handle_request():
       const panel = document.getElementById('user-permissions-panel');
       const disclosure = document.getElementById('user-permissions-details');
       if (!role || !panel) return;
-      const value = String(role.value || '').toLowerCase();
-      const isUser = value === 'user' || value === 'tempuser';
-      panel.style.display = isUser ? 'block' : 'none';
+      const mode = role.selectedOptions[0]?.dataset.permissionMode;
+      const isUser = mode === 'user';
+      const pluginChoices = document.getElementById('plugin-permission-choices');
+      const isReceiver = mode === 'receiver';
+      const showPermissions = isUser || (isReceiver && Boolean(pluginChoices));
+      panel.style.display = showPermissions ? 'block' : 'none';
+      document.getElementById('builtin-permission-choices').style.display = isUser ? '' : 'none';
+      document.getElementById('builtin-permission-scopes').style.display = isUser ? '' : 'none';
       if (!disclosure) return;
-      if (!isUser) {
+      if (!showPermissions) {
         disclosure.open = false;
       } else if (expandOnUser) {
         disclosure.open = true;
@@ -1421,7 +1527,8 @@ def handle_request():
     {flash_html}{error_html}
     {tabs_html}
     {account_panel if editor_tab == "account" else ""}
-    {api_token_panel if editor_tab == "api-keys" and api_enabled else ""}"""
+    {api_token_panel if editor_tab == "api-keys" and api_enabled else ""}
+    {passkeys_panel}"""
         content += modal_script
     else:
         self_delete_enabled = allow_user_self_delete()
@@ -1665,4 +1772,4 @@ def handle_request():
     </div>
     {self_delete_modal}
     {self_delete_script}"""
-    return legacy_page("Manage Users", ctx, "users", USERS_STYLE, content)
+    return legacy_page("Manage Users", ctx, "users", USERS_STYLE + permission_controls.STYLE + PASSKEY_DIALOG_STYLE, content)

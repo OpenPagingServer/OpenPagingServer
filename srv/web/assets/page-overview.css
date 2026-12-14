@@ -1,0 +1,19 @@
+.overview-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; gap: 16px; flex-wrap: wrap; }
+.overview-header h1 { font-weight: 400; }
+.overview-summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); gap: 12px; margin-bottom: 16px; }
+.overview-summary-item { border: 1px solid #eee; border-radius: 8px; padding: 12px; background: #fff; min-width: 0; overflow-wrap: anywhere; }
+.overview-summary-item strong { display: block; font-size: 1.4em; font-weight: 500; }
+.overview-summary-label, .overview-summary-detail { display: block; color: #777; font-size: .9em; }
+.overview-summary-detail { margin-top: 4px; }
+.overview-settings {
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    color: var(--ops-accent); text-decoration: none; padding: 9px 12px;
+    border-radius: 4px; border: 1px solid currentColor; font-size: .9em;
+}
+.overview-settings:hover { background: rgba(200, 101, 76, .08); }
+.overview-settings:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+@media (prefers-color-scheme: dark) {
+    .overview-summary-item { border-color: #333; background: #1e1e1e; }
+    .overview-summary-label, .overview-summary-detail { color: #bbb; }
+    .overview-settings:hover { background: rgba(200, 101, 76, .1); }
+}

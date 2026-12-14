@@ -13,6 +13,7 @@ from urllib.parse import parse_qsl, urlsplit
 import pymysql
 from dotenv import load_dotenv
 from waitress.server import create_server
+from srv.web.integrity import IntegrityGuard
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -150,8 +151,6 @@ def read_web_settings():
             finally:
                 conn.close()
 
-    # Docker owns the listener addresses.  The database remains the source of
-    # truth for native installs, but Compose's .env values must win in Docker.
     if enabled(os.getenv("OPS_DOCKER_MODE")):
         http_port = os.getenv("HTTP_PORT") or os.getenv("WEB_PORT")
         if http_port:
@@ -547,23 +546,14 @@ def certificate_hostnames(record):
     return tuple(dict.fromkeys(name for name in names if name))
 
 
-def certificate_is_current(record, now=None):
+def certificate_validity(record):
     try:
         decoded = ssl._ssl._test_decode_cert(str(record.get("certificate_path") or ""))
         valid_from = ssl.cert_time_to_seconds(decoded["notBefore"])
         expires_at = ssl.cert_time_to_seconds(decoded["notAfter"])
     except (KeyError, OSError, TypeError, ValueError, ssl.SSLError):
-        return False
-    current_time = time.time() if now is None else float(now)
-    return valid_from <= current_time < expires_at
-
-
-def certificate_valid_from(record):
-    try:
-        decoded = ssl._ssl._test_decode_cert(str(record.get("certificate_path") or ""))
-        return float(ssl.cert_time_to_seconds(decoded["notBefore"]))
-    except (KeyError, OSError, TypeError, ValueError, ssl.SSLError):
-        return 0.0
+        return None
+    return valid_from, expires_at
 
 
 def read_certificate_store():
@@ -615,10 +605,12 @@ def create_ssl_context(certificates, certificate_loader=None):
 
     def load_contexts(records):
         loaded = []
-        newest_first = sorted(records or [], key=certificate_valid_from, reverse=True)
-        for record in newest_first:
-            if not certificate_is_current(record):
+        now = time.time()
+        for record in records or []:
+            validity = certificate_validity(record)
+            if validity is None or validity[0] > now:
                 continue
+            valid_from, expires_at = validity
             certfile = str(record.get("certificate_path") or "").strip()
             keyfile = str(record.get("private_key_path") or "").strip()
             candidate = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -630,7 +622,8 @@ def create_ssl_context(certificates, certificate_loader=None):
                 continue
             names = certificate_hostnames(record)
             if names:
-                loaded.append((names, candidate))
+                loaded.append((names, candidate, valid_from, expires_at))
+        loaded.sort(key=lambda entry: entry[2], reverse=True)
         return loaded
 
     contexts = load_contexts(certificates)
@@ -647,8 +640,6 @@ def create_ssl_context(certificates, certificate_loader=None):
             try:
                 records = certificate_loader()
             except Exception as exc:
-                # Never continue serving a deleted or revoked in-memory
-                # certificate when the authoritative store cannot be read.
                 context_state["contexts"] = []
                 context_state["signature"] = None
                 print_developer_log(f"TLS certificate store refresh failed; refusing stale certificates: {exc}", flush=True)
@@ -660,10 +651,15 @@ def create_ssl_context(certificates, certificate_loader=None):
             return context_state["contexts"]
 
     def context_for_hostname(hostname):
-        for names, candidate in current_contexts():
+        now = time.time()
+        expired_context = None
+        for names, candidate, _, expires_at in current_contexts():
             if any(hostname_matches(name, hostname) for name in names):
-                return candidate
-        return None
+                if now < expires_at:
+                    return candidate
+                if expired_context is None:
+                    expired_context = candidate
+        return expired_context
 
     def select_context(sock, server_name, _initial_context):
         selected = context_for_hostname(server_name)
@@ -766,10 +762,14 @@ def reject_forbidden(client, denied_html):
 
 
 class FrontServer:
-    def __init__(self, app, port, scheme="http", ssl_context=None, redirect_https_port=None, hsts_enabled=False, tls_hostname_checker=None):
+    def __init__(self, app, port, scheme="http", ssl_context=None, redirect_https_port=None, hsts_enabled=False, tls_hostname_checker=None, integrity=None):
         self.allowlist = parse_proxy_allowlist(os.getenv("WEB_REVERSE_PROXY_ALLOWED"))
         self.denied_html = load_reverse_proxy_denied_html()
         self.scheme = str(scheme or "http").lower()
+        self.integrity = integrity
+        self.hsts_enabled = hsts_enabled
+        if integrity is not None:
+            app = integrity.wrap(app)
         self.internal_server = create_waitress_server(app, 0, self.allowlist, self.denied_html, hsts_enabled=hsts_enabled, default_scheme=self.scheme)
         self.internal_port = self.internal_server.effective_port
         self.bind_host = os.getenv("WEB_HOST", "0.0.0.0")
@@ -820,6 +820,18 @@ class FrontServer:
                 wrapped_client.close()
                 return
             request_line, path, headers = parse_request_head(head)
+            if self.integrity is not None:
+                response = self.integrity.response(
+                    request_method(request_line), path, headers.get("x-ops-integrity-token", ""), headers.get("cookie", "")
+                )
+                if response is not None:
+                    status, response_headers, body = response
+                    if self.hsts_enabled and self.scheme == "https":
+                        response_headers.append(("Strict-Transport-Security", "max-age=31536000"))
+                    reply = [f"HTTP/1.1 {status}\r\n", "Connection: close\r\n"]
+                    reply.extend(f"{name}: {value}\r\n" for name, value in response_headers)
+                    wrapped_client.sendall(("".join(reply) + "\r\n").encode("ascii") + body)
+                    return
             if path.startswith(ACME_CHALLENGE_PREFIX):
                 send_acme_challenge(wrapped_client, path, head_only=(request_method(request_line) == "HEAD"))
                 return
@@ -946,7 +958,7 @@ class FrontServer:
         send_json_response(client, status_code, response_payload)
 
 
-def create_front_server(app, port, scheme="http", ssl_context=None, redirect_https_port=None, hsts_enabled=False, tls_hostname_checker=None):
+def create_front_server(app, port, scheme="http", ssl_context=None, redirect_https_port=None, hsts_enabled=False, tls_hostname_checker=None, integrity=None):
     return FrontServer(
         app,
         port,
@@ -955,6 +967,7 @@ def create_front_server(app, port, scheme="http", ssl_context=None, redirect_htt
         redirect_https_port=redirect_https_port,
         hsts_enabled=hsts_enabled,
         tls_hostname_checker=tls_hostname_checker,
+        integrity=integrity,
     )
 
 
@@ -1051,12 +1064,16 @@ def build_servers(settings):
 
 
 def main():
+    integrity = IntegrityGuard(BASE_DIR)
     settings = read_web_settings()
     specs = build_servers(settings)
     if not specs:
         print_developer_log("webd disabled because both web and API listeners are off", flush=True)
         return 0
 
+    from clientd import ensure_clientd_ipc_started
+
+    ensure_clientd_ipc_started()
     last_errors = {}
     while True:
         running = []
@@ -1066,7 +1083,7 @@ def main():
                 server = None
                 for port in ports:
                     try:
-                        server = create_front_server(app, port, **options)
+                        server = create_front_server(app, port, integrity=integrity, **options)
                         print_developer_log(f"webd serving {title} on {options.get('scheme', 'http')}://{server.bind_host}:{server.effective_port}", flush=True)
                         break
                     except (OSError, socket.error, ssl.SSLError, ValueError) as exc:

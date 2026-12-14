@@ -11,7 +11,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from srv import developer_log_message, developer_short_message
+from srv import developer_short_message, write_daemon_debug_log
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pymysql
@@ -46,7 +46,6 @@ BELL_FRAME_RATE = 8000
 BELL_FRAME_BYTES = 160
 BELL_FRAME_SECONDS = BELL_FRAME_BYTES / BELL_FRAME_RATE
 BELL_CLUSTER_DIR = RUNTIME_DIR / "belld-clusters"
-LOG_FILE = BASE_DIR / "belld_debug.log"
 last_seen_by_schedule = {}
 audio_duration_cache = {}
 
@@ -100,15 +99,8 @@ def bell_audio_cache_key(audio_value):
 
 
 def log(message):
-    message = developer_log_message(message)
-    if not DEBUG:
-        return
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        with open(LOG_FILE, "a", encoding="utf-8") as handle:
-            handle.write(f"[{timestamp}] {message}\n")
-    except Exception:
-        pass
+    if DEBUG:
+        write_daemon_debug_log("belld_debug.log", datetime.now().strftime("%Y-%m-%d %H:%M:%S"), message)
 
 
 def db():
@@ -245,7 +237,9 @@ def ensure_schema():
                     priority VARCHAR(32) DEFAULT 'Normal',
                     delivery VARCHAR(32) DEFAULT 'pending',
                     template_id VARCHAR(64) DEFAULT NULL,
-                    expires_rule VARCHAR(64) DEFAULT NULL
+                    expires_rule VARCHAR(64) DEFAULT NULL,
+                    runtime_kind VARCHAR(32) DEFAULT NULL,
+                    page_recording VARCHAR(255) DEFAULT NULL
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
                 """
             )

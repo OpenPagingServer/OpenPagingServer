@@ -2,6 +2,8 @@ import os
 import base64
 import hashlib
 import json
+import logging
+import re
 import select
 import socket
 import struct
@@ -9,6 +11,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import wave
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -22,11 +25,14 @@ from active_broadcast_store import (
     mark_active_broadcast_delivery,
     put_active_broadcast,
 )
+from broadcasts import insert_broadcast_history, query_setting, table_columns
 from endpoints import (
+    ENDPOINT_PCM_CHANNELS,
     ENDPOINT_PCM_FRAME_BYTES,
     ENDPOINT_PCM_SAMPLE_RATE,
     INTERNAL_STREAMING_CODEC_PCM,
     INTERNAL_STREAMING_CODEC_PCMU,
+    ULAW_TO_PCM16LE_TABLE,
     configured_internal_streaming_codec,
     connect_endpoint_ipc,
     endpoint_pcm_to_ulaw,
@@ -44,7 +50,6 @@ from clientd import (
 )
 from group_features import (
     apply_all_recipients_policy,
-    group_names_for_value,
     monitor_targets_for_rows,
     paging_tone_sequence,
     regular_group_targets,
@@ -53,6 +58,7 @@ from group_features import (
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
+logger = logging.getLogger(__name__)
 DEBUG = os.getenv("DEBUG", "").strip().lower() == "true"
 
 DB_HOST = os.getenv("DB_HOST")
@@ -65,6 +71,71 @@ WS_PORT = int(os.getenv("LIVEPAGED_WS_PORT", "50010"))
 AUDIO_FRAME_BYTES = 160
 LIVE_PAGE_MAX_BUFFER_FRAMES = 8
 LIVE_PAGE_TARGET_BUFFER_FRAMES = 3
+LINE_IN_TYPES = {"Line-in", "Multicast Line-in"}
+
+
+RECORDINGS_DIR = Path("/var/spool/openpagingserver/recordings")
+
+
+def live_recording_path(filename):
+    name = str(filename or "")
+    if not name.endswith(".wav") or any(char in name for char in "/\\:\x00"):
+        return None
+    if name.startswith("Page-"):
+        folder = "pages"
+    elif name.startswith("Line-in-"):
+        folder = "linein"
+    else:
+        return None
+    try:
+        root = (RECORDINGS_DIR / folder).resolve()
+        path = (root / name).resolve()
+        if root in path.parents and path.is_file():
+            return path
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+class LiveRecorder:
+    def __init__(self, groups, started, *, line_in, channels, sample_rate):
+        directory = RECORDINGS_DIR / ("linein" if line_in else "pages")
+        directory.mkdir(parents=True, exist_ok=True, mode=0o750)
+        prefix = "Line-in" if line_in else "Page"
+        names = re.sub(r"[^\w .-]+", "-", "-".join(groups), flags=re.UNICODE).strip(" .-")
+        names = names.encode("utf-8")[:120].decode("utf-8", errors="ignore").rstrip(" .-") or "Recipients"
+        self.path = directory / f"{prefix}-{names}-{started:%Y%m%d-%H%M%S-%f}.wav"
+        descriptor = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        self.file = os.fdopen(descriptor, "wb")
+        self.output = wave.open(self.file, "wb")
+        self.output.setnchannels(channels)
+        self.output.setsampwidth(2)
+        self.output.setframerate(sample_rate)
+
+    def write(self, pcm):
+        self.output.writeframesraw(pcm)
+
+    def close(self, *, discard=False):
+        keep = False
+        try:
+            self.output.close()
+            keep = self.output.getnframes() > 0 and not discard
+        finally:
+            try:
+                self.file.close()
+            finally:
+                if not keep:
+                    self.path.unlink(missing_ok=True)
+        return self.path.name if keep else None
+
+
+def ensure_history_column(cursor, column, definition):
+    if column not in table_columns(cursor, "broadcasts"):
+        try:
+            cursor.execute(f"ALTER TABLE broadcasts ADD COLUMN {column} {definition}")
+        except pymysql.MySQLError as exc:
+            if exc.args[0] != 1060:
+                raise
 
 
 def endpoint_stream_prepare_command(stream_id, group_id, targets, internal_codec, runtime_kind=None):
@@ -347,6 +418,10 @@ class LivePageSession:
         self.on_finish = on_finish
         self.sender = "" if sender is None else str(sender)
         self.local_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self.local_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
+        except OSError:
+            pass
         self.local_sock.bind(("0.0.0.0", 0))
         self.local_sock.settimeout(0.5)
         self.local_port = self.local_sock.getsockname()[1]
@@ -362,6 +437,13 @@ class LivePageSession:
         self.targets = []
         self.desktop_clients = 0
         self.group_names = []
+        self.record_broadcast = False
+        self.play_recording_tone = True
+        self.page_time_limit = 0
+        self.page_audio_started_at = None
+        self.page_time_limit_reached = False
+        self.live_recorder = None
+        self.recording_filename = None
         self.pre_tones = []
         self.post_tones = []
         self.cleanup_lock = threading.Lock()
@@ -377,6 +459,10 @@ class LivePageSession:
         self.pre_tone_slot_consumed = False
         self.end_requested = threading.Event()
         self.livepage_record_registered = False
+        self.broadcast_started_at = None
+        self.broadcast_finished_at = None
+        self.broadcast_history_registered = False
+        self.broadcast_history_started = False
         self.stop_monitor_thread = None
         self.cleanup_after_run = True
         self.skip_post_tones = False
@@ -392,7 +478,18 @@ class LivePageSession:
         conn = get_db_connection()
         try:
             with conn.cursor() as cur:
-                self.group_names = group_names_for_value(cur, self.resolved_group_id)
+                groups = selected_group_rows(cur, self.resolved_group_id)
+                self.group_names = unique_tokens(group.get("name") or group.get("id") for group in groups)
+                if self.broadcast_type in LINE_IN_TYPES:
+                    self.record_broadcast = any(group.get("record_linein") for group in groups)
+                elif self.broadcast_type == "Page":
+                    try:
+                        self.page_time_limit = int(query_setting(cur, "page_time_limit_seconds", "0"))
+                    except (TypeError, ValueError):
+                        self.page_time_limit = 0
+                    self.record_broadcast = any(group.get("record_pages") for group in groups)
+                    if self.record_broadcast:
+                        self.play_recording_tone = query_setting(cur, "play_recording_tone", "1") == "1"
                 self.pre_tones = [] if self.skip_page_tones else paging_tone_sequence(cur, self.resolved_group_id, "pre")
                 self.post_tones = [] if self.skip_page_tones else paging_tone_sequence(cur, self.resolved_group_id, "post")
         finally:
@@ -413,7 +510,7 @@ class LivePageSession:
             "expires_rule": "manual",
             "type": self.broadcast_type or "Page",
             "expires": None,
-            "issued": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "issued": (self.broadcast_started_at or datetime.now()).strftime("%Y-%m-%d %H:%M:%S"),
             "groups": self.resolved_group_id,
             "image": "",
             "audio": "",
@@ -456,9 +553,104 @@ class LivePageSession:
         self.stop_monitor_thread = threading.Thread(target=monitor, daemon=True)
         self.stop_monitor_thread.start()
 
+    def begin_live_tracking(self):
+        self.broadcast_started_at = datetime.now()
+        if self.record_broadcast:
+            try:
+                self.live_recorder = LiveRecorder(
+                    self.group_names, self.broadcast_started_at, line_in=self.broadcast_type in LINE_IN_TYPES,
+                    channels=ENDPOINT_PCM_CHANNELS if self.endpoint_stream_pcm else 1,
+                    sample_rate=ENDPOINT_PCM_SAMPLE_RATE if self.endpoint_stream_pcm else 8000,
+                )
+            except (OSError, ValueError, wave.Error):
+                logger.exception("Unable to open recording for broadcast %s", self.stream_id)
+
+    def start_livepage_tracking(self):
+        with self.cleanup_lock:
+            if self.broadcast_started_at is not None or self.cleaned_up:
+                return
+            self.begin_live_tracking()
+        threading.Thread(target=self.enable_livepage_tracking, daemon=True).start()
+
     def enable_livepage_tracking(self):
-        if self.register_livepage_record():
+        with self.cleanup_lock:
+            if self.broadcast_started_at is None:
+                if self.cleaned_up:
+                    return
+                self.begin_live_tracking()
+            registered = not self.cleaned_up and self.register_livepage_record()
+            log_history = not self.broadcast_history_started
+            self.broadcast_history_started = True
+        if registered:
             self.start_stop_request_monitor()
+        if log_history:
+            self.record_live_history()
+
+    def record_live_history(self):
+        try:
+            conn = get_db_connection()
+            try:
+                with conn.cursor() as cursor:
+                    runtime_kind = "linein" if self.broadcast_type in LINE_IN_TYPES else None
+                    if runtime_kind:
+                        ensure_history_column(cursor, "runtime_kind", "VARCHAR(32) DEFAULT NULL")
+                    insert_broadcast_history(cursor, {
+                        "id": self.stream_id,
+                        "name": self.broadcast_name or "Live Page",
+                        "type": "Page",
+                        "runtime_kind": runtime_kind,
+                        "issued": self.broadcast_started_at,
+                        "groups": self.resolved_group_id,
+                        "sender": self.sender or "Live Page",
+                        "priority": "Normal",
+                        "delivery": "live",
+                    })
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            logger.exception("Unable to record live broadcast %s in broadcast history", self.stream_id)
+            return
+        with self.cleanup_lock:
+            self.broadcast_history_registered = True
+            finished_at = self.broadcast_finished_at
+        if finished_at is not None:
+            self.finish_live_history(finished_at)
+
+    def finish_live_history(self, finished_at):
+        try:
+            conn = get_db_connection()
+            try:
+                with conn.cursor() as cursor:
+                    if self.recording_filename:
+                        ensure_history_column(cursor, "page_recording", "VARCHAR(255) DEFAULT NULL")
+                        cursor.execute(
+                            "UPDATE broadcasts SET delivery=%s, expires=%s, page_recording=%s WHERE id=%s",
+                            ("stopped", finished_at, self.recording_filename, self.stream_id),
+                        )
+                    else:
+                        cursor.execute(
+                            "UPDATE broadcasts SET delivery=%s, expires=%s WHERE id=%s",
+                            ("stopped", finished_at, self.stream_id),
+                        )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            logger.exception("Unable to finalize live broadcast %s in broadcast history", self.stream_id)
+
+    def check_page_time_limit(self):
+        if self.broadcast_type != "Page":
+            return False
+        if (
+            self.page_time_limit > 0
+            and self.page_audio_started_at is not None
+            and time.monotonic() - self.page_audio_started_at >= self.page_time_limit
+        ):
+            self.page_time_limit_reached = True
+            self.skip_post_tones = True
+            self.request_end()
+        return self.page_time_limit_reached
 
     def request_end(self):
         self.end_requested.set()
@@ -468,6 +660,14 @@ class LivePageSession:
     def handle_external_stop_request(self):
         self.skip_post_tones = True
         self.stop()
+
+    def close_live_recording(self, *, discard=False):
+        recorder, self.live_recorder = self.live_recorder, None
+        if recorder is not None:
+            try:
+                self.recording_filename = recorder.close(discard=discard)
+            except (OSError, wave.Error):
+                logger.exception("Unable to close recording for broadcast %s", self.stream_id)
 
     def forward_stream_audio(self, endpoint_data, desktop_data, ignore_pause=False, ignore_stop=False):
         if (self.stop_event.is_set() and not ignore_stop) or self.cleaned_up:
@@ -479,6 +679,15 @@ class LivePageSession:
         if not endpoint_data and not desktop_data:
             return False
         with self.forward_lock:
+            if self.live_recorder is not None and endpoint_data:
+                try:
+                    pcm = endpoint_data if self.endpoint_stream_pcm else b"".join(
+                        map(ULAW_TO_PCM16LE_TABLE.__getitem__, endpoint_data)
+                    )
+                    self.live_recorder.write(pcm)
+                except (OSError, wave.Error):
+                    logger.exception("Unable to write recording for broadcast %s", self.stream_id)
+                    self.close_live_recording(discard=True)
             if self.control_sock is not None and endpoint_data:
                 try:
                     self.control_sock.sendall(endpoint_data)
@@ -500,6 +709,8 @@ class LivePageSession:
                     f"desktop_audio_error stream={self.stream_id} resolved_group={self.resolved_group_id!r} "
                     f"error={exc.__class__.__name__}: {exc}"
                 )
+                self.desktop_stream_sock.close()
+                self.desktop_stream_sock = None
         return True
 
     def forward_payload(self, payload, ignore_pause=False, ignore_stop=False):
@@ -872,6 +1083,9 @@ class LivePageSession:
             self.thread = threading.Thread(target=self.run, daemon=True)
             self.thread.start()
 
+    def outbound_keepalive_payload(self, now, default):
+        return default
+
     def run(self):
         packets = 0
         bytes_sent = 0
@@ -883,7 +1097,7 @@ class LivePageSession:
             except OSError:
                 pass
         try:
-            while not self.stop_event.is_set():
+            while not self.stop_event.is_set() and not self.check_page_time_limit():
                 try:
                     local_sock = self.local_sock
                     if local_sock is None:
@@ -892,14 +1106,17 @@ class LivePageSession:
                         now = time.monotonic()
                         wait = max(0.0, min(0.02, next_keepalive - now))
                         ready, _, _ = select.select([local_sock], [], [], wait)
+                        if self.check_page_time_limit():
+                            break
+                        now = time.monotonic()
+                        if now >= next_keepalive and not self.stop_event.is_set():
+                            outbound = self.outbound_keepalive_payload(now, keepalive_payload)
+                            try:
+                                self.send_rtp(outbound, poll_source=False)
+                            except TypeError:
+                                self.send_rtp(outbound)
+                            next_keepalive = now + 0.02
                         if not ready:
-                            now = time.monotonic()
-                            if now >= next_keepalive:
-                                try:
-                                    self.send_rtp(keepalive_payload, poll_source=False)
-                                except TypeError:
-                                    self.send_rtp(keepalive_payload)
-                                next_keepalive = now + 0.02
                             continue
                     packet, addr = local_sock.recvfrom(4096)
                 except (AttributeError, ValueError):
@@ -951,6 +1168,10 @@ class LivePageSession:
             if self.cleaned_up:
                 return
             self.cleaned_up = True
+            with self.forward_lock:
+                self.close_live_recording()
+            self.broadcast_finished_at = datetime.now()
+            finish_history = self.broadcast_history_registered
         try:
             if self.local_sock is not None:
                 self.local_sock.close()
@@ -987,6 +1208,8 @@ class LivePageSession:
                     f"error={exc.__class__.__name__}: {exc}"
                 )
             self.livepage_record_registered = False
+        if finish_history:
+            self.finish_live_history(self.broadcast_finished_at)
         if self.on_finish is not None:
             try:
                 self.on_finish()
@@ -1004,13 +1227,16 @@ class WebLivePageSession(LivePageSession):
         self.web_audio_lock = threading.Lock()
         self.web_audio_ready = threading.Event()
         self.web_audio_stop = threading.Event()
+        self.web_audio_finished = threading.Event()
         self.web_audio_thread = None
 
     def start(self):
         return
 
     def begin(self, websocket_conn):
-        threading.Thread(target=self.enable_livepage_tracking, daemon=True).start()
+        self.start_livepage_tracking()
+        if not self.pre_tones:
+            self.page_audio_started_at = time.monotonic()
         self.web_audio_thread = threading.Thread(target=self._pace_web_audio, daemon=True)
         self.web_audio_thread.start()
         if not self.pre_tones:
@@ -1021,6 +1247,7 @@ class WebLivePageSession(LivePageSession):
             try:
                 self.play_pre_tones()
                 if not self.end_requested.is_set():
+                    self.page_audio_started_at = time.monotonic()
                     send_ws_json(websocket_conn, {"type": "pretone_done"})
             except Exception as exc:
                 page_debug(
@@ -1030,10 +1257,12 @@ class WebLivePageSession(LivePageSession):
         threading.Thread(target=run_pre_tones, daemon=True).start()
 
     def finish_page(self):
-        self.web_audio_stop.set()
+        self.web_audio_finished.set()
         self.web_audio_ready.set()
         if self.web_audio_thread is not None and self.web_audio_thread.is_alive():
-            self.web_audio_thread.join(timeout=0.25)
+            self.web_audio_thread.join(timeout=LIVE_PAGE_MAX_BUFFER_FRAMES * 0.02 + 0.1)
+        self.web_audio_stop.set()
+        self.web_audio_ready.set()
         with self.web_audio_lock:
             self.web_audio_frames.clear()
             self.web_audio_partial.clear()
@@ -1048,7 +1277,7 @@ class WebLivePageSession(LivePageSession):
 
     def send_payload(self, payload):
         data = bytes(payload or b"")
-        if not data or self.web_audio_stop.is_set():
+        if not data or self.web_audio_finished.is_set() or self.web_audio_stop.is_set():
             return
         frame_size = ENDPOINT_PCM_FRAME_BYTES if self.source_pcm else AUDIO_FRAME_BYTES
         with self.web_audio_lock:
@@ -1067,13 +1296,15 @@ class WebLivePageSession(LivePageSession):
         next_send = None
         while not self.web_audio_stop.is_set():
             self.web_audio_ready.wait(0.1)
-            if self.web_audio_stop.is_set():
+            if self.web_audio_stop.is_set() or self.check_page_time_limit():
                 break
             with self.web_audio_lock:
                 frame = self.web_audio_frames.popleft() if self.web_audio_frames else None
                 if not self.web_audio_frames:
                     self.web_audio_ready.clear()
             if frame is None:
+                if self.web_audio_finished.is_set():
+                    break
                 next_send = None
                 continue
             now = time.monotonic()
@@ -1081,6 +1312,8 @@ class WebLivePageSession(LivePageSession):
                 next_send = now
             wait_for = next_send - now
             if wait_for > 0 and self.web_audio_stop.wait(wait_for):
+                break
+            if self.check_page_time_limit():
                 break
             if self.source_pcm:
                 self.forward_live_pcm_payload(frame)
@@ -1227,7 +1460,7 @@ def handle_websocket_client(conn, addr, request=None):
         except OSError:
             pass
         while True:
-            if session.end_requested.is_set() or session.stop_event.is_set():
+            if session.end_requested.is_set() or session.stop_event.is_set() or session.check_page_time_limit():
                 break
             has_buffered = hasattr(conn, "pending") and conn.pending() > 0
             if not has_buffered:
@@ -1250,6 +1483,8 @@ def handle_websocket_client(conn, addr, request=None):
                 continue
             if opcode == 0x2:
                 session.send_payload(payload)
+        if session.page_time_limit_reached:
+            send_ws_json(conn, {"type": "time_limit"})
     except Exception as exc:
         page_debug(f"websocket_client_error addr={addr} error={exc.__class__.__name__}: {exc}")
     finally:

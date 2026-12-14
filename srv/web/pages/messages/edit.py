@@ -1,15 +1,22 @@
+from srv.broadcast_engagement import form_value
 from srv.web.app import *
+from srv.web.font_support import normalize_message_font
 from srv.web.pages.messages.form_common import (
+    MARKDOWN_ASSETS,
+    long_message_editor_html,
     MESSAGE_FORM_SCRIPT,
     MESSAGE_FORM_STYLE,
     audio_transfer_html,
     message_icon_field_html,
+    message_image_field_html,
+    resolve_message_image_value,
     resolve_message_icon_value,
     message_expiration_field_html,
     message_expiration_from_form,
     message_variable_field_html,
     message_variable_guide_html,
     message_multiline_text,
+    message_font_field_html,
     vendor_specific_editor_html,
     vendor_specific_from_form,
 )
@@ -52,9 +59,13 @@ def handle_request():
             shortmessage = request.form.get("shortmessage", "") if show_visual else str(row.get("shortmessage") or "")
             longmessage = message_multiline_text(request.form.get("longmessage", "")) if show_visual else str(row.get("longmessage") or "")
             has_audio = bool(audio_value)
-            has_text = bool(shortmessage.strip() or longmessage.strip())
+            image = str(row.get("image") or "")
+            if show_visual and "image" in columns:
+                image = resolve_message_image_value(request.form.get("image", image), image)
+                updates["image"] = image
+            has_text = bool(shortmessage.strip() or longmessage.strip() or image)
             if unified and not has_audio and not has_text:
-                raise RuntimeError("Enter a message, add audio, or both.")
+                raise RuntimeError("Enter a message or add audio or an image.")
             if show_visual:
                 if "shortmessage" in columns:
                     updates["shortmessage"] = shortmessage
@@ -67,6 +78,8 @@ def handle_request():
                     updates["color"] = color
                 if "icon" in columns:
                     updates["icon"] = resolve_message_icon_value(request.form.get("icon", ""), row.get("icon", ""))
+            if show_visual and "font" in columns:
+                updates["font"] = normalize_message_font(request.form.get("font", ""))
             if show_audio and "audio" in columns:
                 updates["audio"] = audio_value
             if unified and "type" in columns:
@@ -77,6 +90,8 @@ def handle_request():
                 updates["priority"] = request.form.get("priority", "Normal")
             if "vendor_specific" in columns:
                 updates["vendor_specific"] = vendor_specific_from_form(request.form, row.get("vendor_specific"))
+            if "response_form" in columns:
+                updates["response_form"] = form_value(request.form, row.get("response_form"))
             if updates:
                 execute(
                     f"UPDATE messages SET {', '.join('`'+k+'`=%s' for k in updates)} WHERE messageid=%s",
@@ -120,10 +135,12 @@ def handle_request():
 {message_variable_field_html(
     "longmessage",
     "Long Message",
-    f'<textarea name="longmessage" id="longmessage" class="form-control textarea-long" rows="7" wrap="soft">{h(row.get("longmessage"))}</textarea>',
+    long_message_editor_html(row.get("longmessage")),
     'Enter the long text message. Usually shown on apps, and in a "more details" section. This should contain as much information as a user would need to know about the situation or incident associated with the message.',
 )}
 {message_icon_field_html(row.get("icon") or "")}
+{message_image_field_html(row.get("image") or "")}
+{message_font_field_html(row.get("font") or "")}
                 <div class="form-group">
                     <label class="main-label">Color</label>
                     <p class="help-text">Certain endpoints can show a color-coded message.</p>
@@ -169,6 +186,9 @@ def handle_request():
             </div>
 
             {vendor_specific_html}
+            <section class="ops-response-editor" data-response-editor>
+                <input type="hidden" name="response_form" value="{h(request.form.get('response_form', row.get('response_form')) or '{}')}">
+            </section>
 
             <div style="margin-top: 20px;">
                 <button type="submit" class="btn-primary">Save Message</button>
@@ -177,4 +197,4 @@ def handle_request():
         </form>
     </div>
 {message_variable_guide_html() if (show_visual or show_audio) else ""}"""
-    return legacy_page("Edit Message", ctx, "messages", MESSAGE_FORM_STYLE, content, MESSAGE_FORM_SCRIPT)
+    return legacy_page("Edit Message", ctx, "messages", MESSAGE_FORM_STYLE, content, MESSAGE_FORM_SCRIPT, MARKDOWN_ASSETS)

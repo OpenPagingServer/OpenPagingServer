@@ -1,0 +1,10 @@
+.message-send-actions .btn-send { background:#2E7D32; color:#FFF; border:none; padding:10px 16px; border-radius:6px; font-size:14px; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; transition: all 0.2s ease; box-shadow: 0 1px 2px rgba(0,0,0,0.1); }
+.message-send-actions .btn-send:hover { background:#1B5E20; box-shadow: 0 2px 4px rgba(0,0,0,0.2); }
+.message-send-actions .btn-cancel { background:#757575; color:#FFF; border:none; padding:10px 16px; border-radius:6px; font-size:14px; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; transition: all 0.2s ease; box-shadow: 0 1px 2px rgba(0,0,0,0.1); }
+.message-send-actions .btn-cancel:hover { background:#616161; box-shadow: 0 2px 4px rgba(0,0,0,0.2); }
+@media(prefers-color-scheme:dark){
+    .message-send-actions .btn-send { background:#81C784; color:#000; }
+    .message-send-actions .btn-send:hover { background:#66BB6A; }
+    .message-send-actions .btn-cancel { background:#B0BEC5; color:#000; }
+    .message-send-actions .btn-cancel:hover { background:#90A4AE; }
+}

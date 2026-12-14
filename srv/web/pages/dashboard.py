@@ -1,12 +1,19 @@
 from srv.web.app import *
-from active_broadcast_store import mark_immediate_broadcasts_seen
+from group_features import record_is_immediate
+from srv.broadcast_engagement import activity_for
+from srv.web.pages.broadcast_engagement import actions_html, is_audio_only
 import base64
 import hashlib
 import json
 import mimetypes
 import re
+from srv.web.pages.dashboard_widgets import WIDGET_STYLE, widgets_html
+from urllib.parse import quote
+from broadcasts import render_message_markdown
+from srv.web.pages.messages.form_common import MARKDOWN_STYLESHEET
+from srv.web.font_support import CSS_GENERIC_FONTS, font_css_string, font_face_css, normalize_message_font, system_fonts
 
-PRIORITY_ORDER = {"emergency": 0, "high": 1, "normal": 2, "low": 3}
+LATEST_BROADCAST_COUNT = 3
 ICON_DATA_URI_CACHE = {}
 
 
@@ -44,16 +51,7 @@ def _text_color_for(background):
     return "#1A1A1A" if luminance > 0.6 else "#FFFFFF"
 
 
-def _sort_key(record):
-    priority = str(record.get("priority") or "Normal").strip().lower()
-    rank = PRIORITY_ORDER.get(priority, 2)
-    name = (str(record.get("shortmessage") or "") + str(record.get("longmessage") or "")).strip().lower()
-    if not name:
-        name = str(record.get("name") or "").strip().lower()
-    return (rank, name)
-
-
-def _active_records_for(user_id):
+def _active_records_for(user_id, *, received=False):
     now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     records = []
     for record in list_active_broadcasts(limit=500):
@@ -66,14 +64,19 @@ def _active_records_for(user_id):
             continue
         if not user_in_broadcast(user_id, record):
             continue
-        if (
-            any(token.strip().lower() == "0m" for token in str(record.get("expires_rule") or "").split("|"))
-            and str(user_id) in {str(item) for item in record.get("seen_user_ids") or []}
+        records.append(record)
+    activity = activity_for((record.get("source_broadcast_id") or record["id"] for record in records), user_id)
+    result = []
+    for record in records:
+        state = activity.get(record.get("source_broadcast_id") or record["id"], {})
+        seen = bool(state.get("seen_at")) if state else str(user_id) in {str(item) for item in record.get("seen_user_ids") or []}
+        if not received and (
+            state.get("acknowledged_at") or (seen and (record_is_immediate(record) or is_audio_only(record)))
         ):
             continue
-        records.append(record)
-    records.sort(key=_sort_key)
-    return records
+        result.append(dict(record, recipient_state=state, recipient_controls=str(user_id).isdigit()))
+    return result
+
 
 
 def _has_audio(record):
@@ -97,31 +100,56 @@ def _compact_message_text(value):
     return re.sub(r"\n{3,}", "\n\n", text)
 
 
-def _message_card(record):
+def message_audio_button(behavior):
+    return f"""<button type="button" class="msg-audio-btn" {behavior} data-state="stopped" aria-label="Play audio">
+        <svg class="msg-audio-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+        <svg class="msg-audio-stop" viewBox="0 0 24 24" aria-hidden="true" style="display:none;"><path d="M6 6h12v12H6z"/></svg>
+    </button>"""
+
+
+def _message_card(record, *, image_url=None, audio_preview=None, expand_image=True, received=False):
     color_raw = str(record.get("color") or "").strip()
     color = normalize_color(color_raw) if color_raw else ""
     text_color = _text_color_for(color) if color else ""
     icon_uri = _icon_data_uri(record.get("icon"))
     icon_html = f'<img class="msg-icon" src="{h(icon_uri)}" alt="">' if icon_uri else ""
-    longmessage = _compact_message_text(record.get("longmessage"))
+    longmessage = str(record.get("longmessage") or "")
     shortmessage = _compact_message_text(record.get("shortmessage"))
     name = _compact_message_text(_resolved_name(record))
     body = ""
+    font_name = normalize_message_font(record.get("font"))
+    font_family = font_name if font_name in CSS_GENERIC_FONTS else font_css_string(font_name)
+    font_style = f' style="font-family:{h(font_family)},sans-serif;"' if font_name else ""
     if name:
-        body += f'<div class="msg-name">{h(name)}</div>'
+        body += f'<div class="msg-name"{font_style}>{h(name)}</div>'
     if shortmessage:
-        body += f'<div class="msg-short">{h(shortmessage)}</div>'
-    if longmessage:
-        body += f'<div class="msg-long">{h(longmessage)}</div>'
+        body += f'<div class="msg-short"{font_style}>{h(shortmessage)}</div>'
+    if longmessage.strip():
+        rendered_message = render_message_markdown(longmessage)
+        if low_data_mode_enabled():
+            rendered_message = re.sub(
+                r"<img\b[^>]*>",
+                lambda match: media_preview_html(match.group(), "Show image"),
+                rendered_message,
+            )
+        body += f'<div class="msg-long markdown-body"{font_style}>{rendered_message}</div>'
     broadcast_id = str(record.get("id") or "")
     audio_html = ""
-    if _has_audio(record) and broadcast_id:
-        audio_html = f"""<div class="msg-audio" data-bid="{h(broadcast_id)}">
-            <button type="button" class="msg-audio-btn" onclick="toggleDashAudio(this)" data-state="stopped" aria-label="Play audio">
-                <svg class="msg-audio-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
-                <svg class="msg-audio-stop" viewBox="0 0 24 24" style="display:none;"><path d="M6 6h12v12H6z"/></svg>
-            </button>
-        </div>"""
+    if audio_preview is not None:
+        audio_html = audio_preview
+    elif _has_audio(record) and broadcast_id:
+        audio_html = (
+            f'<div class="msg-audio" data-bid="{h(broadcast_id)}">'
+            + message_audio_button('onclick="toggleDashAudio(this)"')
+            + '</div>'
+        )
+    state = record.get("recipient_state", {})
+    actions = actions_html(record, state, received) if record.get("recipient_controls") else ""
+    seen_attr = ""
+    if record.get("recipient_controls") and not state.get("seen_at"):
+        seen_kind = "audio" if is_audio_only(record) else "visual"
+        if record_is_immediate(record) or seen_kind == "audio":
+            seen_attr = f' data-engage-seen="{seen_kind}"'
     issued = str(record.get("issued") or "").strip()
     expires = str(record.get("expires") or "").strip()
     sender = str(record.get("sender") or "").strip() or "Unknown"
@@ -135,16 +163,35 @@ def _message_card(record):
     meta = ' <span class="msg-dot">&middot;</span> '.join(meta_parts)
     style = f' style="background:{h(color)};color:{h(text_color)};"' if color else ""
     default_cls = " msg-card-default" if not color else ""
+    image_html = ""
+    if record.get("image") and broadcast_id:
+        image_url = image_url or "/dashboard/broadcast-image?bid=" + quote(broadcast_id, safe="")
+        image_html = f'<img class="msg-image" src="{h(image_url)}" alt="Message image" loading="lazy" onerror="this.hidden=true">'
+        if expand_image:
+            image_html = (
+                f'<a class="msg-image-link" href="{h(image_url)}" target="_blank" rel="noopener" '
+                f'aria-label="Expand message image">{image_html}</a>'
+            )
+        image_html = media_preview_html(image_html, "Show image")
     return (
-        f'<div class="msg-card{default_cls}" data-bid="{h(broadcast_id)}"{style}>'
-        f'{icon_html}{body}<div class="msg-footer">{audio_html}<div class="msg-meta">{meta}</div></div></div>'
+        f'<div class="msg-card{default_cls}" data-bid="{h(broadcast_id)}"{style}{seen_attr}>'
+        f'{icon_html}{body}{image_html}<div class="msg-footer"><div class="ops-engage-actions">{audio_html}{actions}</div><div class="msg-meta">{meta}</div></div></div>'
     )
 
 
-def _cards_html(records):
+def _cards_html(records, *, preview=False, image_url=None, audio_preview=None, received=False):
     if not records:
-        return '<p class="no-messages">You have no messages</p>'
-    return "\n".join(_message_card(record) for record in records)
+        return ""
+    fonts = system_fonts()
+    used = {normalize_message_font(record.get("font")) for record in records}
+    faces = []
+    for name in sorted(font for font in used if font in fonts):
+        faces.append(font_face_css(name, fonts[name], preview=preview))
+    style = f'<style>{"".join(faces)}</style>' if faces else ""
+    return style + "\n".join(
+        _message_card(record, image_url=image_url, audio_preview=audio_preview, expand_image=not preview, received=received)
+        for record in records
+    )
 
 
 def _records_digest(records):
@@ -156,13 +203,17 @@ def _records_digest(records):
                 "issued": str(record.get("issued") or ""),
                 "expires": str(record.get("expires") or ""),
                 "delivery": str(record.get("delivery") or ""),
+                "recipient_state": {key: str(value or "") for key, value in record.get("recipient_state", {}).items()},
+                "response_form": record.get("response_form") or "",
                 "name": str(record.get("name") or ""),
                 "shortmessage": str(record.get("shortmessage") or ""),
                 "longmessage": str(record.get("longmessage") or ""),
                 "priority": str(record.get("priority") or ""),
                 "sender": str(record.get("sender") or ""),
                 "color": str(record.get("color") or ""),
+                "font": str(record.get("font") or ""),
                 "icon": str(record.get("icon") or ""),
+                "image": str(record.get("image") or ""),
                 "audio": str(record.get("audio") or ""),
                 "runtime_recording": str(record.get("runtime_recording") or ""),
                 "runtime_kind": str(record.get("runtime_kind") or ""),
@@ -178,13 +229,25 @@ DASHBOARD_STYLE = (
     "box-shadow:0 1px 4px rgba(0,0,0,0.18);}"
     ".msg-card-default{background:#FFFFFF;color:#1A1A1A;}"
     "@media (prefers-color-scheme: dark){.msg-card-default{background:#3A3A3A;color:#F5F5F5;}}"
+    ".msg-image{max-width:100%;height:auto;margin:12px 0 0;display:block;}"
+    ".msg-image[hidden]{display:none;}"
+    "#dash-messages .msg-image-link{display:inline-block;max-width:100%;cursor:zoom-in;}"
+    "#dash-messages .msg-image-link:has(img[hidden]){display:none;}"
+    "#dash-messages .msg-image,#dash-messages .msg-long img{max-width:min(100%,320px);max-height:240px;width:auto;height:auto;object-fit:contain;}"
+    "#dash-messages .msg-long img{cursor:zoom-in;}"
+    ".msg-image-dialog{max-width:calc(100vw - 32px);max-height:calc(100vh - 32px);"
+    "box-sizing:border-box;border:0;border-radius:12px;padding:12px;background:Canvas;color:CanvasText;}"
+    ".msg-image-dialog::backdrop{background:rgba(0,0,0,.75);}"
+    ".msg-image-dialog form{text-align:right;margin-bottom:8px;}"
+    ".msg-image-dialog img{display:block;width:auto;height:auto;max-width:calc(100vw - 56px);max-height:calc(100vh - 110px);object-fit:contain;}"
     ".msg-icon{position:absolute;top:16px;right:16px;width:48px;height:48px;object-fit:contain;}"
-    ".msg-name{font-family:'Roboto',Arial,sans-serif;font-size:0.95em;opacity:0.9;margin-bottom:8px;"
+    ".msg-name{font-family:var(--ops-ui-font, 'Roboto',Arial,sans-serif);font-size:0.95em;opacity:0.9;margin-bottom:8px;"
     "white-space:pre-line;overflow-wrap:anywhere;word-break:break-word;}"
-    ".msg-short{font-family:'Roboto',Arial,sans-serif;font-size:1.55em;line-height:1.3;font-weight:500;"
+    ".msg-short{font-family:var(--ops-ui-font, 'Roboto',Arial,sans-serif);font-size:1.55em;line-height:1.3;font-weight:500;"
     "white-space:pre-line;overflow-wrap:anywhere;word-break:break-word;}"
-    ".msg-long{font-family:'Roboto',Arial,sans-serif;font-size:1em;line-height:1.45;margin-top:6px;opacity:0.95;"
-    "white-space:pre-line;overflow-wrap:anywhere;word-break:break-word;}"
+    ".msg-long{font-family:var(--ops-ui-font, 'Roboto',Arial,sans-serif);font-size:1em;font-weight:400;line-height:1.45;margin-top:6px;opacity:0.95;"
+    "overflow-wrap:anywhere;}"
+    ".msg-long strong{font-weight:700;}"
     ".msg-footer{display:flex;align-items:flex-end;justify-content:space-between;gap:10px;margin-top:12px;}"
     ".msg-audio{position:static;display:flex;align-items:center;justify-content:center;min-width:40px;flex:0 0 auto;order:2;margin-left:auto;}"
     ".msg-audio-btn{width:40px;height:40px;border:none;border-radius:999px;background:transparent;color:inherit;"
@@ -197,6 +260,32 @@ DASHBOARD_STYLE = (
 )
 
 DASHBOARD_SCRIPT = r"""
+document.getElementById("dash-messages").addEventListener("click", function(event) {
+  const attachment = event.target.closest(".msg-image-link");
+  const image = attachment ? attachment.querySelector("img") : event.target.closest(".msg-long img");
+  if (!image || event.defaultPrevented || event.button !== 0 ||
+      event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  const link = image.closest("a");
+  if (link && !link.classList.contains("msg-image-link")) return;
+
+  const dialog = document.createElement("dialog");
+  if (typeof dialog.showModal !== "function") return;
+  event.preventDefault();
+  dialog.className = "msg-image-dialog";
+  dialog.setAttribute("aria-label", "Expanded broadcast image");
+  dialog.innerHTML = '<form method="dialog"><button type="submit" autofocus>Close</button></form>';
+  const fullImage = document.createElement("img");
+  fullImage.src = image.currentSrc || image.src;
+  fullImage.alt = image.alt;
+  dialog.append(fullImage);
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) dialog.close();
+  });
+  dialog.addEventListener("close", () => dialog.remove(), {once: true});
+  document.body.append(dialog);
+  dialog.showModal();
+});
+
 function formatDashTimestamps(root) {
   (root || document).querySelectorAll('.msg-ts[data-ts]').forEach(function(el) {
     var raw = el.getAttribute('data-ts');
@@ -215,12 +304,7 @@ var dashAudio = null;
 var dashAudioButton = null;
 var dashLiveBid = '';
 var dashLivePaused = false;
-var dashLiveQueue = [];
-var dashLivePrimed = false;
-var dashLiveCodec = 'mulaw';
-var dashLiveSampleRate = 8000;
-var dashAudioCtx = null;
-var dashAudioNode = null;
+var dashLiveAudio = window.OpsBroadcastAudio ? new window.OpsBroadcastAudio() : null;
 var dashWs = null;
 var dashWsToken = '';
 var dashWsPingTimer = null;
@@ -228,8 +312,6 @@ var dashBroadcastMeta = {};
 var dashNotificationEnabled = false;
 var dashLastPollAt = 0;
 var dashPollInFlight = false;
-var dashAutoAudioUnlocked = false;
-var dashAutoPlayAttempted = {};
 var dashLiveManuallyPaused = {};
 var DASH_NOTIFY_SEEN_KEY = 'ops-dashboard-notified-v1';
 var dashSeenNotificationBids = {};
@@ -271,103 +353,11 @@ function stopDashRecordingAudio() {
 function stopDashLiveAudio() {
   if (dashLiveBid) dashLiveManuallyPaused[dashLiveBid] = true;
   dashLivePaused = true;
-  dashLiveQueue = [];
-  dashLivePrimed = false;
+  if (dashLiveAudio) dashLiveAudio.stop();
   updateAllDashButtons();
 }
-function ulawByteToFloat(byte) {
-  var u = (~byte) & 0xff;
-  var sign = u & 0x80;
-  var exponent = (u >> 4) & 0x07;
-  var mantissa = u & 0x0f;
-  var sample = ((mantissa << 3) + 0x84) << exponent;
-  sample = sign ? (0x84 - sample) : (sample - 0x84);
-  return Math.max(-1, Math.min(1, sample / 32768));
-}
-function decodeUlawFrame(payload) {
-  var out = new Float32Array(payload.length);
-  for (var i = 0; i < payload.length; i += 1) out[i] = ulawByteToFloat(payload[i]);
-  return out;
-}
-function normalizeLiveCodec(codec) {
-  var token = String(codec || '').trim().toLowerCase();
-  if (token === 'pcm_s16le_48k_stereo' || token === 's16le48' || token === 'pcm') return 'pcm_s16le_48k_stereo';
-  return 'mulaw';
-}
-function decodePcmS16leStereoFrame(payload) {
-  var frames = Math.floor(payload.length / 4);
-  var out = new Float32Array(frames);
-  var view = new DataView(payload.buffer, payload.byteOffset, frames * 4);
-  for (var i = 0; i < frames; i += 1) {
-    var left = view.getInt16(i * 4, true);
-    var right = view.getInt16(i * 4 + 2, true);
-    out[i] = Math.max(-1, Math.min(1, (left + right) / 65536));
-  }
-  return out;
-}
-function decodeLiveFrame(payload) {
-  return dashLiveCodec === 'pcm_s16le_48k_stereo' ? decodePcmS16leStereoFrame(payload) : decodeUlawFrame(payload);
-}
-function setDashLiveFormat(codec, sampleRate) {
-  var normalized = normalizeLiveCodec(codec);
-  var rate = Number(sampleRate) || (normalized === 'pcm_s16le_48k_stereo' ? 48000 : 8000);
-  if (normalized === dashLiveCodec && rate === dashLiveSampleRate) return;
-  dashLiveCodec = normalized;
-  dashLiveSampleRate = rate;
-  dashLiveQueue = [];
-  if (dashAudioNode) {
-    try { dashAudioNode.disconnect(); } catch (_e) {}
-  }
-  if (dashAudioCtx) {
-    try { dashAudioCtx.close(); } catch (_e) {}
-  }
-  dashAudioCtx = null;
-  dashAudioNode = null;
-}
-function ensureLiveAudioContext() {
-  if (dashAudioCtx || !window.AudioContext) return;
-  try {
-    dashAudioCtx = new AudioContext({sampleRate: dashLiveSampleRate});
-    var callbackSamples = dashLiveSampleRate <= 8000 ? 256 : 1024;
-    dashAudioNode = dashAudioCtx.createScriptProcessor(callbackSamples, 0, 1);
-    dashAudioNode.onaudioprocess = function(event) {
-      var output = event.outputBuffer.getChannelData(0);
-      output.fill(0);
-      if (!dashLiveBid || dashLivePaused) return;
-      if (!dashLivePrimed) {
-        if (dashLiveQueue.length < 3) return;
-        dashLivePrimed = true;
-      }
-      var offset = 0;
-      while (offset < output.length && dashLiveQueue.length > 0) {
-        var frame = dashLiveQueue[0];
-        var take = Math.min(frame.length, output.length - offset);
-        for (var i = 0; i < take; i += 1) output[offset + i] = frame[i];
-        offset += take;
-        if (take >= frame.length) {
-          dashLiveQueue.shift();
-        } else {
-          dashLiveQueue[0] = frame.slice(take);
-        }
-      }
-      if (!dashLiveQueue.length) dashLivePrimed = false;
-    };
-    dashAudioNode.connect(dashAudioCtx.destination);
-  } catch (_e) {
-    dashAudioCtx = null;
-    dashAudioNode = null;
-  }
-}
-function tryUnlockAudio(reason) {
-  ensureLiveAudioContext();
-  if (!dashAudioCtx) return;
-  if (dashAudioCtx.state === 'running') {
-    dashAutoAudioUnlocked = true;
-    return;
-  }
-  dashAudioCtx.resume().then(function() {
-    dashAutoAudioUnlocked = true;
-  }).catch(function() {});
+function tryUnlockAudio() {
+  if (dashLiveAudio) dashLiveAudio.unlock();
 }
 function installAudioUnlockHooks() {
   ['click', 'keydown', 'touchstart', 'pointerdown'].forEach(function(name) {
@@ -376,16 +366,6 @@ function installAudioUnlockHooks() {
   document.addEventListener('visibilitychange', function() {
     if (document.visibilityState === 'visible') tryUnlockAudio('visible');
   });
-}
-function queueLiveFrame(bid, payload) {
-  if (!bid) return;
-  if (!dashLiveBid && !dashLivePaused) dashLiveBid = bid;
-  if (dashLiveBid !== bid || dashLivePaused) return;
-  ensureLiveAudioContext();
-  if (!dashAudioCtx) return;
-  if (dashAudioCtx.state === 'suspended') dashAudioCtx.resume().catch(function(){});
-  dashLiveQueue.push(decodeLiveFrame(payload));
-  if (dashLiveQueue.length > 12) dashLiveQueue.splice(0, dashLiveQueue.length - 5);
 }
 function isDesktopBridge() {
   return !!(window.__OPS_DESKTOP_CLIENT__ || window.pywebview);
@@ -419,7 +399,7 @@ function playDashboardRecording(button, bid) {
   if (dashAudio) stopDashRecordingAudio();
   dashAudio = new Audio('/dashboard/broadcast-audio?bid=' + encodeURIComponent(bid));
   dashAudioButton = button;
-  dashAudio.addEventListener('ended', function() { setDashButton(button, false); dashAudio = null; dashAudioButton = null; });
+  dashAudio.addEventListener('ended', function() { window.opsBroadcastEngagement?.audioFinished(bid); setDashButton(button, false); dashAudio = null; dashAudioButton = null; });
   dashAudio.addEventListener('error', function() { setDashButton(button, false); dashAudio = null; dashAudioButton = null; });
   dashAudio.play().then(function() {
     setDashButton(button, true);
@@ -437,6 +417,7 @@ function toggleBrowserDashAudio(button, bid) {
       setDashButton(button, false);
       return;
     }
+    if (dashLiveBid !== bid && dashLiveAudio) dashLiveAudio.stop();
     dashLiveBid = bid;
     dashLiveManuallyPaused[bid] = false;
     dashLivePaused = false;
@@ -479,7 +460,7 @@ function scheduleDashboardPoll() {
 function pollDashboard() {
   if (dashPollInFlight) return;
   dashPollInFlight = true;
-  var url = '/dashboard?poll=1&hash=' + encodeURIComponent(String(dashHash || ''));
+  var url = window.__DASH_POLL_PATH__ + '?poll=1&hash=' + encodeURIComponent(String(dashHash || ''));
   fetch(url, {credentials: 'same-origin'})
     .then(function(resp) { return resp.json(); })
     .then(function(data) {
@@ -530,83 +511,49 @@ function parseWsBinary(packet) {
   }
   return { type: packetType, bid: bid.trim(), payload: packet.slice(33) };
 }
-function maybeAutoPlayIncoming(payload) {
-  if (!payload || !payload.has_audio) return;
-  var bid = String(payload.broadcast_id || '').trim();
-  if (!bid || dashAutoPlayAttempted[bid]) return;
-  dashAutoPlayAttempted[bid] = true;
-  if (isDesktopBridge()) return;
-  if (!isLiveAudioMode(payload.audio_mode)) return;
-  setDashLiveFormat(payload.audio_codec, payload.audio_sample_rate);
-  tryUnlockAudio('incoming');
-  if (dashBroadcastMeta[bid] && dashBroadcastMeta[bid].live) {
-    dashLiveBid = bid;
-    dashLivePaused = false;
-    updateAllDashButtons();
+function startDashLive(bid, codec) {
+  var meta = dashBroadcastMeta[bid] || (dashBroadcastMeta[bid] = {});
+  meta.live = true;
+  meta.codec = codec;
+  if (dashLiveManuallyPaused[bid]) return;
+  if (dashLiveBid && dashLiveBid !== bid && dashLiveAudio) dashLiveAudio.stop();
+  dashLiveBid = bid;
+  dashLivePaused = false;
+  tryUnlockAudio();
+  updateAllDashButtons();
+}
+function finishDashLive(bid) {
+  if (dashBroadcastMeta[bid]?.live) window.opsBroadcastEngagement?.audioFinished(bid);
+  if (dashBroadcastMeta[bid]) dashBroadcastMeta[bid].live = false;
+  delete dashLiveManuallyPaused[bid];
+  if (dashLiveBid === bid) {
+    dashLiveBid = '';
+    dashLivePaused = true;
   }
+  updateAllDashButtons();
 }
 function onBroadcastMeta(payload) {
   var bid = String(payload.broadcast_id || '').trim();
   if (!bid) return;
-  dashBroadcastMeta[bid] = dashBroadcastMeta[bid] || {};
-  dashBroadcastMeta[bid].live = isLiveAudioMode(payload.audio_mode);
   notifyBroadcast(payload);
   scheduleDashboardPoll();
-  maybeAutoPlayIncoming(payload);
+  if (!payload.late && payload.has_audio && isLiveAudioMode(payload.audio_mode)) {
+    startDashLive(bid, payload.audio_codec);
+  }
 }
 function onRtpStreamControl(message) {
-  if (!message) return;
   var bid = String(message.broadcast_id || '').trim();
   if (!bid) return;
-  var command = String(message.command || '').trim().toLowerCase();
-  dashBroadcastMeta[bid] = dashBroadcastMeta[bid] || {};
-  if (command === 'start') {
-    dashBroadcastMeta[bid].live = true;
-    setDashLiveFormat(message.audio_codec, message.audio_sample_rate);
-    if (!dashLiveBid || dashLiveBid === bid) {
-      dashLiveBid = bid;
-      dashLivePaused = false;
-      dashLivePrimed = false;
-    }
-    tryUnlockAudio('rtp-start');
-    updateAllDashButtons();
-    return;
-  }
-  if (command === 'end') {
-    dashBroadcastMeta[bid].live = false;
-    delete dashLiveManuallyPaused[bid];
-    if (dashLiveBid === bid) {
-      dashLiveQueue = [];
-      dashLivePrimed = false;
-      dashLivePaused = true;
-    }
-    updateAllDashButtons();
-  }
+  if (message.command === 'start') startDashLive(bid, message.audio_codec);
+  if (message.command === 'end') finishDashLive(bid);
 }
 function onBroadcastFrame(decoded) {
   if (!decoded || !decoded.bid) return;
-  if (!dashBroadcastMeta[decoded.bid]) dashBroadcastMeta[decoded.bid] = {};
-  if (decoded.type === 'A') {
-    dashBroadcastMeta[decoded.bid].live = true;
-    if (!dashLiveBid) {
-      dashLiveBid = decoded.bid;
-      dashLivePaused = false;
-    } else if (dashLiveBid === decoded.bid && dashLivePaused && !dashLiveManuallyPaused[decoded.bid]) {
-      dashLivePaused = false;
-    }
-    queueLiveFrame(decoded.bid, decoded.payload || new Uint8Array(0));
-    updateAllDashButtons();
-    return;
+  if (decoded.type === 'A' && dashLiveBid === decoded.bid && !dashLivePaused && dashLiveAudio) {
+    dashLiveAudio.push(decoded.payload, dashBroadcastMeta[decoded.bid].codec);
   }
   if (decoded.type === 'E') {
-    dashBroadcastMeta[decoded.bid].live = false;
-    delete dashLiveManuallyPaused[decoded.bid];
-    if (dashLiveBid === decoded.bid) {
-      dashLiveQueue = [];
-      dashLivePrimed = false;
-      dashLivePaused = true;
-    }
-    updateAllDashButtons();
+    finishDashLive(decoded.bid);
     scheduleDashboardPoll();
   }
 }
@@ -625,7 +572,7 @@ function connectDashboardWebSocket() {
       if (!info || !info.token || !info.websocket_path) return;
       dashWsToken = String(info.token);
       var proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-      var url = proto + window.location.host + info.websocket_path + '?token=' + encodeURIComponent(dashWsToken) + '&source=web';
+      var url = proto + window.location.host + info.websocket_path + '?token=' + encodeURIComponent(dashWsToken) + '&source=web&audio_codec=pcm_s16le_48k_stereo';
       dashWs = new WebSocket(url);
       dashWs.binaryType = 'arraybuffer';
       dashWs.onopen = function() {
@@ -655,6 +602,11 @@ function connectDashboardWebSocket() {
           clearInterval(dashWsPingTimer);
           dashWsPingTimer = null;
         }
+        dashWs = null;
+        Object.keys(dashBroadcastMeta).forEach(function(bid) { dashBroadcastMeta[bid].live = false; });
+        dashLiveBid = '';
+        dashLivePaused = true;
+        updateAllDashButtons();
         setTimeout(connectDashboardWebSocket, 1500);
       };
       dashWs.onerror = function() {};
@@ -696,30 +648,46 @@ def handle_request():
             return guarded
         ctx = legacy_user_context(guarded)
         user_id = guarded.get("id")
-        heading = f'Hey there, <span id="extension-name">{h(ctx.get("username") or "User")}</span>'
     else:
         if not guest_receiver_enabled():
             return redirect("/login")
         ctx = legacy_guest_context()
         user_id = GUEST_MEMBER_TOKEN
-        heading = "Welcome"
-    records = _active_records_for(user_id)
-    digest = _records_digest(records)
-    cards = (developer_mode_banner() if records else "") + _cards_html(records)
-    mark_immediate_broadcasts_seen(
-        [record.get("id") for record in records],
-        user_id,
-    )
+    cards, digest = broadcast_cards(user_id, limit=LATEST_BROADCAST_COUNT)
     if request.args.get("poll") == "1":
-        if str(request.args.get("hash") or "").strip() == digest:
-            return jsonify(hash=digest)
-        return jsonify(hash=digest, html=cards)
-    content = f'<h1>{heading}</h1>\n<div id="dash-messages">{cards}</div>'
+        return broadcast_cards_response(cards, digest)
+    edit_button, widgets = widgets_html(user)
+    name = ctx.get("username") or ("User" if user else "Guest")
+    content = f"""{edit_button}<div class="ops-dash-heading"><h4>Received broadcasts</h4>
+    <a href="/broadcasts/" aria-label="View received broadcasts"><i class="fa-solid fa-arrow-right" aria-hidden="true"></i></a></div>
+    <section id="dash-messages" aria-label="Received broadcasts">{cards}</section>{widgets}
+    <div class="dash-empty"><h1>Hey there, {h(name)}</h1><p>You're all caught up!</p></div>"""
+    return legacy_page(
+        "Dashboard", ctx, "dashboard", DASHBOARD_STYLE + WIDGET_STYLE, content,
+        broadcast_cards_script(digest, "/dashboard"), MARKDOWN_STYLESHEET,
+    )
+
+
+def broadcast_cards(user_id, limit=None, *, empty_html="", received=False):
+    records = _active_records_for(user_id, received=received)[:limit]
+    cards = developer_mode_banner() + _cards_html(records, received=received) if records else empty_html
+    return cards, _records_digest(records)
+
+
+def broadcast_cards_response(cards, digest):
+    if str(request.args.get("hash") or "").strip() == digest:
+        return jsonify(hash=digest)
+    return jsonify(hash=digest, html=cards)
+
+
+def broadcast_cards_script(digest, poll_path):
     desktop_mode = (
         str(request.args.get("desktop_client") or "").strip().lower() in {"1", "true", "yes", "on"}
         or bool(session.get("desktop_client"))
     )
-    script = ("window.__OPS_DESKTOP_CLIENT__ = true;" if desktop_mode else "") + f'window.__DASH_HASH__ = "{digest}";' + DASHBOARD_SCRIPT
+    script = ("window.__OPS_DESKTOP_CLIENT__ = true;" if desktop_mode else "")
+    script += f'window.__DASH_HASH__ = "{digest}";'
+    script += f"window.__DASH_POLL_PATH__ = {json.dumps(poll_path)};" + DASHBOARD_SCRIPT
     if developer_mode_enabled():
         script = f"window.alert({json.dumps(DASHBOARD_WARNING)});" + script
-    return legacy_page("Dashboard", ctx, "dashboard", DASHBOARD_STYLE, content, script)
+    return script

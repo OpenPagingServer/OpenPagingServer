@@ -1,5 +1,6 @@
 from srv.web.app import *
 from srv.web.pages.admin.settings.common import settings_page
+from srv.web.pages.settings_controls import SETTINGS_DIALOG_STYLE
 
 
 def handle_request():
@@ -36,15 +37,10 @@ def handle_request():
     body = f"""
     <div id="general" class="tab-content active">
         <style>
+        {SETTINGS_DIALOG_STYLE}
         .general-toggle-actions {{ display:inline-flex; align-items:center; gap:10px; flex-wrap:nowrap; margin-left:12px; }}
         .mg-modal-backdrop, .mg-nested-backdrop {{ display:none; position:fixed; inset:0; background:rgba(0,0,0,0.55); z-index:2200; align-items:center; justify-content:center; padding:20px; box-sizing:border-box; }}
         .mg-modal-backdrop.active, .mg-nested-backdrop.active {{ display:flex; }}
-        .mg-modal {{ width:min(680px, 100%); background:#FFF; border-radius:18px; box-shadow:0 24px 60px rgba(0,0,0,0.25); }}
-        .mg-modal.small {{ width:min(520px, 100%); }}
-        .mg-modal-header {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:22px 22px 0 22px; }}
-        .mg-modal-header h3 {{ margin:0; font-weight:500; color:var(--ops-accent); }}
-        .mg-modal-body {{ padding:18px 22px 22px 22px; }}
-        .mg-modal-actions {{ display:flex; justify-content:flex-end; gap:10px; padding:0 22px 22px 22px; flex-wrap:wrap; }}
         .mg-icon-button {{ border:none; background:transparent; width:36px; height:36px; border-radius:50%; cursor:pointer; color:#5F6368; font-size:1.35em; }}
         .mg-icon-button:hover {{ background:#F1F3F4; }}
         .mg-flash {{ margin:0 0 14px 0; padding:12px 14px; border-radius:10px; border:1px solid; }}
@@ -65,27 +61,19 @@ def handle_request():
         .mg-field label {{ display:block; margin-bottom:6px; color:#555; font-weight:500; }}
         .mg-field input {{ width:100%; padding:12px; border-radius:8px; border:1px solid #CCC; font-family:inherit; font-size:14px; box-sizing:border-box; background:#FFF; }}
         .mg-field-note {{ color:#666; font-size:0.9em; line-height:1.4; }}
-        .mg-text-button, .mg-filled-button {{ border:none; border-radius:999px; padding:10px 16px; font-size:14px; cursor:pointer; }}
-        .mg-text-button {{ background:#E8EEF5; color:#202124; }}
         .mg-text-button.danger {{ background:#FDECEC; color:#B71C1C; }}
-        .mg-filled-button {{ background:var(--ops-accent); color:#FFF; }}
         .mg-fab {{ width:40px; height:40px; border:none; border-radius:50%; background:var(--ops-accent); color:#FFF; font-size:1.4em; line-height:1; cursor:pointer; }}
         @media (max-width:767px) {{
             .general-toggle-actions {{ margin-left:0; }}
-            .mg-modal-header {{ padding:18px 18px 0 18px; }}
-            .mg-modal-body {{ padding:16px 18px 18px 18px; }}
-            .mg-modal-actions {{ padding:0 18px 18px 18px; }}
         }}
         @media(prefers-color-scheme:dark) {{
-            .mg-modal, .mg-peer-item {{ background:#1E1E1E; }}
-            .mg-modal-header h3 {{ color:var(--ops-accent); }}
+            .mg-peer-item {{ background:#1E1E1E; }}
             .mg-icon-button {{ color:#BBB; }}
             .mg-icon-button:hover {{ background:#333; }}
             .mg-section-label, .mg-peer-meta, .mg-peer-key-label, .mg-field label, .mg-field-note, .mg-empty-state {{ color:#BBB; }}
             .mg-peer-name, .mg-public-key, .mg-peer-key {{ color:#EDEDED; }}
             .mg-public-key, .mg-peer-key, .mg-field input {{ background:#121212; border-color:#444; color:#E0E0E0; }}
             .mg-peer-item, .mg-empty-state {{ border-color:#333; background:#171A1F; }}
-            .mg-text-button {{ background:#333; color:#E0E0E0; }}
             .mg-text-button.danger {{ background:#4C1D1D; color:#FCA5A5; }}
             .mg-filled-button, .mg-fab {{ background:var(--ops-accent); color:#FFF; }}
         }}

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import http.client
 import ipaddress
 import os
 import re
@@ -10,6 +11,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
+from functools import cache
+from pathlib import Path
 
 from active_broadcast_store import (
     expire_active_broadcasts_any_message,
@@ -60,6 +63,228 @@ def is_audio_type(value):
 
 def is_text_type(value):
     return legacy_type(value) in ("text", "text+audio", "liveaudio+text")
+
+
+@cache
+def _message_markdown_parser():
+    from markdown_it import MarkdownIt
+
+    return MarkdownIt("commonmark", {"html": False, "breaks": True})
+
+
+def message_markdown_tokens(value):
+    return _message_markdown_parser().parse(str(value or ""))
+
+
+def render_message_markdown(value):
+    return _message_markdown_parser().render(str(value or ""))
+
+
+def _inline_text(node):
+    if node.type in {"softbreak", "hardbreak"}:
+        return "\n"
+    if node.children:
+        return "".join(_inline_text(child) for child in node.children)
+    return node.content
+
+
+def _block_text(node):
+    if node.type in {"paragraph", "heading"}:
+        return "".join(_inline_text(child) for child in node.children)
+    if node.type in {"fence", "code_block"}:
+        return node.content.removesuffix("\n")
+    if node.type in {"bullet_list", "ordered_list"}:
+        start = int(node.attrs.get("start", 1))
+        items = []
+        for index, item in enumerate(node.children):
+            marker = f"{start + index}. " if node.type == "ordered_list" else "- "
+            content = _block_text(item)
+            indent = "\n" + " " * len(marker)
+            items.append((marker + content.replace("\n", indent)).rstrip())
+        return "\n".join(items)
+    separator = "\n" if node.type == "list_item" else "\n\n"
+    return separator.join(filter(None, map(_block_text, node.children)))
+
+
+def filter_message_markdown(value):
+    from markdown_it.tree import SyntaxTreeNode
+
+    return _block_text(SyntaxTreeNode(message_markdown_tokens(value)))
+
+
+MESSAGE_IMAGE_WIDTH = 1920
+MESSAGE_IMAGE_HEIGHT = 1080
+MAX_IMAGE_BYTES = 16 * 1024 * 1024
+IMAGE_MIME_TYPES = {"PNG": "image/png", "JPG": "image/jpeg", "BMP": "image/bmp"}
+
+
+def _png_image_metadata(data):
+    if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    width = int.from_bytes(data[16:20], "big")
+    height = int.from_bytes(data[20:24], "big")
+    color_type = data[25]
+    transparent = color_type in {4, 6}
+    offset = 8
+    while offset + 8 <= len(data):
+        chunk_length = int.from_bytes(data[offset:offset + 4], "big")
+        chunk_type = data[offset + 4:offset + 8]
+        chunk_end = offset + 8 + chunk_length
+        if chunk_end + 4 > len(data):
+            break
+        if chunk_type == b"tRNS":
+            transparent = True
+        if chunk_type == b"IDAT":
+            break
+        offset = chunk_end + 4
+    return {"width": width, "height": height, "transparent": transparent, "format": "PNG"}
+
+
+def _jpeg_image_metadata(data):
+    if len(data) < 4 or not data.startswith(b"\xff\xd8"):
+        return None
+    offset = 2
+    sof_markers = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+    while offset + 3 < len(data):
+        while offset < len(data) and data[offset] != 0xFF:
+            offset += 1
+        while offset < len(data) and data[offset] == 0xFF:
+            offset += 1
+        if offset >= len(data):
+            break
+        marker = data[offset]
+        offset += 1
+        if marker in {0xD8, 0xD9}:
+            continue
+        if offset + 2 > len(data):
+            break
+        segment_length = int.from_bytes(data[offset:offset + 2], "big")
+        if segment_length < 2 or offset + segment_length > len(data):
+            break
+        if marker in sof_markers and segment_length >= 7:
+            height = int.from_bytes(data[offset + 3:offset + 5], "big")
+            width = int.from_bytes(data[offset + 5:offset + 7], "big")
+            return {"width": width, "height": height, "transparent": False, "format": "JPG"}
+        offset += segment_length
+    return None
+
+
+def _bmp_image_metadata(data):
+    if len(data) < 26 or not data.startswith(b"BM"):
+        return None
+    dib_header_size = int.from_bytes(data[14:18], "little")
+    if dib_header_size == 12 and len(data) >= 26:
+        width = int.from_bytes(data[18:20], "little")
+        height = int.from_bytes(data[20:22], "little")
+    elif dib_header_size >= 40 and len(data) >= 26:
+        width = abs(int.from_bytes(data[18:22], "little", signed=True))
+        height = abs(int.from_bytes(data[22:26], "little", signed=True))
+    else:
+        return None
+    return {"width": width, "height": height, "transparent": False, "format": "BMP"}
+
+
+def raster_image_metadata(data):
+    for parser in (_png_image_metadata, _jpeg_image_metadata, _bmp_image_metadata):
+        metadata = parser(data)
+        if metadata:
+            return metadata
+    return None
+
+
+def message_image_metadata(data):
+    metadata = raster_image_metadata(data)
+    if (metadata and 0 < metadata["width"] <= MESSAGE_IMAGE_WIDTH
+            and 0 < metadata["height"] <= MESSAGE_IMAGE_HEIGHT):
+        return metadata
+    return None
+
+
+def image_web_url(value):
+    if not value or any(char.isspace() or ord(char) < 32 for char in value):
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return ""
+    if (parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username
+            and parsed.password is None and port != 0 and "\\" not in value):
+        return value
+    return ""
+
+
+def message_image_file(value, resolve_asset):
+    """Resolve an asset name or an absolute path supplied by an input module."""
+    if not value or value.startswith(("//", "\\\\")) or image_web_url(value):
+        return None
+    path = Path(value)
+    if not path.is_absolute():
+        if path.name != value or any(char in value for char in "/\\:"):
+            return None
+        path = resolve_asset(value)
+    return path if path and path.is_file() else None
+
+
+def read_message_image(value, resolve_asset):
+    if not value:
+        return None
+    try:
+        url = image_web_url(value)
+        if url:
+            data = _download_image(url)
+        else:
+            path = message_image_file(value, resolve_asset)
+            if path is None:
+                return None
+            with path.open("rb") as stream:
+                data = stream.read(MAX_IMAGE_BYTES + 1)
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    if len(data) > MAX_IMAGE_BYTES:
+        return None
+    metadata = message_image_metadata(data)
+    if metadata:
+        return data, IMAGE_MIME_TYPES[metadata["format"]]
+    return None
+
+
+def _download_image(url):
+    for _ in range(4):
+        if not image_web_url(url):
+            break
+        parsed = urllib.parse.urlsplit(url)
+        use_tls = parsed.scheme == "https"
+        port = parsed.port or (443 if use_tls else 80)
+        addresses = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+        public_addresses = [
+            entry[4][0] for entry in addresses
+            if ipaddress.ip_address(entry[4][0]).is_global
+            and not ipaddress.ip_address(entry[4][0]).is_multicast
+        ]
+        if not public_addresses:
+            break
+
+        connection_type = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
+        connection = connection_type(parsed.hostname, port, timeout=5)
+        connection._create_connection = lambda _address, timeout, source_address: socket.create_connection(
+            (public_addresses[0], port), timeout, source_address
+        )
+        try:
+            target = parsed.path or "/"
+            if parsed.query:
+                target += "?" + parsed.query
+            connection.request("GET", target, headers={"Accept": "image/*"})
+            response = connection.getresponse()
+            if response.status == 200:
+                return response.read(MAX_IMAGE_BYTES + 1)
+            location = response.getheader("Location")
+            if response.status not in {301, 302, 303, 307, 308} or not location:
+                break
+            url = urllib.parse.urljoin(url, location)
+        finally:
+            connection.close()
+    return b""
 
 
 MODULE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -875,6 +1100,8 @@ def fetch_template(cursor, message_id):
         "audio",
         "priority",
         "vendor_specific",
+        "response_form",
+        "font",
     ]
     selected = [column for column in wanted if column in columns]
     cursor.execute(
@@ -889,7 +1116,7 @@ def fetch_template(cursor, message_id):
     return dict(zip(selected, row))
 
 
-def insert_broadcast_record(cursor, values):
+def insert_broadcast_history(cursor, values):
     values["shortmessage"] = developer_short_message(values.get("shortmessage", ""))
     columns = table_columns(cursor, "broadcasts")
     insert_columns = [column for column in values if column in columns]
@@ -899,6 +1126,10 @@ def insert_broadcast_record(cursor, values):
         f"INSERT INTO broadcasts ({column_sql}) VALUES ({placeholders})",
         tuple(values[column] for column in insert_columns),
     )
+
+
+def insert_broadcast_record(cursor, values):
+    insert_broadcast_history(cursor, values)
     put_active_broadcast(values)
     return values["id"], values.get("expires_rule")
 
@@ -914,6 +1145,9 @@ def create_broadcast_record(values, groups=None, sender=None):
         "icon": values.get("icon") or "",
         "color": values.get("color") or "",
         "vendor_specific": values.get("vendor_specific") or "",
+        "response_form": values.get("response_form"),
+        "sender_user_id": values.get("sender_user_id"),
+        "font": values.get("font") or "",
         "template_id": values.get("template_id"),
         "expires_rule": values.get("expires_rule") or expires_rule,
         "type": runtime_type(values.get("type")),
@@ -931,6 +1165,10 @@ def create_broadcast_record(values, groups=None, sender=None):
 def create_custom_broadcast(cursor, values, groups=None, sender=None):
     record = create_broadcast_record(values, groups=groups, sender=sender)
     expand_broadcast_record_variables(cursor, record, source_values=values)
+    return insert_prepared_broadcast(cursor, record)
+
+
+def insert_prepared_broadcast(cursor, record):
     excluded_targets, monitor_children = build_monitor_message_child_records(cursor, record)
     if excluded_targets:
         record["exclude_targets"] = list(excluded_targets)
@@ -940,7 +1178,7 @@ def create_custom_broadcast(cursor, values, groups=None, sender=None):
     return broadcast_id, expires_rule
 
 
-def create_broadcast_from_template(cursor, template, groups, sender="", overrides=None):
+def template_broadcast_values(template, overrides=None):
     values = {
         "name": template.get("name") or "",
         "shortmessage": template.get("shortmessage") or "",
@@ -948,6 +1186,8 @@ def create_broadcast_from_template(cursor, template, groups, sender="", override
         "icon": template.get("icon") or "",
         "color": template.get("color") or "",
         "vendor_specific": template.get("vendor_specific") or "",
+        "response_form": template.get("response_form"),
+        "font": template.get("font") or "",
         "template_id": template.get("messageid"),
         "type": template.get("type"),
         "expires": template.get("expires"),
@@ -958,6 +1198,11 @@ def create_broadcast_from_template(cursor, template, groups, sender="", override
     for key, value in (overrides or {}).items():
         if key in values and value not in (None, ""):
             values[key] = value
+    return values
+
+
+def create_broadcast_from_template(cursor, template, groups, sender="", overrides=None):
+    values = template_broadcast_values(template, overrides)
     return create_custom_broadcast(cursor, values, groups=groups, sender=sender)
 
 

@@ -5,7 +5,7 @@ OOBE_STAGES = {"welcome", "account", "time", "modules", "codec", "analytics", "c
 INTERNAL_STREAMING_CODEC_PCMU = "pcmu_8k_mono"
 
 OOBE_STYLE = r"""
-body,html{margin:0;padding:0;min-height:100%;font-family:Tahoma,sans-serif;background:#e3f2fd;color:#202124}
+body,html{margin:0;padding:0;min-height:100%;font-family:var(--ops-ui-font, Tahoma,sans-serif);background:#e3f2fd;color:#202124}
 .page{min-height:100vh;box-sizing:border-box;padding:28px;display:grid;grid-template-rows:auto 1fr;gap:28px}
 .logo{width:280px;height:72px;display:flex;align-items:center}.logo img{max-width:100%;max-height:100%;object-fit:contain}.logo-dark{display:none}
 .wrap{display:flex;align-items:center;justify-content:center}.card{background:#fff;border-radius:6px;box-shadow:0 4px 6px rgba(0,0,0,.1),0 1px 3px rgba(0,0,0,.08);padding:30px;max-width:560px;width:100%;box-sizing:border-box}

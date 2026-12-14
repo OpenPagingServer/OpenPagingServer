@@ -23,6 +23,7 @@ import threading
 import time
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import wave
@@ -64,8 +65,12 @@ from group_features import (
     regular_group_targets,
 )
 from srv import developer_log_message, developer_mode_enabled, developer_short_message
-from tts import available_tts_voices, decode_tts_token, encode_tts_token, iter_tts_ffmpeg_chunks, split_audio_entries
+from srv.bell_feature import read_bells_enabled
+from sip import wakeup
+from broadcasts import filter_message_markdown
+from tts import available_tts_voices, decode_tts_token, encode_tts_token, iter_tts_ffmpeg_chunks, silence_duration, split_audio_entries
 from multicastgatewayd import encode_local_source_packet
+from sip import transparent
 
 INTERNAL_STREAMING_CODEC_SETTING = "internal_streaming_codec"
 INTERNAL_STREAMING_CODEC_PCM = "pcm_s16le_48k_stereo"
@@ -1137,7 +1142,7 @@ HTTP_REQUEST_DESCRIPTION = "Send messages via HTTP requests"
 HTTP_REQUEST_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD")
 HTTP_REQUEST_AUTH_TYPES = {"none", "basic", "digest", "apikey"}
 HTTP_REQUEST_DEFAULT_TIMEOUT = 30
-HTTP_REQUEST_VARIABLE_RE = re.compile(r"\$\{(shortmessage|longmessage|color)(?::([^}]+))?\}", re.IGNORECASE)
+HTTP_REQUEST_VARIABLE_RE = re.compile(r"\$\{(shortmessage|longmessage|color|fontname)(?::([^}]+))?\}", re.IGNORECASE)
 HTTP_REQUEST_MESSAGE_VARIABLE_RE = re.compile(r"\$\{vs:([^{}]*)\}", re.IGNORECASE)
 SERVICE_MONITOR_MODULE = "servicemonitor"
 SERVICE_MONITOR_TABLE = "endpoints-input-servicemonitor"
@@ -3466,9 +3471,6 @@ def sound_card_alsa_outputs(probe=False):
             "token": sound_card_device_token(stable_id),
             "name": card["card_name"] or f"ALSA card {card_index}",
             "device_id": stable_id,
-            # Use ALSA's card-level route rather than exposing hardware DAC
-            # engines as separate endpoints. This is especially important for
-            # VMware ES1371, where DAC1 and DAC2/ADC feed one virtual output.
             "alsa_device": f"sysdefault:CARD={card_key}",
             "alsa_card": card_index,
             "backend": "alsa",
@@ -3677,15 +3679,15 @@ def sound_card_resolve_device(token, name="", probe=False):
     for device in devices:
         if wanted_token and device["token"] == wanted_token:
             return device
-    # Device identifiers can change after a driver update. The saved display
-    # name is a safe fallback and keeps an existing endpoint usable.
     matches = [device for device in devices if wanted_name and device["name"] == wanted_name]
     return matches[0] if len(matches) == 1 else None
 
 
-def sound_card_rows_for_targets(targets):
+def sound_card_rows_for_targets(targets, *, exact=False):
     rows = [row for row in sound_card_rows() if str(row.get("direction") or "output").lower() == "output"]
     selected = {str(value or "").strip().lower() for value in targets or []}
+    if exact:
+        return [row for row in rows if f"output-{row['id']}" in selected]
     if not selected or selected & {"0", "all"}:
         return rows
     return [
@@ -3736,7 +3738,6 @@ def get_sound_card_endpoint_status():
             "name": str(row.get("device_name") or f"Sound card {row.get('id')}"),
             "address": "",
             "model": "Local audio input (Sound card)" if direction == "input" else "Local audio output (Sound card)",
-            # Deliberately hidden on the endpoint list. The edit form displays it.
             "status": "",
             "type": SOUND_CARD_NAME,
             "direction": "Input" if direction == "input" else "Output",
@@ -3744,9 +3745,6 @@ def get_sound_card_endpoint_status():
             "output_capable": direction != "input",
             "input_capable": direction == "input",
             "bell_capable": direction != "input",
-            # Runtime opening is authoritative. Keeping saved outputs selectable
-            # lets a temporarily disconnected jack/device be targeted; that
-            # endpoint then fails cleanly if it is still unavailable at send time.
             "available": True,
             "capabilities": ["input", "livepage"] if direction == "input" else ["output", "bells"],
         })
@@ -3987,6 +3985,7 @@ def ensure_siptrunks_schema():
     conn = get_dict_db_connection()
     try:
         with conn.cursor() as cur:
+            transparent.ensure_schema(cur)
             cur.execute(
                 f"CREATE TABLE IF NOT EXISTS `{SIP_TRUNK_TABLE}` ("
                 "`id` INT NOT NULL AUTO_INCREMENT, "
@@ -4487,6 +4486,11 @@ def get_siptrunks_endpoint_status():
                 "capabilities": ["management", "sip", "output", "bells"],
             }
         )
+    for row in sip_query_all(f"SELECT id, name FROM `{transparent.PROFILE_TABLE}` ORDER BY name, id"):
+        endpoints.append({
+            "id": f"transparent-{row['id']}", "name": row["name"], "type": transparent.LABEL,
+            "direction": "Input", "capabilities": ["management", "sip"],
+        })
     return {
         "module": "siptrunks",
         "display_name": "SIP Trunks",
@@ -4590,10 +4594,14 @@ def sip_fetch_messages():
         return []
 
 
-def sip_dialplan_trigger(trigger_type, message_id):
+def sip_dialplan_trigger(trigger_type, message_id, wakeup_trunk_id="", disa_frequency=""):
     if trigger_type == "message":
         return "message:" + str(message_id or "").strip()
-    if trigger_type in {"page", "panic", "#testtone", "#echotest"}:
+    if trigger_type == "wakeup":
+        return "wakeup:" + (wakeup_trunk_id or wakeup.ORIGIN_TRUNK)
+    if trigger_type == "disa" and disa_frequency in {"2600", "2400"}:
+        return "disa:" + disa_frequency
+    if trigger_type in {"page", "panic", "#testtone", "#echotest", "disa"}:
         return trigger_type
     return "page"
 
@@ -4602,14 +4610,18 @@ def sip_split_dialplan_trigger(value):
     value = str(value or "page").strip()
     if value.startswith("message:"):
         return "message", value.split(":", 1)[1]
-    if value in {"page", "panic", "#testtone", "#echotest"}:
+    if value == "wakeup" or value.startswith("wakeup:"):
+        return "wakeup", value.partition(":")[2] or wakeup.ORIGIN_TRUNK
+    if value in {"disa:2600", "disa:2400"}:
+        return "disa", value.partition(":")[2]
+    if value in {"page", "panic", "#testtone", "#echotest", "disa"}:
         return value, ""
     return "page", ""
 
 
 def sip_form_frame(body):
     return (
-        "<style>body{font-family:Tahoma,sans-serif;margin:0;padding:20px;color:#202124;background:#fff}"
+        "<style>body{font-family:var(--ops-ui-font, Tahoma,sans-serif);margin:0;padding:20px;color:#202124;background:#fff}"
         ".form-surface,.surface{max-width:720px;background:#fff;border:1px solid #e6e8eb;border-radius:8px;padding:18px;box-shadow:0 1px 3px rgba(0,0,0,.08)}"
         ".grid{display:grid;gap:14px}.row{display:grid;gap:6px}label{font-weight:500}.control,input,select{padding:10px 11px;border:1px solid #ccd1d5;border-radius:6px;font:inherit;box-sizing:border-box;width:100%;background:#fff;color:#202124}.short-control,.short{max-width:180px}"
         "button,.button{background:var(--ops-accent);color:#fff;border:0;border-radius:6px;padding:10px 14px;font:inherit;cursor:pointer;justify-self:start;text-decoration:none}.danger{background:#C62828}"
@@ -4633,14 +4645,35 @@ def sip_dialplan_fields(values):
         f'<option value="{h(row.get("id"))}"{" selected" if str(row.get("id")) == values["message_id"] else ""}>{h(row.get("id"))} - {h(row.get("name") or "")}</option>'
         for row in sip_fetch_messages()
     )
+    wakeup_available = wakeup.enabled(get_db_connection)
+    trigger_choices = [("page", "Paging"), ("message", "Send Message"), ("panic", "Panic Button"),
+                       ("#testtone", "Milliwatt Test Tone"), ("#echotest", "Echo Test"), ("disa", "DISA")]
+    if wakeup_available or values["trigger_type"] == "wakeup":
+        trigger_choices.append(("wakeup", "Wake Up Calls" if wakeup_available else "Wake Up Calls (disabled)"))
     trigger_options = "".join(
         f'<option value="{h(value)}"{" selected" if value == values["trigger_type"] else ""}>{h(label)}</option>'
-        for value, label in (("page", "Paging"), ("message", "Send Message"), ("panic", "Panic Button"), ("#testtone", "Milliwatt Test Tone"), ("#echotest", "Echo Test"))
+        for value, label in trigger_choices
     )
+    trunk_options = "".join(
+        f'<option value="{h(row["id"])}"{" selected" if str(row["id"]) == values.get("wakeup_trunk_id") else ""}>{h(row.get("name") or row["id"])}</option>'
+        for row in sip_trunk_output_choices()
+    ) if wakeup_available or values["trigger_type"] == "wakeup" else ""
     return f"""<div class="row"><label>Name</label><input class="control" name="name" value="{h(values["name"])}" required></div>
 <div class="row"><label>Extension</label><input class="control short-control" name="extension" id="extension" value="{h(values["extension"])}" required pattern="[0-9*#]*" inputmode="tel"></div>
 <div class="row"><label>Trigger</label><select class="control" name="trigger_type" id="triggerType">{trigger_options}</select></div>
+<label class="switch-row" id="disaSupervisionRow" style="display:none">
+  <input type="checkbox" name="disa_supervision" value="1" id="disaSupervision" style="width:auto"{" checked" if values.get("disa_supervision") else ""}>
+  <span>Enable inband answer supervision</span>
+</label>
+<div class="row" id="disaFrequencyRow" style="display:none">
+  <label for="disaFrequency">Frequency</label>
+  <select class="control short-control" name="disa_frequency" id="disaFrequency">
+    <option value="2600">2600 Hz</option>
+    <option value="2400"{" selected" if values.get("disa_frequency") == "2400" else ""}>2400 Hz</option>
+  </select>
+</div>
 <div class="row trigger-extra" id="messageRow"><label>Message</label><select class="control" name="message_id"><option value="">Choose a message</option>{message_options}</select></div>
+<div class="row trigger-extra" id="wakeupTrunkRow"><label for="wakeupTrunk">Callback SIP trunk</label><select class="control" name="wakeup_trunk_id" id="wakeupTrunk"><option value="{wakeup.ORIGIN_TRUNK}">Origin trunk</option>{trunk_options}</select></div>
 <div class="row trigger-extra" id="groupRow"><label>Groups</label><input type="hidden" name="group" id="groupValue" value="{h(values["group"])}"><details class="dropdown-checklist" id="groupDropdown"><summary id="groupSummary">Select groups</summary><div class="dropdown-panel">{group_options}</div></details></div>
 <label class="switch-row" id="passcodeToggleRow"><span>Use a passcode</span><span class="switch"><input type="checkbox" name="require_passcode" value="1" id="requirePasscode"{" checked" if values.get("require_passcode") == "1" else ""}><span class="slider"></span></span></label>
 <div class="row" id="passcodeRow"><label>Passcode</label><input class="control short-control" name="passcode" id="passcode" value="{h(values["passcode"])}" pattern="[0-9A-D]*" inputmode="text"></div>
@@ -4648,6 +4681,9 @@ def sip_dialplan_fields(values):
 const triggerType = document.getElementById('triggerType');
 const groupRow = document.getElementById('groupRow');
 const messageRow = document.getElementById('messageRow');
+const wakeupTrunk = document.getElementById('wakeupTrunk');
+const disaSupervision = document.getElementById('disaSupervision');
+const disaFrequency = document.getElementById('disaFrequency');
 const requirePasscode = document.getElementById('requirePasscode');
 const passcodeToggleRow = document.getElementById('passcodeToggleRow');
 const passcodeRow = document.getElementById('passcodeRow');
@@ -4660,11 +4696,23 @@ function syncTrigger() {{
   const value = triggerType.value;
   const usesGroups = value === 'page' || value === 'message' || value === 'panic';
   const isPanicButton = value === 'panic';
+  const isWakeup = value === 'wakeup';
   groupRow.style.display = usesGroups ? 'grid' : 'none';
   messageRow.style.display = value === 'message' ? 'grid' : 'none';
+  document.getElementById('wakeupTrunkRow').style.display = isWakeup ? 'grid' : 'none';
+  wakeupTrunk.required = isWakeup;
   passcodeToggleRow.style.display = isPanicButton ? 'none' : 'flex';
   if (isPanicButton) requirePasscode.checked = false;
+  syncDisaSupervision();
   syncPasscode();
+}}
+function syncDisaSupervision() {{
+  const isDisa = triggerType.value === 'disa';
+  const enabled = isDisa && disaSupervision.checked;
+  document.getElementById('disaSupervisionRow').style.display = isDisa ? 'flex' : 'none';
+  document.getElementById('disaFrequencyRow').style.display = enabled ? 'grid' : 'none';
+  disaSupervision.disabled = !isDisa;
+  disaFrequency.disabled = !enabled;
 }}
 function syncPasscode() {{
   passcodeRow.style.display = requirePasscode.checked ? 'grid' : 'none';
@@ -4704,6 +4752,7 @@ function blockInvalidInput(input, pattern) {{
   }});
 }}
 triggerType.addEventListener('change', syncTrigger);
+disaSupervision.addEventListener('change', syncDisaSupervision);
 requirePasscode.addEventListener('change', syncPasscode);
 passcode.addEventListener('input', () => {{ passcode.value = passcode.value.toUpperCase().replace(/[^0-9A-D]/g, ''); }});
 extension.addEventListener('input', () => {{ extension.value = extension.value.replace(/[^0-9*#]/g, ''); }});
@@ -5141,6 +5190,10 @@ class BuiltinSipTrunksWeb:
                 "label": "Outbound-Authenticated SIP Trunk",
                 "description": "Trunk Open Paging Server into a VoIP server or ITSP. Does not require SIP/RTP to be open to the internet on this server.",
             },
+            "transparent": {
+                "label": transparent.LABEL,
+                "description": "Pass calls through {productname} to trigger broadcasts and/or record calls",
+            },
             "dialplan": {"label": "Dial Plan Extension", "description": "Define where incoming calls from a SIP trunk go on a per DID basis. Paging, sending messages, panic buttons, test tone, and echo test."},
             "number": {"label": "Outbound Dial", "description": "Send broadcasts to any phone number or extension over a SIP trunk. Such as cellphones, POTS telephones, zone controllers, page groups, and more. Use outbound dial endpoints in any group."},
         }
@@ -5165,6 +5218,9 @@ class BuiltinSipTrunksWeb:
 
     def render_form(self, form_type, request, conn_factory, page, user):
         ensure_siptrunks_schema()
+        if form_type == "transparent":
+            from srv.web.pages.sip_transparent import render_profile
+            return render_profile(request, page, user)
         if form_type not in self.forms():
             return page("Endpoint Form", "<h1>Endpoint form not found</h1>", "endpoints", user, status=404)
         error = ""
@@ -5172,7 +5228,8 @@ class BuiltinSipTrunksWeb:
             "ip": {"name": "", "ipaddr": ""},
             "auth": {"name": "", "username": "", "password": "", "ipaddr": "0.0.0.0"},
             "outbound": sip_outbound_trunk_form_values(),
-            "dialplan": {"name": "", "extension": "", "group": "", "trigger_type": "page", "message_id": "", "require_passcode": "", "passcode": ""},
+            "dialplan": {"name": "", "extension": "", "group": "", "trigger_type": "page", "message_id": "", "wakeup_trunk_id": "",
+                         "require_passcode": "", "passcode": "", "disa_supervision": "", "disa_frequency": "2600"},
             "number": sip_number_form_values(),
         }[form_type]
         if request.method == "POST":
@@ -5310,7 +5367,11 @@ class BuiltinSipTrunksWeb:
                 values["require_passcode"] = "1" if request.form.get("require_passcode") else ""
                 values["group"] = sip_clean_groups(values["group"] or request.form.getlist("group_item"))
                 values["passcode"] = values["passcode"].upper() if values["require_passcode"] == "1" else ""
-                trigger = sip_dialplan_trigger(values["trigger_type"], values["message_id"])
+                values["disa_supervision"] = bool(request.form.get("disa_supervision"))
+                disa_frequency = values["disa_frequency"] if values["disa_supervision"] else ""
+                trigger = sip_dialplan_trigger(
+                    values["trigger_type"], values["message_id"], values["wakeup_trunk_id"], disa_frequency,
+                )
                 if values["trigger_type"] not in {"page", "message", "panic"}:
                     values["group"] = ""
                 if values["trigger_type"] == "panic":
@@ -5319,8 +5380,15 @@ class BuiltinSipTrunksWeb:
                     error = "Name and extension are required."
                 elif not re.fullmatch(r"[0-9*#]+", values["extension"]):
                     error = "Extension can only contain 0-9, *, and #."
-                elif values["trigger_type"] not in {"page", "message", "panic", "#testtone", "#echotest"}:
+                elif values["trigger_type"] not in {"page", "message", "panic", "#testtone", "#echotest", "wakeup", "disa"}:
                     error = "Choose a valid trigger."
+                elif values["trigger_type"] == "disa" and values["disa_supervision"] and disa_frequency not in {"2600", "2400"}:
+                    error = "Choose a valid DISA supervision frequency."
+                elif values["trigger_type"] == "wakeup" and not wakeup.enabled(get_db_connection):
+                    error = "Wake Up Calls is disabled."
+                elif (values["trigger_type"] == "wakeup" and values["wakeup_trunk_id"] not in {"", wakeup.ORIGIN_TRUNK}
+                      and values["wakeup_trunk_id"] not in {str(row["id"]) for row in sip_trunk_output_choices()}):
+                    error = "Choose a callback SIP trunk."
                 elif values["trigger_type"] == "message" and not values["message_id"]:
                     error = "Choose a message."
                 elif values["trigger_type"] in {"page", "message", "panic"} and not values["group"]:
@@ -5360,6 +5428,9 @@ class BuiltinSipTrunksWeb:
     def render_action(self, action, endpoint_id, request, conn_factory, page, user):
         ensure_siptrunks_schema()
         kind, _, row_id = str(endpoint_id or "").partition("-")
+        if kind == "transparent" and row_id.isdigit() and action in {"edit", "delete"}:
+            from srv.web.pages.sip_transparent import render_profile
+            return render_profile(request, page, user, row_id, action)
         if action not in {"edit", "delete"} or kind not in {"trunk", "dialplan", "number"} or not row_id.isdigit():
             return page("Endpoint Action", "<h1>Invalid endpoint action</h1>", "endpoints", user, status=400)
         table = SIP_TRUNK_TABLE if kind == "trunk" else SIP_DIALPLAN_TABLE if kind == "dialplan" else SIP_OUTPUT_TABLE
@@ -5371,7 +5442,14 @@ class BuiltinSipTrunksWeb:
         if request.method == "POST":
             if action == "delete":
                 if kind == "trunk":
-                    if sip_query_all(f"SELECT id FROM `{SIP_OUTPUT_TABLE}` WHERE trunk_id=%s LIMIT 1", (row_id,)):
+                    profiles = sip_query_all(f"SELECT inbound_trunk, rules FROM `{transparent.PROFILE_TABLE}`")
+                    if any(
+                        str(profile["inbound_trunk"]) == row_id or any(
+                            str(rule.get("outbound_trunk")) == row_id for rule in transparent.decode_rules(profile["rules"])
+                        ) for profile in profiles
+                    ):
+                        error = "Remove this trunk from transparent profiles before deleting it."
+                    elif sip_query_all(f"SELECT id FROM `{SIP_OUTPUT_TABLE}` WHERE trunk_id=%s LIMIT 1", (row_id,)):
                         error = "Delete SIP number endpoints that use this trunk first."
                     else:
                         sip_execute(f"DELETE FROM `{table}` WHERE id=%s", (row_id,))
@@ -5527,7 +5605,10 @@ class BuiltinSipTrunksWeb:
                 message_id = request.form.get("message_id", "").strip()
                 group = sip_clean_groups(request.form.get("group", "") or request.form.getlist("group_item"))
                 passcode = request.form.get("passcode", "").strip().upper() if request.form.get("require_passcode") else ""
-                trigger = sip_dialplan_trigger(trigger_type, message_id)
+                wakeup_trunk_id = request.form.get("wakeup_trunk_id", "").strip()
+                disa_supervision = bool(request.form.get("disa_supervision"))
+                disa_frequency = request.form.get("disa_frequency", "2600").strip() if disa_supervision else ""
+                trigger = sip_dialplan_trigger(trigger_type, message_id, wakeup_trunk_id, disa_frequency)
                 duplicate = sip_query_all(f"SELECT id FROM `{SIP_DIALPLAN_TABLE}` WHERE extension=%s AND id<>%s", (extension, row_id))
                 if trigger_type not in {"page", "message", "panic"}:
                     group = ""
@@ -5537,8 +5618,15 @@ class BuiltinSipTrunksWeb:
                     error = "Enter a name and extension."
                 elif not re.fullmatch(r"[0-9*#]+", extension):
                     error = "Extension can only contain 0-9, *, and #."
-                elif trigger_type not in {"page", "message", "panic", "#testtone", "#echotest"}:
+                elif trigger_type not in {"page", "message", "panic", "#testtone", "#echotest", "wakeup", "disa"}:
                     error = "Choose a valid trigger."
+                elif trigger_type == "disa" and disa_supervision and disa_frequency not in {"2600", "2400"}:
+                    error = "Choose a valid DISA supervision frequency."
+                elif trigger_type == "wakeup" and not wakeup.enabled(get_db_connection):
+                    error = "Wake Up Calls is disabled."
+                elif (trigger_type == "wakeup" and wakeup_trunk_id not in {"", wakeup.ORIGIN_TRUNK}
+                      and wakeup_trunk_id not in {str(item["id"]) for item in sip_trunk_output_choices()}):
+                    error = "Choose a callback SIP trunk."
                 elif trigger_type == "message" and not message_id:
                     error = "Choose a message."
                 elif trigger_type in {"page", "message", "panic"} and not group:
@@ -5553,7 +5641,8 @@ class BuiltinSipTrunksWeb:
                         (name, extension, group or None, trigger, passcode or None, row_id),
                     )
                     return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
-                row.update({"name": name, "extension": extension, "group": group, "trigger": trigger, "passcode": passcode})
+                row.update({"name": name, "extension": extension, "group": group, "trigger": trigger, "passcode": passcode,
+                            "disa_supervision": disa_supervision, "disa_frequency": disa_frequency})
         if action == "delete":
             body = f'<form method="post" class="grid surface"><p class="meta">Delete {h(row.get("name") or endpoint_id)}?</p><button class="danger" type="submit">Delete Endpoint</button></form>'
             if error:
@@ -5597,7 +5686,10 @@ class BuiltinSipTrunksWeb:
                 "extension": str(row.get("extension") or ""),
                 "group": str(row.get("group") or ""),
                 "trigger_type": trigger_type,
-                "message_id": message_id,
+                "message_id": message_id if trigger_type == "message" else "",
+                "wakeup_trunk_id": message_id if trigger_type == "wakeup" else "",
+                "disa_supervision": row.get("disa_supervision", trigger_type == "disa" and bool(message_id)),
+                "disa_frequency": row.get("disa_frequency", message_id if trigger_type == "disa" else "2600"),
                 "require_passcode": "1" if row.get("passcode") else "",
                 "passcode": str(row.get("passcode") or ""),
             }
@@ -6828,6 +6920,15 @@ def multicast_rtp_opposite_pairs(direction):
         return False
 
 
+def bell_gain_field(value):
+    gain = multicast_rtp_clean_gain(value, MULTICAST_RTP_AMP_DEFAULTS["amp_bell"])
+    if not read_bells_enabled(get_db_connection):
+        return f'<input type="hidden" name="amp_bell" value="{h(gain)}">'
+    options = multicast_rtp_gain_options(gain)
+    return ('<div class="amp-row"><span class="amp-label">Amplify audio on bell</span>'
+            f'<select class="control short-control" name="amp_bell">{options}</select></div>')
+
+
 def multicast_rtp_form_html(values, error, submit_label, stream_active=False):
     error_html = f'<div class="error">{h(error)}</div>' if error else ""
     show_docs = multicast_rtp_show_online_docs()
@@ -6879,7 +6980,6 @@ def multicast_rtp_form_html(values, error, submit_label, stream_active=False):
     )
     amp_master_options = multicast_rtp_gain_options(multicast_rtp_clean_gain(values.get("amp_master"), MULTICAST_RTP_AMP_DEFAULTS["amp_master"]))
     amp_page_options = multicast_rtp_gain_options(multicast_rtp_clean_gain(values.get("amp_page"), MULTICAST_RTP_AMP_DEFAULTS["amp_page"]))
-    amp_bell_options = multicast_rtp_gain_options(multicast_rtp_clean_gain(values.get("amp_bell"), MULTICAST_RTP_AMP_DEFAULTS["amp_bell"]))
     amp_message_options = multicast_rtp_gain_options(multicast_rtp_clean_gain(values.get("amp_message"), MULTICAST_RTP_AMP_DEFAULTS["amp_message"]))
     amp_linein_broadcast_options = multicast_rtp_gain_options(multicast_rtp_clean_gain(values.get("amp_linein_broadcast"), MULTICAST_RTP_LINEIN_AMP_DEFAULT))
     mute_priority = str(values.get("mute_priority") or "High").strip().title()
@@ -6953,7 +7053,7 @@ def multicast_rtp_form_html(values, error, submit_label, stream_active=False):
   <div class="amp-grid">
     <div class="amp-row"><span class="amp-label">Amplify audio</span><select class="control short-control" name="amp_master">{amp_master_options}</select></div>
     <div class="amp-row"><span class="amp-label">Amplify audio on page</span><select class="control short-control" name="amp_page">{amp_page_options}</select></div>
-    <div class="amp-row"><span class="amp-label">Amplify audio on bell</span><select class="control short-control" name="amp_bell">{amp_bell_options}</select></div>
+    {bell_gain_field(values.get("amp_bell"))}
     <div class="amp-row"><span class="amp-label">Amplify audio on message</span><select class="control short-control" name="amp_message">{amp_message_options}</select></div>
     <div class="amp-row"><span class="amp-label">Amplify audio on line-in (Sound cards &amp; RTP input)</span><select class="control short-control" name="amp_linein_broadcast">{amp_linein_broadcast_options}</select></div>
   </div>
@@ -7338,6 +7438,7 @@ class MulticastRTPSource:
 STANDBY_BUFFER_FRAMES = 50
 STANDBY_HEALTHY_WINDOW = 2.0
 STANDBY_RECONNECT_BACKOFF = 1.0
+STANDBY_HTTP_STALL_TIMEOUT = 10.0
 MULTICAST_RTP_PT_TO_CODEC = {
     0: "PCMU",
     8: "PCMA",
@@ -7352,11 +7453,6 @@ MULTICAST_RTP_PT_TO_CODEC = {
 class StandbyReaderBase:
     def __init__(self, url):
         self.url = url
-        # A configured RTP packet may contain as much as 200 ms of audio
-        # (10 canonical 20 ms frames).  A five-frame deque discarded the
-        # second half of those packets, producing a very regular 5 Hz
-        # audio/silence cycle on both sound-card and multicast background
-        # outputs.  Keep the full bounded standby window instead.
         self.frames = deque(maxlen=STANDBY_BUFFER_FRAMES)
         self.lock = threading.Lock()
         self.last_frame_ts = 0.0
@@ -7496,14 +7592,21 @@ class StandbyLineInReader:
 
 
 class StandbyHttpReader(StandbyReaderBase):
+    def _watch_process(self, proc, finished):
+        started = time.monotonic()
+        while not finished.wait(0.25):
+            with self.lock:
+                last_audio = max(started, self.last_frame_ts)
+            if self.stop_event.is_set() or time.monotonic() - last_audio >= STANDBY_HTTP_STALL_TIMEOUT:
+                proc.kill()
+                return
+
     def _run(self):
         while not self.stop_event.is_set():
-            proc = None
             try:
                 proc = subprocess.Popen(
                     [
                         "ffmpeg", "-v", "quiet", "-nostdin",
-                        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
                         "-i", self.url,
                         "-ar", str(ENDPOINT_PCM_SAMPLE_RATE), "-ac", str(ENDPOINT_PCM_CHANNELS),
                         "-f", "s16le", "-flush_packets", "1", "pipe:1",
@@ -7515,10 +7618,12 @@ class StandbyHttpReader(StandbyReaderBase):
             except FileNotFoundError:
                 log("standby source requires ffmpeg but it was not found")
                 return
-            except OSError as exc:
-                log(f"standby http source spawn error url={self.url}: {exc}")
-                proc = None
-            if proc is not None:
+            except OSError:
+                pass
+            else:
+                finished = threading.Event()
+                watchdog = threading.Thread(target=self._watch_process, args=(proc, finished), daemon=True)
+                watchdog.start()
                 buffer = bytearray()
                 try:
                     while not self.stop_event.is_set():
@@ -7527,15 +7632,14 @@ class StandbyHttpReader(StandbyReaderBase):
                             break
                         buffer.extend(chunk)
                         buffer = self._push_pcm(buffer)
+                except OSError:
+                    pass
                 finally:
-                    try:
-                        proc.stdout.close()
-                    except Exception:
-                        pass
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
+                    finished.set()
+                    watchdog.join()
+                    proc.kill()
+                    proc.stdout.close()
+                    proc.wait()
             if self.stop_event.wait(STANDBY_RECONNECT_BACKOFF):
                 break
 
@@ -8326,7 +8430,7 @@ class MulticastIGMPReporter:
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
         if hasattr(socket, "IP_OPTIONS"):
             try:
-                sock.setsockopt(socket.IPPROTO_IP, socket.IP_OPTIONS, b"\x94\x04\x00\x00")  # Router Alert
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_OPTIONS, b"\x94\x04\x00\x00")
             except OSError:
                 pass
         interface = default_ipv4_multicast_interface()
@@ -8344,7 +8448,7 @@ class MulticastIGMPReporter:
         try:
             self.sock = self._open()
             while not self.stop_event.is_set():
-                self._send(0x16, self.group)  # IGMPv2 Membership Report
+                self._send(0x16, self.group)
                 if self.stop_event.wait(IGMP_MEMBERSHIP_REPORT_INTERVAL):
                     break
         except (OSError, PermissionError) as exc:
@@ -8362,7 +8466,7 @@ class MulticastIGMPReporter:
         sock = self.sock
         if sock is not None:
             try:
-                self._send(0x17, "224.0.0.2")  # IGMPv2 Leave Group
+                self._send(0x17, "224.0.0.2")
                 log(f"multicast rtp input IGMP leave endpoint={self.endpoint_id} group={self.group}")
             except OSError as exc:
                 log(f"multicast rtp input IGMP leave failed endpoint={self.endpoint_id} group={self.group}: {exc}")
@@ -8457,9 +8561,6 @@ class MulticastRTPInputWorker:
 
     def _decode(self, payload_type, payload):
         codec = MULTICAST_RTP_PT_TO_CODEC.get(payload_type)
-        # G726 uses a dynamic payload number in this module. Do not put PT 96
-        # in the shared map: background RTP sources may legitimately use 96
-        # for one of the configured raw PCM formats.
         if codec is None and payload_type == 96:
             codec = self.codec_hint or ("G726-32" if len(payload) <= 160 else "S16LE48")
         if codec is None:
@@ -8522,8 +8623,6 @@ class MulticastRTPInputWorker:
                     log(f"multicast rtp input receiving endpoint={self.row.get('id')} source={peer[0]} payload_type={payload_type}")
                 self._start_sessions()
                 self.pcm_buffer.extend(pcm)
-                # Preserve aggregated RTP packets (up to the supported 200 ms)
-                # while retaining a hard one-second latency ceiling.
                 if len(self.pcm_buffer) > ENDPOINT_PCM_FRAME_BYTES * STANDBY_BUFFER_FRAMES:
                     keep = ENDPOINT_PCM_FRAME_BYTES * STANDBY_BUFFER_FRAMES
                     del self.pcm_buffer[:len(self.pcm_buffer) - keep]
@@ -8779,6 +8878,7 @@ def http_request_form_html(values, error, submit_label):
 <div id="httpVarList" class="http-var-list">
 <button type="button" class="http-var-choice" onclick="httpVarWizard('shortmessage')">Short Message</button>
 <button type="button" class="http-var-choice" onclick="httpVarWizard('longmessage')">Long Message</button>
+<button type="button" class="http-var-choice" onclick="httpVarInsert('${{fontname}}')">Font Name</button>
 <button type="button" class="http-var-choice" onclick="httpVarInsert('${{color}}')">Color</button>
 <button type="button" class="http-var-choice" onclick="httpVarWizard('date')">Date</button>
 <button type="button" class="http-var-choice" onclick="httpVarWizard('datetime')">Date + Time</button>
@@ -8810,11 +8910,12 @@ def http_request_form_html(values, error, submit_label):
 </div>
 <div id="httpVarWizardLongmessage" class="http-var-wizard">
 <div class="http-var-row"><label>Choose a space format</label>
+<label><input type="checkbox" id="httpVarFilterMarkdown"> Filter Markdown</label>
 <div class="http-var-option-list">
-<button type="button" class="http-var-option" onclick="httpVarInsert('${{longmessage:%20}}')"><strong>%20</strong><span>RFC 3986 space encoding (recommended)</span></button>
-<button type="button" class="http-var-option" onclick="httpVarInsert('${{longmessage:_}}')"><strong>_</strong><span>Insert a underscore in place of spaces</span></button>
-<button type="button" class="http-var-option" onclick="httpVarInsert('${{longmessage:+}}')"><strong>+</strong><span>Insert a plus in place of spaces</span></button>
-<button type="button" class="http-var-option" onclick="httpVarInsert('${{longmessage:nospace}}')"><strong>Omit spaces</strong><span>Remove spaces and send words clustered together</span></button>
+<button type="button" class="http-var-option" onclick="httpVarInsertLongMessage('%20')"><strong>%20</strong><span>RFC 3986 space encoding (recommended)</span></button>
+<button type="button" class="http-var-option" onclick="httpVarInsertLongMessage('_')"><strong>_</strong><span>Insert a underscore in place of spaces</span></button>
+<button type="button" class="http-var-option" onclick="httpVarInsertLongMessage('+')"><strong>+</strong><span>Insert a plus in place of spaces</span></button>
+<button type="button" class="http-var-option" onclick="httpVarInsertLongMessage('nospace')"><strong>Omit spaces</strong><span>Remove spaces and send words clustered together</span></button>
 </div></div>
 </div>
 <div id="httpVarWizardDate" class="http-var-wizard">
@@ -8865,7 +8966,7 @@ def http_request_form_html(values, error, submit_label):
 .http-var-wrap-long .http-var-badge {{ top: auto; bottom: 10px; right: 10px; transform: none; }}
 .http-var-modal-backdrop {{ display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); z-index: 1600; }}
 .http-var-modal-backdrop.open {{ display: block; }}
-.http-var-modal {{ display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 40px); overflow-y: auto; background: #FFF; border-radius: 14px; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28); z-index: 1650; font-family: "Tahoma", sans-serif; }}
+.http-var-modal {{ display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 40px); overflow-y: auto; background: #FFF; border-radius: 14px; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28); z-index: 1650; font-family: var(--ops-ui-font, "Tahoma", sans-serif); }}
 .http-var-modal.open {{ display: block; }}
 .http-var-modal-header {{ display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 20px; border-bottom: 1px solid #EEE; }}
 .http-var-modal-header h2 {{ margin: 0; font-size: 1.2em; font-weight: 500; }}
@@ -8876,7 +8977,7 @@ def http_request_form_html(values, error, submit_label):
 .http-var-modal-back.visible {{ display: inline-flex; align-items: center; }}
 .http-var-modal-body {{ padding: 20px; }}
 .http-var-list {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }}
-.http-var-choice {{ width: 100%; border: 1px solid #DDE6F1; border-radius: 12px; background: #F8FBFF; color: #0F3F77; padding: 18px 16px; text-align: left; font-size: 1em; font-weight: 600; cursor: pointer; font-family: "Tahoma", sans-serif; }}
+.http-var-choice {{ width: 100%; border: 1px solid #DDE6F1; border-radius: 12px; background: #F8FBFF; color: #0F3F77; padding: 18px 16px; text-align: left; font-size: 1em; font-weight: 600; cursor: pointer; font-family: var(--ops-ui-font, "Tahoma", sans-serif); }}
 .http-var-choice:hover {{ background: #EDF5FF; border-color: #BCD2EC; }}
 .http-var-wizard {{ display: none; }}
 .http-var-wizard.open {{ display: block; }}
@@ -8884,11 +8985,11 @@ def http_request_form_html(values, error, submit_label):
 .http-var-row:last-child {{ margin-bottom: 0; }}
 .http-var-row label {{ display: block; margin-bottom: 6px; font-weight: 500; }}
 .http-var-option-list {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }}
-.http-var-option {{ width: 100%; border: 1px solid #DDE6F1; border-radius: 12px; background: #FAFCFF; color: #1F2937; padding: 14px; text-align: left; cursor: pointer; font-family: "Tahoma", sans-serif; }}
+.http-var-option {{ width: 100%; border: 1px solid #DDE6F1; border-radius: 12px; background: #FAFCFF; color: #1F2937; padding: 14px; text-align: left; cursor: pointer; font-family: var(--ops-ui-font, "Tahoma", sans-serif); }}
 .http-var-option:hover {{ background: #F0F7FF; border-color: #BCD2EC; }}
-.http-var-option strong {{ display: block; font-size: 1em; font-weight: 600; margin-bottom: 4px; color: #0F3F77; font-family: "Tahoma", sans-serif; }}
-.http-var-option span {{ display: block; font-size: 0.92em; color: #5B6470; font-family: "Tahoma", sans-serif; }}
-.http-var-modal button, .http-var-modal input, .http-var-modal textarea, .http-var-modal select {{ font-family: "Tahoma", sans-serif; }}
+.http-var-option strong {{ display: block; font-size: 1em; font-weight: 600; margin-bottom: 4px; color: #0F3F77; font-family: var(--ops-ui-font, "Tahoma", sans-serif); }}
+.http-var-option span {{ display: block; font-size: 0.92em; color: #5B6470; font-family: var(--ops-ui-font, "Tahoma", sans-serif); }}
+.http-var-modal button, .http-var-modal input, .http-var-modal textarea, .http-var-modal select {{ font-family: var(--ops-ui-font, "Tahoma", sans-serif); }}
 @media(prefers-color-scheme:dark){{
 .http-var-badge {{ background: transparent; color: rgba(187, 134, 252, 0.82); }}
 .http-var-badge:hover {{ background: transparent; color: rgba(187, 134, 252, 1); }}
@@ -8951,7 +9052,12 @@ function httpVarWizard(key) {{
   var id = 'httpVarWizard' + key.charAt(0).toUpperCase() + key.slice(1);
   var wizard = document.getElementById(id);
   if (wizard) wizard.classList.add('open');
+  if (key === 'longmessage') document.getElementById('httpVarFilterMarkdown').checked = false;
   document.getElementById('httpVarBack').classList.add('visible');
+}}
+function httpVarInsertLongMessage(spaceFormat) {{
+  var filter = document.getElementById('httpVarFilterMarkdown').checked ? ':filtermd' : '';
+  httpVarInsert('${{longmessage:' + spaceFormat + filter + '}}');
 }}
 function httpVarInsert(snippet) {{
   if (!httpVarTargetField) {{ closeHttpVarPicker(); return; }}
@@ -9056,7 +9162,7 @@ def http_request_color_value(value):
     return raw.upper() if len(raw) == 6 else ""
 
 
-def http_request_expand_variables_with_cursor(text, metadata, cursor, space_format="%20"):
+def http_request_expand_variables_with_cursor(text, metadata, cursor, space_format="%20", *, location="body"):
     raw_text = str(text or "")
     if not raw_text:
         return raw_text
@@ -9084,10 +9190,26 @@ def http_request_expand_variables_with_cursor(text, metadata, cursor, space_form
     def replace(match):
         key = str(match.group(1) or "").strip().lower()
         option = str(match.group(2) or "").strip()
+        if key == "longmessage":
+            options = [part.strip() for part in option.lower().split(":")]
+            if "filtermd" in options:
+                value = filter_message_markdown(payload.get(key))
+                if location == "url":
+                    value = urllib.parse.quote(value, safe=" ")
+                elif location == "header":
+                    value = value.replace("\n", "%0A")
+                selected_space_format = next(
+                    (part for part in options if part in {"%20", "_", "+", "nospace"}),
+                    space_format,
+                )
+                return http_request_space_value(value, selected_space_format)
         if key in {"shortmessage", "longmessage"}:
             return http_request_space_value(payload.get(key) or "", option or space_format)
         if key == "color":
             return http_request_color_value(payload.get("color"))
+        if key == "fontname":
+            value = str(payload.get("font") or "")
+            return urllib.parse.quote(value, safe="") if location == "url" else value
         return match.group(0)
 
     replaced = HTTP_REQUEST_MESSAGE_VARIABLE_RE.sub(replace_message_variable, raw_text)
@@ -9310,13 +9432,13 @@ class BuiltinHttpRequestModule:
 
     def send_request(self, row, metadata, cursor):
         method = http_request_clean_method(row.get("method") or "POST")
-        url = http_request_expand_variables_with_cursor(row.get("url"), metadata or {}, cursor)
+        url = http_request_expand_variables_with_cursor(row.get("url"), metadata or {}, cursor, location="url")
         if not str(url or "").strip():
             raise ValueError("URL is empty after variable expansion.")
         headers = {"User-Agent": "OpenPagingServer"}
         for item in sip_clean_headers(row.get("headers_json")):
             name = http_request_expand_variables_with_cursor(item.get("name"), metadata or {}, cursor, space_format="_").strip()
-            value = http_request_expand_variables_with_cursor(item.get("value"), metadata or {}, cursor)
+            value = http_request_expand_variables_with_cursor(item.get("value"), metadata or {}, cursor, location="header")
             if not name or ":" in name or "\r" in name or "\n" in name:
                 continue
             if "\r" in value or "\n" in value:
@@ -9325,7 +9447,7 @@ class BuiltinHttpRequestModule:
         auth_type = http_request_clean_auth_type(row.get("auth_type") or "none")
         if auth_type == "apikey":
             api_header_name = http_request_expand_variables_with_cursor(row.get("auth_header_name"), metadata or {}, cursor, space_format="_").strip()
-            api_header_value = http_request_expand_variables_with_cursor(row.get("auth_header_value"), metadata or {}, cursor)
+            api_header_value = http_request_expand_variables_with_cursor(row.get("auth_header_value"), metadata or {}, cursor, location="header")
             if api_header_name and ":" not in api_header_name and "\r" not in api_header_name and "\n" not in api_header_name and "\r" not in api_header_value and "\n" not in api_header_value:
                 headers[api_header_name] = api_header_value
         body = http_request_expand_variables_with_cursor(row.get("body"), metadata or {}, cursor)
@@ -9753,7 +9875,6 @@ html.sm-modal-active .sm-editor-frame.sm-active{visibility:visible !important;}
       })
       .catch(function(){ status.textContent = 'Could not reach Uptime Kuma.'; });
   });
-  // Relay editor iframe heights so each inline editor sizes to its content.
   window.addEventListener('message', function(ev){
     var d = ev.data;
     if (!d) return;
@@ -9768,9 +9889,6 @@ html.sm-modal-active .sm-editor-frame.sm-active{visibility:visible !important;}
             }
             document.documentElement.classList.add('sm-modal-active');
             f.classList.add('sm-active');
-            // Use viewport units so the frame re-measures automatically as each
-            // ancestor iframe expands (the overlay relay runs inner->outer, so a
-            // pixel snapshot taken here would capture the pre-expansion size).
             f.style.position='fixed'; f.style.top='0'; f.style.left='0';
             f.style.width='100vw'; f.style.height='100vh';
             f.style.right='auto'; f.style.bottom='auto'; f.style.margin='0';
@@ -9799,7 +9917,6 @@ html.sm-modal-active .sm-editor-frame.sm-active{visibility:visible !important;}
       }
     }
   });
-  // On save, flush visible editors (persist any unsaved keystrokes) before submit.
   var form = document.getElementById('smForm');
   var submitting = false;
   function visibleEditorFrames(){
@@ -9985,10 +10102,6 @@ body,html{{overflow:visible;height:auto;}}
 .btn-send{{background:#2E7D32;color:#FFF;border:none;padding:10px 16px;border-radius:6px;font-size:14px;cursor:pointer;}}
 .btn-cancel{{background:none;border:none;color:#777;cursor:pointer;font-size:14px;text-decoration:underline;}}
 .custom-form-actions{{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:10px;}}
-/* Modal pass-through: while a picker is open, make this editor iframe a
-   transparent window that shows only the modal + backdrop, so the popup
-   appears centred over the whole app page (like the Messages tab) with the
-   page dimmed behind it rather than being clipped inside the iframe. */
 html.sm-modal-active,html.sm-modal-active body{{background:transparent !important;overflow:hidden !important;}}
 html.sm-modal-active body>*{{visibility:hidden !important;}}
 html.sm-modal-active .message-variable-modal.open,
@@ -10048,9 +10161,6 @@ toggleRecipients();
     fd.set('action', 'autosave_message_' + DIR);
     return fetch(window.location.href, {{method:'POST', body: fd, credentials:'same-origin'}});
   }}
-  // Persist only when the parent requests a flush (on Save). This avoids a
-  // POST per keystroke, which would otherwise exhaust the web POST rate limit
-  // and cause the final Save to be rejected.
   window.addEventListener('message', function(ev){{
     if (!ev.data || ev.data.type !== 'sm-flush') return;
     function ack(){{ if (window.parent && window.parent !== window) window.parent.postMessage({{type:'sm-flushed', direction: DIR}}, window.location.origin); }}
@@ -10058,9 +10168,6 @@ toggleRecipients();
   }});
 }})();
 (function(){{
-  // Hoist editor modals to the top page: when any modal opens inside this
-  // content-sized iframe, notify ancestors so the frame chain expands to the
-  // top viewport (position:fixed modals otherwise render off-screen).
   var SELECTORS = ['.message-variable-modal','.message-variable-modal-backdrop','.audio-block-modal','.audio-block-modal-backdrop','.message-icon-picker-modal','.message-icon-picker-backdrop'];
   var query = SELECTORS.map(function(s){{ return s + '.open'; }}).join(',');
   var lastOpen = false;
@@ -10535,7 +10642,7 @@ def sound_card_standby_fields_html(config):
 <label>Background audio source</label><input type="hidden" name="standby_sources" id="soundStandbySources" value="{normal_attr}"><div class="stream-list" id="soundStandbyList"></div>
 <div class="stream-priority-line"><select class="control short-control" name="standby_msg_action" id="soundStandbyAction">{action_options}</select><span id="soundStandbyKeep">during standby when a message is in effect</span><span id="soundStandbyThreshold">when a message of <select class="control short-control" name="standby_msg_priority" id="soundStandbyPriority">{priority_options}</select> priority <span id="soundStandbyOrHigher">or higher </span>is in effect while in standby</span></div>
 <div class="sound-emergency" id="soundEmergencyPanel"{(' style="display:none"' if action != "emergency" or mode != "rebroadcast" else "")}><label>Emergency streams</label><input type="hidden" name="emergency_sources" id="soundEmergencySources" value="{emergency_attr}"><div class="stream-list" id="soundEmergencyList"></div></div>
-<div class="amp-grid"><div class="amp-row"><span class="amp-label">Amplify audio</span><select class="control short-control" name="amp_master">{amp_options["amp_master"]}</select></div><div class="amp-row"><span class="amp-label">Amplify audio on page</span><select class="control short-control" name="amp_page">{amp_options["amp_page"]}</select></div><div class="amp-row"><span class="amp-label">Amplify audio on bell</span><select class="control short-control" name="amp_bell">{amp_options["amp_bell"]}</select></div><div class="amp-row"><span class="amp-label">Amplify audio on message</span><select class="control short-control" name="amp_message">{amp_options["amp_message"]}</select></div><div class="amp-row"><span class="amp-label">Amplify audio on line-in (Sound cards &amp; RTP input)</span><select class="control short-control" name="amp_linein_broadcast">{linein_amp_options}</select></div></div>
+<div class="amp-grid"><div class="amp-row"><span class="amp-label">Amplify audio</span><select class="control short-control" name="amp_master">{amp_options["amp_master"]}</select></div><div class="amp-row"><span class="amp-label">Amplify audio on page</span><select class="control short-control" name="amp_page">{amp_options["amp_page"]}</select></div>{bell_gain_field(config.get("amp_bell"))}<div class="amp-row"><span class="amp-label">Amplify audio on message</span><select class="control short-control" name="amp_message">{amp_options["amp_message"]}</select></div><div class="amp-row"><span class="amp-label">Amplify audio on line-in (Sound cards &amp; RTP input)</span><select class="control short-control" name="amp_linein_broadcast">{linein_amp_options}</select></div></div>
 <div class="amp-mute-line"><label class="amp-check"><input type="checkbox" name="mute_priority_enabled" value="1"{" checked" if str(config.get("mute_priority_enabled") or "0") in {"1", "true", "yes", "on"} else ""}> Mute audio during broadcast of a message</label><select class="control short-control" name="mute_priority" id="soundMutePriority">{mute_options}</select><span>priority <span id="soundMutePriorityOrHigher">or higher </span></span></div>
 </div></div><script>window.__OPS_LINEIN_SOURCES__={json.dumps(linein_sources)};</script>'''
 
@@ -10644,12 +10751,15 @@ if(volume && volumeValue){{volume.addEventListener('input',function(){{volumeVal
 </script>{sound_card_standby_script()}"""
 
 
-def sound_card_input_form_html(row=None, error=""):
+SOUND_INPUT_DTMF_KEYS = "123456789*0#ABCD"
+
+
+def sound_card_input_form_html(row=None, error="", theme="system", accent_color=None):
+    from srv.web.branding import ACCENT_COLORS, accent_color_key
+
+    accent, accent_hover, on_accent = ACCENT_COLORS[accent_color_key(accent_color)]
     row = dict(row or {})
-    try:
-        config = json.loads(row.get("config_json") or "{}")
-    except Exception:
-        config = {}
+    config = sound_card_input_config(row)
     devices = sound_card_inputs()
     token = str(row.get("device_token") or "")
     name = str(row.get("device_name") or "")
@@ -10660,128 +10770,725 @@ def sound_card_input_form_html(row=None, error=""):
     if token and not any(item["token"] == token for item in devices):
         options.append(f'<option value="{h(token)}" data-name="{h(name)}" selected>{h(name or "Audio input")} (Unavailable)</option>')
     groups = sip_fetch_groups()
-    selected_groups = set(str(value) for value in config.get("recipients", []))
-    group_items = "".join(f'<label class="md-checkbox-container"><input type="checkbox" name="recipients" value="{h(group.get("id"))}"{" checked" if str(group.get("id")) in selected_groups else ""}><span class="md-checkmark"></span><span class="md-checkbox-text">{h("All Recipients" if str(group.get("id")) == "0" else str(group.get("id")) + " - " + str(group.get("name") or ""))}</span></label>' for group in groups)
+    recipients = sound_input_group_dropdown(groups, "recipients", config.get("recipients") or [])
     days = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
     months = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
-    chosen_days = set(config.get("schedule_days", list(days)))
-    chosen_months = set(str(value) for value in config.get("schedule_months", list(range(1, 13))))
-    day_checks = "".join(f'<label class="md-checkbox-container"><input type="checkbox" name="schedule_days" value="{day}"{" checked" if day in chosen_days else ""}><span class="md-checkmark"></span><span class="md-checkbox-text">{day}</span></label>' for day in days)
-    month_checks = "".join(f'<label class="md-checkbox-container"><input type="checkbox" name="schedule_months" value="{index}"{" checked" if str(index) in chosen_months else ""}><span class="md-checkmark"></span><span class="md-checkbox-text">{month}</span></label>' for index, month in enumerate(months, 1))
-    mode = str(config.get("detection_type") or "sound_level")
-    mode_options = "".join(f'<option value="{value}"{" selected" if mode == value else ""}>{label}</option>' for value, label in (("sound_level", "Sound level"), ("inband_tones", "Inband tones"), ("contact_closure", "Contact closure"), ("jack_detection", "Jack detection")))
-    tone_rows = []
-    for tone in config.get("tone_rules") or []:
-        frequencies = tone.get("frequencies") or []
-        frequency_inputs = "".join(
-            '<input name="tone_frequency" type="number" min="0" placeholder="Frequency {}" value="{}">'.format(
-                index,
-                h(frequencies[index - 1] if len(frequencies) >= index else ""),
-            )
-            for index in range(1, 5)
-        )
-        tone_rows.append(
-            f'<div class="tone-rule"><select name="tone_recipient">{group_select_options(groups, tone.get("recipient"))}</select>'
-            f'<select name="tone_direction"><option value="start"{" selected" if tone.get("direction") == "start" else ""}>Page start</option>'
-            f'<option value="end"{" selected" if tone.get("direction") == "end" else ""}>Page end</option></select>'
-            f'<select name="tone_template">{dtmf_template_options(tone.get("template"))}</select>{frequency_inputs}'
-            f'<input name="tone_min_ms" type="number" placeholder="Minimum Duration ms" value="{h(tone.get("min_ms", 100))}">'
-            f'<input name="tone_max_ms" type="number" placeholder="Maximum Duration ms" value="{h(tone.get("max_ms", ""))}">'
-            '<button type="button" class="tone-remove">−</button></div>'
-        )
-    tone_html = "".join(tone_rows)
+    day_checks = sound_input_checks("schedule_days", zip(days, days), config.get("schedule_days", days))
+    month_checks = sound_input_checks("schedule_months", enumerate(months, 1), config.get("schedule_months", range(1, 13)))
+    mode = config.get("detection_type") or "sound_level"
+    mode_options = "".join(f'<option value="{value}"{" selected" if mode == value else ""}>{label}</option>' for value, label in (
+        ("sound_level", "Sound level"), ("inband_tones", "Inband tones"), ("contact_closure", "Contact closure"), ("jack_detection", "Jack detection")
+    ))
+    messages = sip_fetch_messages()
+    confirmation_outputs = sound_input_confirmation_outputs()
+    tones = sound_input_tone_rules_for_editor(config.get("tone_rules") or [])
+    tone_html = "".join(
+        sound_input_tone_rule(groups, index, tone, messages, confirmation_outputs) for index, tone in enumerate(tones)
+    )
+    tone_template = sound_input_tone_rule(groups, "new", {}, messages, confirmation_outputs)
+    dtmf = json.dumps({key: sound_card_dtmf_frequencies(key) for key in SOUND_INPUT_DTMF_KEYS})
     gpio_device = str(config.get("gpio_device") or "")
     gpio_devices = []
     try:
         gpio_devices = sorted(str(path) for path in Path("/dev").glob("gpiochip*"))
     except Exception:
         pass
-    gpio_line = h(config.get("gpio_line") or "")
+    gpio_line = h(config.get("gpio_line", ""))
     input_bias = str(config.get("input_bias") or "auto")
     contact_type = str(config.get("contact_type") or "normally_open")
     error_html = f'<div class="error">{h(error)}</div>' if error else ""
-    return f'''{error_html}<form method="post" class="grid surface" id="soundInputForm">
-<label class="md-checkbox-container"><input type="checkbox" name="enabled" value="1"{" checked" if config.get("enabled", True) else ""}><span class="md-checkmark"></span><span class="md-checkbox-text">Enabled</span></label>
-<div class="row"><strong>Audio in (Line-in)</strong><span class="meta">Rebroadcast audio from other devices or systems to Open Paging Server</span><label for="soundInput">Select an audio input</label><select class="control" id="soundInput" name="device_token" required>{''.join(options)}</select><input type="hidden" id="soundInputName" name="device_name" value="{h(name)}"><input type="hidden" id="soundInputDevice" name="device_id" value="{h(config.get('device_id') or '')}"></div>
-<div class="row"><label for="detectionType">Detection type</label><select class="control" id="detectionType" name="detection_type">{mode_options}</select></div>
-<div class="row recipient-row"><label>Recipients</label><details class="dropdown-checklist multi-select"><summary id="recipientsSummary">Select recipients</summary><div class="dropdown-panel">{group_items or '<span>No groups configured.</span>'}</div></details></div>
-<div id="soundLevelFields" class="grid"><label>Minimum threshold (dB) <input class="control short-control" type="number" name="minimum_db" value="{h(config.get('minimum_db', 35))}" required></label><label>Maximum threshold (dB) <input class="control short-control" type="number" name="maximum_db" value="{h(config.get('maximum_db', ''))}"></label><label>Activation delay (ms) <input class="control short-control" type="number" name="activation_delay_ms" value="{h(config.get('activation_delay_ms', 150))}"></label><label>Silence timeout (seconds) <input class="control short-control" type="number" min="0" step="0.1" name="silence_timeout" value="{h(config.get('silence_timeout', 5))}"></label></div>
-<div id="inbandFields" class="grid"><strong>Inband tone rules</strong><div id="toneRules">{tone_html}</div><button type="button" id="toneAdd">+ Add tone rule</button></div>
-<div id="contactFields" class="grid"><label>GPIO Device <select class="control" name="gpio_device"><option value="">Select a GPIO device</option>{"".join(f'<option value="{h(device)}"{" selected" if gpio_device == device else ""}>{h(device)}</option>' for device in gpio_devices)}{"" if not gpio_device or gpio_device in gpio_devices else f'<option value="{h(gpio_device)}" selected>{h(gpio_device)}</option>'}</select></label><label>GPIO Line <input class="control short-control" type="number" min="0" name="gpio_line" value="{gpio_line}"></label><label>Input Bias <select class="control" name="input_bias">{"".join(f'<option value="{v}"{" selected" if input_bias == v else ""}>{t}</option>' for v,t in (("auto","Auto"),("pull_up","Pull-up"),("pull_down","Pull-down"),("disabled","Disabled")))}</select></label><div>Contact type <label><input type="radio" name="contact_type" value="normally_open"{" checked" if contact_type == "normally_open" else ""}> Normally open</label><label><input type="radio" name="contact_type" value="normally_closed"{" checked" if contact_type == "normally_closed" else ""}> Normally closed</label></div></div>
-<div id="jackFields"></div>
-<label>Maximum duration (seconds) <input class="control short-control" type="number" min="0" step="1" name="maximum_duration" value="{h(config.get('maximum_duration', 0))}"></label>
-<label class="md-checkbox-container"><input type="checkbox" name="skip_page_tones" value="1"{" checked" if config.get("skip_page_tones", True) else ""}><span class="md-checkmark"></span><span class="md-checkbox-text">Skip pre-page and post-page tones</span></label>
-<label>Broadcast name <input class="control" name="broadcast_name" maxlength="100" value="{h(config.get('broadcast_name') or '')}"></label>
-<label class="switch-row"><span>Schedule</span><span class="switch"><input type="checkbox" id="scheduleEnabled" name="schedule_enabled" value="1"{" checked" if config.get("schedule_enabled") else ""}><span class="slider"></span></span></label><div id="scheduleFields" class="grid"><div class="row"><label>Active days</label><details class="dropdown-checklist multi-select"><summary id="scheduleDaysSummary">Select active days</summary><div class="dropdown-panel">{day_checks}</div></details></div><div class="row"><label>Active months</label><details class="dropdown-checklist multi-select"><summary id="scheduleMonthsSummary">Select active months</summary><div class="dropdown-panel">{month_checks}</div></details></div><label>Start time <input class="control short-control" type="time" name="schedule_start" value="{h(config.get('schedule_start') or '00:00')}"></label><label>End time <input class="control short-control" type="time" name="schedule_end" value="{h(config.get('schedule_end') or '23:59')}"></label></div>
-<button type="submit">Save</button><a target="_top" href="/admin/manage-endpoints">Cancel</a></form>
-<script>(function(){{var mode=document.getElementById('detectionType'), groups=document.getElementById('soundInputForm').querySelector('.row .dropdown-checklist').closest('.row'), sections={{sound_level:document.getElementById('soundLevelFields'),inband_tones:document.getElementById('inbandFields'),contact_closure:document.getElementById('contactFields'),jack_detection:document.getElementById('jackFields')}};function update(){{Object.keys(sections).forEach(function(k){{sections[k].style.display=k===mode.value?'grid':'none';}});groups.style.display=mode.value==='inband_tones'?'none':'grid';}}mode.addEventListener('change',update);update();var output=document.getElementById('soundInput'), name=document.getElementById('soundInputName'), device=document.getElementById('soundInputDevice');function sync(){{var option=output.options[output.selectedIndex];name.value=option?option.getAttribute('data-name')||'':'';device.value=option?option.getAttribute('data-device')||'':'';}}output.addEventListener('change',sync);sync();var rules=document.getElementById('toneRules');document.getElementById('toneAdd').addEventListener('click',function(){{var div=document.createElement('div');div.className='tone-rule';div.innerHTML='<select name="tone_recipient">{group_select_options(groups)}</select><select name="tone_direction"><option value="start">Page start</option><option value="end">Page end</option></select><select name="tone_template">{dtmf_template_options()}</select><input name="tone_frequency" type="number" min="0" placeholder="Frequency 1"><input name="tone_frequency" type="number" min="0" placeholder="Frequency 2"><input name="tone_frequency" type="number" min="0" placeholder="Frequency 3"><input name="tone_frequency" type="number" min="0" placeholder="Frequency 4"><input name="tone_min_ms" type="number" placeholder="Minimum Duration ms" value="100"><input name="tone_max_ms" type="number" placeholder="Maximum Duration ms"><button type="button" class="tone-remove">−</button>';rules.appendChild(div);}});rules.addEventListener('click',function(e){{if(e.target.classList.contains('tone-remove'))e.target.closest('.tone-rule').remove();}});rules.addEventListener('change',function(e){{if(e.target.name!=='tone_template')return;var map={{'1':[697,1209],'2':[697,1336],'3':[697,1477],'A':[697,1633],'4':[770,1209],'5':[770,1336],'6':[770,1477],'B':[770,1633],'7':[852,1209],'8':[852,1336],'9':[852,1477],'C':[852,1633],'*':[941,1209],'0':[941,1336],'#':[941,1477],'D':[941,1633]}}, values=map[e.target.value]||[], fields=e.target.closest('.tone-rule').querySelectorAll('input[name="tone_frequency"]');fields.forEach(function(field,i){{field.value=values[i]||'';}});}});}})();</script><script>(function(){{var toggle=document.getElementById('scheduleEnabled'),fields=document.getElementById('scheduleFields');function updateSchedule(){{fields.style.display=toggle.checked?'grid':'none';}}toggle.addEventListener('change',updateSchedule);updateSchedule();function bind(details,summary,fallback){{function update(){{var selected=Array.from(details.querySelectorAll('input[type=checkbox]:checked')).map(function(box){{var label=box.closest('label');var text=label.querySelector('.md-checkbox-text');return (text?text.textContent:label.textContent).trim();}});summary.textContent=selected.length?selected.join(', '):fallback;}}details.addEventListener('change',update);update();}}var recipientDetails=document.querySelector('.recipient-row details');if(recipientDetails)bind(recipientDetails,document.getElementById('recipientsSummary'),'Select recipients');var dayDetails=document.querySelector('#scheduleFields .row:nth-child(1) details');if(dayDetails)bind(dayDetails,document.getElementById('scheduleDaysSummary'),'Select active days');var monthDetails=document.querySelector('#scheduleFields .row:nth-child(2) details');if(monthDetails)bind(monthDetails,document.getElementById('scheduleMonthsSummary'),'Select active months');}})();</script>'''
+    return f'''<style>
+#soundInputForm {{max-width:960px;gap:20px;color-scheme:light dark;accent-color:var(--ops-accent);background:light-dark(#fff,#232323);color:CanvasText}}
+#soundInputForm[data-theme="light"] {{color-scheme:light}}
+#soundInputForm[data-theme="dark"] {{color-scheme:dark}}
+#soundInputForm [hidden] {{display:none}}
+#soundInputForm fieldset {{min-inline-size:0;margin:0;padding:12px;border:1px solid color-mix(in srgb, currentColor 24%, transparent);border-radius:6px}}
+#soundInputForm legend {{padding-inline:6px;font-weight:600}}
+#soundInputForm h2 {{margin:0;font:inherit;font-size:1.2em;font-weight:600}}
+#soundInputForm .meta {{margin:4px 0 0;color:light-dark(#5f6368,#bbb)}}
+#soundInputForm .control,#soundInputForm .dropdown-panel {{background:Field;color:FieldText;border-color:light-dark(#ccd1d5,#555)}}
+#soundInputForm .input-columns {{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%, 170px),1fr));gap:12px}}
+#soundInputForm .input-choice {{display:flex;align-items:center;gap:12px;min-height:32px;color:inherit;overflow-wrap:anywhere}}
+#soundInputForm input[type=radio] {{width:1.15em;height:1.15em;flex:none;margin:0;padding:0}}
+#soundInputForm .md-checkmark {{box-sizing:border-box;background:Field;border-color:GrayText}}
+#soundInputForm .md-checkbox-container:hover .md-checkmark {{border-color:var(--ops-accent)}}
+#soundInputForm .md-checkbox-container input:checked ~ .md-checkmark {{background:var(--ops-accent);border-color:var(--ops-accent)}}
+#soundInputForm .md-checkmark:after {{left:5px;top:1px;border-color:var(--ops-on-accent)}}
+#soundInputForm .md-checkbox-container input:focus-visible ~ .md-checkmark {{outline:2px solid var(--ops-accent);outline-offset:2px}}
+#soundInputForm .input-checks {{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%, 150px),1fr));gap:4px 12px;max-height:13rem;overflow:auto}}
+#soundInputForm .input-group-picker {{position:relative}}
+#soundInputForm .input-group-picker summary {{display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer}}
+#soundInputForm .input-group-picker summary::after {{content:"";width:.45em;height:.45em;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg)}}
+#soundInputForm .input-group-picker[open] summary::after {{transform:rotate(225deg)}}
+#soundInputForm button[type=button] {{background:ButtonFace;color:ButtonText;border:1px solid color-mix(in srgb, ButtonText 30%, ButtonFace)}}
+#soundInputForm button[type=button]:hover {{background:color-mix(in srgb, ButtonFace 88%, ButtonText)}}
+#soundInputForm button[type=submit],#soundInputForm button#toneEditorSave {{background:var(--ops-accent);color:var(--ops-on-accent);border:1px solid transparent}}
+#soundInputForm button[type=submit]:hover,#soundInputForm button#toneEditorSave:hover {{background:var(--ops-accent-hover)}}
+#soundInputForm :focus-visible {{outline:2px solid var(--ops-accent);outline-offset:2px}}
+#soundInputForm .input-actions {{display:flex;align-items:center;gap:16px;flex-wrap:wrap}}
+#soundInputForm .input-actions a {{color:var(--ops-accent)}}
+#soundInputForm .tone-steps {{display:flex;flex-wrap:wrap;gap:8px;padding:0;margin:0;list-style:none}}
+#soundInputForm .tone-steps li {{display:flex}}
+#soundInputForm .tone-steps button {{padding:6px 10px}}
+#soundInputForm dialog {{width:min(520px,calc(100% - 36px));box-sizing:border-box;border:1px solid GrayText;border-radius:8px;background:Canvas;color:CanvasText}}
+#soundInputForm dialog::backdrop {{background:#0008}}
+</style>{error_html}
+<form method="post" class="grid surface" id="soundInputForm" data-theme="{h(theme)}" style="--ops-accent:{accent};--ops-accent-hover:{accent_hover};--ops-on-accent:{on_accent}">
+<header><h2>Audio in (Line-in)</h2><p class="meta">Trigger a broadcast or send a message from a connected audio input.</p></header>
+{'<p class="meta">This input is disabled because its previous Send Message action used Sound level. Set up an inband tone rule to send messages, then enable the input.</p>' if mode == "sound_level" and config.get("sound_action") == "message" else ''}
+{sound_input_check("enabled", "1", config.get("enabled", True), "Enable audio input")}
+<div class="input-columns">
+<label class="row">Audio input<select class="control" id="soundInput" name="device_token" required>{''.join(options)}</select></label>
+<label class="row">Detection type<select class="control" id="detectionType" name="detection_type">{mode_options}</select></label>
+</div>
+<input type="hidden" id="soundInputName" name="device_name" value="{h(name)}">
+<input type="hidden" id="soundInputDevice" name="device_id" value="{h(config.get('device_id') or '')}">
+<fieldset id="inputRecipients"><legend>Recipient groups</legend>{recipients}</fieldset>
+<fieldset id="soundLevelFields" class="grid"><legend>Sound level</legend>
+<div class="input-columns">
+<label class="row">Minimum threshold (dB)<input class="control" type="number" step="any" name="minimum_db" value="{h(config.get('minimum_db', 35))}" required></label>
+<label class="row">Maximum threshold (dB)<input class="control" type="number" step="any" min="0" name="maximum_db" value="{h(config.get('maximum_db', ''))}"></label>
+<label class="row">Activation delay (ms)<input class="control" type="number" min="0" name="activation_delay_ms" value="{h(config.get('activation_delay_ms', 150))}"></label>
+<label class="row">Silence timeout (seconds)<input class="control" type="number" min="0" step="0.1" name="silence_timeout" value="{h(config.get('silence_timeout', 5))}"></label>
+</div></fieldset>
+<fieldset id="inbandFields" class="grid"><legend>Inband tone rules</legend>
+<div id="toneRules" class="grid">{tone_html}</div>
+<template id="toneRuleTemplate">{tone_template}</template>
+<dialog id="toneEditor" aria-labelledby="toneEditorTitle">
+<div class="grid">
+<h2 id="toneEditorTitle">Tone</h2>
+<select class="control" id="toneEditorTemplate" aria-label="Choose a template">{dtmf_template_options()}</select>
+<div class="input-columns">
+{''.join(f'<label class="row">Frequency {index} (Hz)<input class="control tone-frequency" type="number" min="300" max="1800" step="any" disabled></label>' for index in range(1, 5))}
+</div>
+<div class="input-actions"><button type="button" id="toneEditorSave">Save tone</button><button type="button" id="toneEditorCancel">Cancel</button></div>
+</div>
+</dialog>
+<button type="button" id="toneAdd">Add tone rule</button></fieldset>
+<fieldset id="contactSettings"><legend>Contact closure</legend>
+<div class="input-columns">
+<label class="row">GPIO device<select class="control" name="gpio_device">
+<option value="">Select a GPIO device</option>
+{"".join(f'<option value="{h(device)}"{" selected" if gpio_device == device else ""}>{h(device)}</option>' for device in gpio_devices)}
+{"" if not gpio_device or gpio_device in gpio_devices else f'<option value="{h(gpio_device)}" selected>{h(gpio_device)}</option>'}
+</select></label>
+<label class="row">GPIO line<input class="control" type="number" min="0" name="gpio_line" value="{gpio_line}" required></label>
+<label class="row">Input bias<select class="control" name="input_bias">
+{"".join(f'<option value="{value}"{" selected" if input_bias == value else ""}>{label}</option>' for value, label in (
+    ("auto", "Auto"), ("pull_up", "Pull-up"), ("pull_down", "Pull-down"), ("disabled", "Disabled")
+))}
+</select></label>
+</div>
+<fieldset><legend>Contact type</legend>
+<div class="input-columns">
+<label class="input-choice"><input type="radio" name="contact_type" value="normally_open"{" checked" if contact_type == "normally_open" else ""}> Normally open</label>
+<label class="input-choice"><input type="radio" name="contact_type" value="normally_closed"{" checked" if contact_type == "normally_closed" else ""}> Normally closed</label>
+</div></fieldset>
+</fieldset>
+<fieldset class="grid"><legend>Broadcast</legend>
+<div class="input-columns">
+<label class="row">Broadcast name<input class="control" name="broadcast_name" maxlength="100" value="{h(config.get('broadcast_name') or '')}"></label>
+<label class="row">Maximum duration (seconds)<input class="control" type="number" min="0" name="maximum_duration" value="{h(config.get('maximum_duration', 0))}"></label>
+</div>
+{sound_input_check("skip_page_tones", "1", config.get("skip_page_tones", True), "Skip pre-page and post-page tones")}
+</fieldset>
+<fieldset class="grid"><legend>Schedule</legend>
+{sound_input_check("schedule_enabled", "1", config.get("schedule_enabled"), "Limit input to scheduled times", control_id="scheduleEnabled")}
+<div id="scheduleFields" class="grid">
+<div class="input-columns">
+<label class="row">Start time<input class="control" type="time" name="schedule_start" value="{h(config.get('schedule_start') or '00:00')}"></label>
+<label class="row">End time<input class="control" type="time" name="schedule_end" value="{h(config.get('schedule_end') or '23:59')}"></label>
+</div>
+<fieldset><legend>Active days</legend><div class="input-checks">{day_checks}</div></fieldset>
+<fieldset><legend>Active months</legend><div class="input-checks">{month_checks}</div></fieldset>
+</div></fieldset>
+<div class="input-actions"><button type="submit">Save</button><a target="_top" href="/admin/manage-endpoints">Cancel</a></div>
+</form>
+<script>
+(() => {{
+    const mode = document.getElementById('detectionType');
+    const sections = {{
+        soundLevelFields: mode => mode === 'sound_level',
+        inbandFields: mode => mode === 'inband_tones',
+        contactSettings: mode => mode === 'contact_closure',
+        inputRecipients: mode => mode !== 'inband_tones'
+    }};
+    function updateMode() {{
+        for (const [id, visible] of Object.entries(sections)) {{
+            const section = document.getElementById(id);
+            section.disabled = section.hidden = !visible(mode.value);
+        }}
+    }}
+    mode.addEventListener('change', updateMode);
+    updateMode();
+
+    function updateGroups(picker) {{
+        const count = picker.querySelectorAll('input:checked').length;
+        picker.querySelector('summary').textContent = count ? count + (count === 1 ? ' group selected' : ' groups selected') : 'Select recipient groups';
+    }}
+    const form = document.getElementById('soundInputForm');
+    form.querySelectorAll('.input-group-picker').forEach(updateGroups);
+    form.addEventListener('change', event => {{
+        const picker = event.target.closest('.input-group-picker');
+        if (picker) updateGroups(picker);
+    }});
+    document.addEventListener('click', event => {{
+        form.querySelectorAll('.input-group-picker[open]').forEach(picker => {{
+            if (!picker.contains(event.target)) picker.open = false;
+        }});
+    }});
+    form.addEventListener('keydown', event => {{
+        const picker = event.target.closest('.input-group-picker[open]');
+        if (event.key === 'Escape' && picker) {{
+            event.preventDefault();
+            picker.open = false;
+            picker.querySelector('summary').focus();
+        }}
+    }});
+
+    const input = document.getElementById('soundInput');
+    const name = document.getElementById('soundInputName');
+    const device = document.getElementById('soundInputDevice');
+    input.addEventListener('change', () => {{
+        const option = input.selectedOptions[0];
+        name.value = option?.dataset.name || '';
+        device.value = option?.dataset.device || '';
+    }});
+    if (input.selectedOptions[0]?.dataset.device) {{
+        device.value = input.selectedOptions[0].dataset.device;
+    }}
+    if (input.selectedOptions[0]?.dataset.name) {{
+        name.value = input.selectedOptions[0].dataset.name;
+    }}
+
+    const schedule = document.getElementById('scheduleEnabled');
+    const scheduleFields = document.getElementById('scheduleFields');
+    function updateSchedule() {{ scheduleFields.hidden = !schedule.checked; }}
+    schedule.addEventListener('change', updateSchedule);
+    updateSchedule();
+
+    const rules = document.getElementById('toneRules');
+    const template = document.getElementById('toneRuleTemplate');
+    const dtmf = {dtmf};
+    const editor = document.getElementById('toneEditor');
+    const toneTemplate = document.getElementById('toneEditorTemplate');
+    const frequencies = [...editor.querySelectorAll('.tone-frequency')];
+    let editedSequence, editedIndex, editorOpener, selectedTemplate;
+
+    function renderSequence(fieldset, sequence) {{
+        fieldset.querySelector('.tone-sequence-value').value = JSON.stringify(sequence);
+        const list = fieldset.querySelector('.tone-steps');
+        list.replaceChildren();
+        sequence.forEach((tone, index) => {{
+            const item = document.createElement('li');
+            const edit = document.createElement('button');
+            edit.type = 'button';
+            edit.dataset.editTone = index;
+            edit.textContent = tone.template ? 'DTMF ' + tone.template : tone.frequencies.join(' + ') + ' Hz';
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.dataset.removeTone = index;
+            remove.textContent = '×';
+            remove.setAttribute('aria-label', 'Remove tone ' + (index + 1));
+            item.append(edit, remove);
+            list.append(item);
+        }});
+    }}
+    function readSequence(fieldset) {{
+        return JSON.parse(fieldset.querySelector('.tone-sequence-value').value);
+    }}
+    rules.querySelectorAll('.tone-sequence').forEach(fieldset => renderSequence(fieldset, readSequence(fieldset)));
+
+    function setFrequencies(values) {{
+        frequencies.forEach((field, index) => {{
+            field.value = values[index] ?? '';
+            field.disabled = false;
+        }});
+    }}
+    toneTemplate.addEventListener('change', () => {{
+        selectedTemplate = toneTemplate.value;
+        setFrequencies(dtmf[selectedTemplate] || []);
+        toneTemplate.value = '';
+    }});
+    frequencies.forEach(field => field.addEventListener('input', () => {{ selectedTemplate = ''; }}));
+    document.getElementById('toneEditorCancel').addEventListener('click', () => editor.close());
+    editor.addEventListener('close', () => {{
+        frequencies.forEach(field => {{ field.disabled = true; }});
+        (editorOpener.isConnected ? editorOpener : editedSequence.querySelector('.tone-step-add')).focus();
+    }});
+    editor.addEventListener('keydown', event => {{
+        if (event.key === 'Enter' && event.target.matches('input')) {{
+            event.preventDefault();
+            document.getElementById('toneEditorSave').click();
+        }}
+    }});
+    document.getElementById('toneEditorSave').addEventListener('click', () => {{
+        frequencies[0].required = !frequencies.some(field => field.value);
+        if (!frequencies.every(field => field.reportValidity())) return;
+        const sequence = readSequence(editedSequence);
+        sequence[editedIndex] = {{
+            template: selectedTemplate,
+            frequencies: frequencies.map(field => field.value).filter(Boolean)
+        }};
+        renderSequence(editedSequence, sequence);
+        editor.close();
+    }});
+    let nextRule = {len(tones)};
+    function updateToneAction(rule) {{
+        const action = rule.querySelector('[name="tone_direction"]').value;
+        const messageFields = rule.querySelector('.tone-message-fields');
+        const confirmationFields = rule.querySelector('.tone-confirmation-fields');
+        const endSequence = rule.querySelector('.tone-end-sequence');
+        const endFields = rule.querySelector('.tone-end-fields');
+        const endWithTone = rule.querySelector('.tone-end-detection').value === 'tone';
+        const silenceFields = rule.querySelector('.tone-end-silence');
+        rule.querySelector('.tone-first-sequence legend').textContent = action === 'paging' ? 'Start tone sequence' : 'Tone sequence';
+        endFields.hidden = endFields.disabled = action !== 'paging';
+        endSequence.hidden = endSequence.disabled = !endWithTone;
+        silenceFields.hidden = endWithTone;
+        silenceFields.querySelector('input').disabled = endWithTone;
+        messageFields.hidden = messageFields.disabled = action !== 'message';
+        confirmationFields.hidden = !rule.querySelector('.tone-confirmation-toggle').checked;
+        confirmationFields.querySelector('select').disabled = confirmationFields.hidden;
+    }}
+    rules.querySelectorAll('.tone-rule').forEach(updateToneAction);
+    rules.addEventListener('change', event => {{
+        if (event.target.matches('[name="tone_direction"], .tone-confirmation-toggle, .tone-end-detection')) {{
+            updateToneAction(event.target.closest('.tone-rule'));
+        }}
+    }});
+    document.getElementById('toneAdd').addEventListener('click', () => {{
+        const rule = template.content.cloneNode(true);
+        rule.querySelector('[name="tone_rule"]').value = nextRule;
+        for (const field of rule.querySelectorAll('[name$="_new"]')) {{
+            field.name = field.name.replace(/new$/, nextRule);
+        }}
+        updateToneAction(rule.querySelector('.tone-rule'));
+        nextRule++;
+        rules.append(rule);
+        rules.lastElementChild.querySelector('select').focus();
+    }});
+    rules.addEventListener('click', event => {{
+        const rule = event.target.closest('.tone-rule');
+        if (!rule) return;
+        if (event.target.matches('.tone-remove')) {{
+            rule.remove();
+            document.getElementById('toneAdd').focus();
+        }} else if (event.target.matches('[data-remove-tone]')) {{
+            const fieldset = event.target.closest('.tone-sequence');
+            const sequence = readSequence(fieldset);
+            sequence.splice(Number(event.target.dataset.removeTone), 1);
+            renderSequence(fieldset, sequence);
+            fieldset.querySelector('.tone-step-add').focus();
+        }} else if (event.target.matches('.tone-step-add, [data-edit-tone]')) {{
+            editedSequence = event.target.closest('.tone-sequence');
+            const sequence = readSequence(editedSequence);
+            editorOpener = event.target;
+            editedIndex = Number(event.target.dataset.editTone ?? sequence.length);
+            const tone = sequence[editedIndex];
+            selectedTemplate = tone?.template || '';
+            setFrequencies(dtmf[selectedTemplate] || tone?.frequencies || []);
+            editor.showModal();
+        }}
+    }});
+}})();
+</script>'''
 
 
-def group_select_options(groups, selected=None):
-    return "".join(f'<option value="{h(group.get("id"))}"{" selected" if str(group.get("id")) == str(selected) else ""}>{h("All Recipients" if str(group.get("id")) == "0" else str(group.get("id")) + " - " + str(group.get("name") or ""))}</option>' for group in groups)
+def sound_input_check(name, value, checked, label, *, control_id="", css_class=""):
+    input_id = f' id="{h(control_id)}"' if control_id else ""
+    input_class = f' class="{h(css_class)}"' if css_class else ""
+    return (
+        f'<label class="input-choice md-checkbox-container"><input type="checkbox" name="{h(name)}" value="{h(value)}"'
+        f'{input_id}{input_class}{" checked" if checked else ""}>'
+        f'<span class="md-checkmark" aria-hidden="true"></span><span class="md-checkbox-text">{h(label)}</span></label>'
+    )
 
 
-def dtmf_template_options(selected=""):
-    keys = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#", "A", "B", "C", "D")
-    return '<option value="">Manual frequencies</option>' + "".join(f'<option value="{key}"{" selected" if key == selected else ""}>DTMF {key}</option>' for key in keys)
+def sound_input_checks(name, options, selected):
+    selected = {str(value) for value in selected}
+    return "".join(sound_input_check(name, value, str(value) in selected, label) for value, label in options)
 
 
-def sound_card_input_config_from_request(request):
-    mode = str(request.form.get("detection_type") or "sound_level")
-    if mode not in {"sound_level", "inband_tones", "contact_closure", "jack_detection"}:
-        raise ValueError("Choose a valid detection type.")
-    minimum = request.form.get("minimum_db", "35")
-    if mode == "sound_level":
+def sound_input_group_dropdown(groups, name, selected):
+    if not groups:
+        return "<p>No groups configured.</p>"
+    options = sorted(
+        ((group["id"], str(group.get("name") or "Unnamed group")) for group in groups),
+        key=lambda option: option[1].casefold(),
+    )
+    return (
+        '<details class="input-group-picker dropdown-checklist"><summary class="control">Select recipient groups</summary>'
+        f'<div class="dropdown-panel">{sound_input_checks(name, options, selected)}</div></details>'
+    )
+
+
+def sound_input_tone_recipients(rule):
+    if "recipients" in rule:
+        return rule["recipients"]
+    recipient = rule.get("recipient")
+    return [str(recipient)] if recipient not in (None, "") else []
+
+
+def sound_input_tone_sequence(rule):
+    if "sequence" in rule:
+        return rule["sequence"]
+    template = rule.get("template") or ""
+    frequencies = rule.get("frequencies") or []
+    return [{"template": template, "frequencies": frequencies}] if template or frequencies else []
+
+
+def sound_input_tone_rules_for_editor(rules):
+    legacy = {}
+    for index, rule in enumerate(rules):
+        direction = rule.get("direction") or "start"
+        if direction in {"start", "end"}:
+            groups = frozenset(map(str, sound_input_tone_recipients(rule)))
+            legacy.setdefault(groups, {"start": [], "end": []})[direction].append(index)
+    pairs = {
+        match["start"][0]: match["end"][0] for match in legacy.values()
+        if len(match["start"]) == len(match["end"]) == 1
+    }
+    paired_ends = set(pairs.values())
+    result = []
+    for index, rule in enumerate(rules):
+        if index in paired_ends:
+            continue
+        direction = rule.get("direction") or "start"
+        if direction not in {"start", "end"}:
+            result.append(rule)
+            continue
+        start = rule if direction == "start" else {}
+        end = rules[pairs[index]] if index in pairs else rule if direction == "end" else {}
+        result.append({
+            **start,
+            "direction": "paging",
+            "recipients": sound_input_tone_recipients(rule),
+            "sequence": sound_input_tone_sequence(start),
+            "end_sequence": sound_input_tone_sequence(end),
+            "end_min_ms": end.get("min_ms", 100),
+            "end_max_ms": end.get("max_ms", ""),
+        })
+    return result
+
+
+def sound_input_tone_rule(groups, index, tone, messages, confirmation_outputs):
+    sequence = h(json.dumps(sound_input_tone_sequence(tone)))
+    end_sequence = h(json.dumps(tone.get("end_sequence") or []))
+    recipients = sound_input_group_dropdown(groups, f"tone_recipients_{index}", sound_input_tone_recipients(tone))
+    direction = tone.get("direction") or "paging"
+    end_with_silence = tone.get("end_detection") == "silence"
+    message_id = str(tone.get("message_id") or "")
+    message_options = "".join(
+        f'<option value="{h(message["id"])}"{" selected" if str(message["id"]) == message_id else ""}>{h(message.get("name") or message["id"])}</option>'
+        for message in messages
+    )
+    confirmation_target = tone.get("confirmation_target") or ""
+    confirmation_options = "".join(
+        f'<option value="{h(target)}"{" selected" if target == confirmation_target else ""}>{h(label)}</option>'
+        for target, label in confirmation_outputs
+    )
+    return f'''<fieldset class="tone-rule grid"><legend>Tone rule</legend>
+<input type="hidden" name="tone_rule" value="{index}">
+<div class="input-columns">
+<label class="row">Action<select class="control" name="tone_direction">
+<option value="paging">Paging</option>
+<option value="message"{" selected" if direction == "message" else ""}>Send Message</option>
+</select></label>
+</div>
+<fieldset class="tone-message-fields grid"{" hidden disabled" if direction != "message" else ""}><legend>Message</legend>
+<label class="row">Saved message<select class="control" name="tone_message_id_{index}" required><option value="">{'Select a message' if message_options else 'No messages configured'}</option>{message_options}</select></label>
+{sound_input_check(f"tone_play_confirmation_{index}", "1", tone.get("play_confirmation_tone"), "Play confirmation tone", css_class="tone-confirmation-toggle")}
+<label class="row tone-confirmation-fields"{" hidden" if not tone.get("play_confirmation_tone") else ""}>Confirmation endpoint<select class="control" name="tone_confirmation_target_{index}" required{" disabled" if not tone.get("play_confirmation_tone") else ""}><option value="">{'Select an output endpoint' if confirmation_options else 'No output endpoints configured'}</option>{confirmation_options}</select></label>
+</fieldset>
+<fieldset><legend>Recipient groups</legend>{recipients}</fieldset>
+<fieldset class="grid tone-sequence tone-first-sequence"><legend>{'Start tone sequence' if direction == 'paging' else 'Tone sequence'}</legend>
+<input type="hidden" class="tone-sequence-value" name="tone_sequence" value="{sequence}">
+<ol class="tone-steps"></ol>
+<button type="button" class="tone-step-add">+ Add tone</button>
+<div class="input-columns">
+<label class="row">Minimum tone duration (ms)<input class="control" name="tone_min_ms" type="number" min="0" step="any" value="{h(tone.get("min_ms", 100))}"></label>
+<label class="row">Maximum tone duration (ms)<input class="control" name="tone_max_ms" type="number" min="0" step="any" value="{h(tone.get("max_ms", ""))}"></label>
+</div>
+</fieldset>
+<fieldset class="grid tone-end-fields"{" hidden disabled" if direction != "paging" else ""}><legend>End</legend>
+<label class="row">Detection type<select class="control tone-end-detection" name="tone_end_detection_{index}">
+<option value="tone">Tone detection</option><option value="silence"{" selected" if end_with_silence else ""}>Silence detection</option>
+</select></label>
+<fieldset class="grid tone-sequence tone-end-sequence"{" hidden disabled" if end_with_silence else ""}><legend>End tone sequence</legend>
+<input type="hidden" class="tone-sequence-value" name="tone_end_sequence_{index}" value="{end_sequence}">
+<ol class="tone-steps"></ol>
+<button type="button" class="tone-step-add">+ Add tone</button>
+<div class="input-columns">
+<label class="row">Minimum tone duration (ms)<input class="control" name="tone_end_min_ms_{index}" type="number" min="0" step="any" value="{h(tone.get("end_min_ms", 100))}"></label>
+<label class="row">Maximum tone duration (ms)<input class="control" name="tone_end_max_ms_{index}" type="number" min="0" step="any" value="{h(tone.get("end_max_ms", ""))}"></label>
+</div>
+</fieldset>
+<label class="row tone-end-silence"{" hidden" if not end_with_silence else ""}>Silence duration (seconds)<input class="control" name="tone_end_silence_{index}" type="number" min="0" step="any" value="{h(tone.get("end_silence_seconds", 15))}" required{" disabled" if not end_with_silence else ""}></label>
+</fieldset>
+<button type="button" class="tone-remove">Remove rule</button>
+</fieldset>'''
+
+
+def dtmf_template_options():
+    return '<option value="" disabled selected>Choose a template</option>' + "".join(
+        f'<option value="{key}">DTMF {key}</option>' for key in SOUND_INPUT_DTMF_KEYS
+    )
+
+
+def sound_input_confirmation_outputs():
+    outputs = [
+        (f"{SOUND_CARD_MODULE}/output-{row['id']}", "Sound card", row["device_name"])
+        for row in sound_card_rows() if str(row.get("direction") or "output").lower() == "output"
+    ]
+    outputs.extend(
+        (f"{MULTICAST_RTP_MODULE}/stream-{row['id']}", "Multicast RTP", row["name"])
+        for row in multicast_rtp_rows() if str(row.get("direction") or "output").lower() == "output"
+    )
+    return [
+        (target, f"{endpoint_type} — {name}")
+        for target, endpoint_type, name in sorted(outputs, key=lambda endpoint: str(endpoint[2]).casefold())
+    ]
+
+
+def play_sound_input_confirmation(target, stop_event):
+    module_name, _, endpoint = target.partition("/")
+    expected_prefix = {SOUND_CARD_MODULE: "output-", MULTICAST_RTP_MODULE: "stream-"}.get(module_name)
+    if not expected_prefix or not endpoint.startswith(expected_prefix) or not endpoint[len(expected_prefix):].isdigit():
+        raise ValueError("Invalid confirmation endpoint.")
+    with loaded_modules_lock:
+        module = loaded_modules.get(module_name)
+    if module is None:
+        raise RuntimeError("Confirmation endpoint module is unavailable.")
+    stream_id = uuid.uuid4().hex
+    state = create_stream_state(stream_id, {module_name: [endpoint]})
+    try:
+        metadata = {"internal_streaming_codec": INTERNAL_STREAMING_CODEC_PCM}
+        if module_name == SOUND_CARD_MODULE:
+            module.handle_dispatch("prepare_audio", stream_id, None, [endpoint], metadata, exact_targets=True)
+        else:
+            module.handle_dispatch("prepare_audio", stream_id, None, [endpoint], metadata)
+        if not state.ready_event.wait(5) or module_name not in state.ready_modules:
+            raise RuntimeError("Confirmation endpoint did not become ready.")
+        samples = [
+            round(8192 * math.sin(math.tau * 1000 * index / ENDPOINT_PCM_SAMPLE_RATE))
+            for index in range(ENDPOINT_PCM_SAMPLES_PER_CHANNEL)
+        ]
+        frame = b"".join(struct.pack("<h", sample) * ENDPOINT_PCM_CHANNELS for sample in samples)
+        frame_duration = ENDPOINT_PCM_SAMPLES_PER_CHANNEL / ENDPOINT_PCM_SAMPLE_RATE
+        started_at = time.monotonic()
+        for index in range(round(3 / frame_duration)):
+            if stop_event.is_set():
+                return
+            module.receive_audio(frame, stream_id)
+            if stop_event.wait(max(0, started_at + (index + 1) * frame_duration - time.monotonic())):
+                return
+        stop_event.wait(0.1)
+    finally:
         try:
-            minimum = float(minimum)
-        except (TypeError, ValueError):
-            raise ValueError("Minimum threshold is required.")
-    for field, label in (("maximum_db", "Maximum threshold"), ("activation_delay_ms", "Activation delay"), ("silence_timeout", "Silence timeout"), ("maximum_duration", "Maximum duration")):
-        value = request.form.get(field, "")
-        if value not in (None, ""):
-            try:
-                if float(value) < 0:
+            module.end_stream(stream_id)
+        finally:
+            pop_stream_state(stream_id)
+
+
+def parse_sound_input_tone_sequence(raw):
+    try:
+        sequence = json.loads(raw)
+        if not isinstance(sequence, list):
+            raise ValueError
+        tones = []
+        for step in sequence:
+            template = step["template"]
+            frequencies = step["frequencies"]
+            if not isinstance(template, str) or not isinstance(frequencies, list) or len(frequencies) > 4:
+                raise ValueError
+            if template:
+                frequencies = sound_card_dtmf_frequencies(template)
+                if not frequencies or template != template.upper():
                     raise ValueError
+            else:
+                frequencies = [float(value) for value in frequencies]
+                if not frequencies or len(set(frequencies)) != len(frequencies) or not all(300 <= value <= 1800 for value in frequencies):
+                    raise ValueError
+            tones.append({"template": template, "frequencies": list(frequencies)})
+        return tones
+    except (TypeError, ValueError, KeyError, OverflowError):
+        raise ValueError("Choose a DTMF template or enter frequencies between 300 and 1800 Hz for each tone.")
+
+
+def sound_input_tone_rule_signature(rule):
+    def sequence_signature(sequence):
+        try:
+            return parse_sound_input_tone_sequence(json.dumps(sequence))
+        except ValueError:
+            return sequence
+
+    def duration_signature(value):
+        if value in (None, ""):
+            return ""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return str(value)
+        return number if math.isfinite(number) else str(value)
+
+    direction = rule.get("direction") or "paging"
+    signature = {
+        "direction": direction,
+        "recipients": frozenset(map(str, sound_input_tone_recipients(rule))),
+        "sequence": sequence_signature(sound_input_tone_sequence(rule)),
+        "min_ms": duration_signature(rule.get("min_ms", 100)),
+        "max_ms": duration_signature(rule.get("max_ms", "")),
+    }
+    if direction == "paging":
+        end_detection = rule.get("end_detection") or "tone"
+        signature["end_detection"] = end_detection
+        if end_detection == "silence":
+            signature["end_silence_seconds"] = duration_signature(rule.get("end_silence_seconds", 15))
+        else:
+            signature.update(
+                end_sequence=sequence_signature(rule.get("end_sequence") or []),
+                end_min_ms=duration_signature(rule.get("end_min_ms", 100)),
+                end_max_ms=duration_signature(rule.get("end_max_ms", "")),
+            )
+    elif direction == "message":
+        signature.update(
+            message_id=str(rule.get("message_id") or ""),
+            play_confirmation_tone=bool(rule.get("play_confirmation_tone")),
+            confirmation_target=rule.get("confirmation_target") or "",
+        )
+    return signature
+
+
+def sound_card_input_config_from_request(request, *, validate=True, existing_tone_rules=()):
+    form = request.form
+    mode = str(form.get("detection_type") or "sound_level")
+    minimum = form.get("minimum_db", "35")
+    if validate:
+        if mode not in {"sound_level", "inband_tones", "contact_closure", "jack_detection"}:
+            raise ValueError("Choose a valid detection type.")
+        if mode == "sound_level":
+            try:
+                minimum = float(minimum)
             except (TypeError, ValueError):
-                raise ValueError(f"{label} must be a non-negative number.")
-    tones = []
-    if mode == "inband_tones":
-        recipients = request.form.getlist("tone_recipient")
-        directions = request.form.getlist("tone_direction")
-        templates = request.form.getlist("tone_template")
-        frequencies = request.form.getlist("tone_frequency")
-        minimums = request.form.getlist("tone_min_ms")
-        maximums = request.form.getlist("tone_max_ms")
-        for index, recipient in enumerate(recipients):
-            freq = [frequencies[index * 4 + offset] for offset in range(4) if frequencies[index * 4 + offset]]
+                raise ValueError("Minimum threshold is required.")
+        for field, label in (("maximum_db", "Maximum threshold"), ("activation_delay_ms", "Activation delay"), ("silence_timeout", "Silence timeout"), ("maximum_duration", "Maximum duration")):
+            value = form.get(field, "")
+            if value not in (None, ""):
+                try:
+                    if float(value) < 0:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    raise ValueError(f"{label} must be a non-negative number.")
+        if mode != "inband_tones" and not form.getlist("recipients"):
+            raise ValueError("Select at least one recipient group.")
+        if mode == "contact_closure":
             try:
-                if any(float(value) <= 0 for value in freq):
-                    raise ValueError
-                if minimums[index] not in (None, "") and float(minimums[index]) < 0:
-                    raise ValueError
-                if maximums[index] not in (None, "") and float(maximums[index]) < 0:
-                    raise ValueError
-            except (TypeError, ValueError, IndexError):
-                raise ValueError("Tone frequencies and durations must be valid non-negative numbers.")
-            if not templates[index] and not freq:
-                continue
-            tones.append({
-                "recipient": str(recipient),
-                "direction": directions[index] if index < len(directions) else "start",
-                "template": templates[index] if index < len(templates) else "",
-                "frequencies": freq,
-                "min_ms": minimums[index] if index < len(minimums) else "100",
-                "max_ms": maximums[index] if index < len(maximums) else "",
-            })
-        if not tones:
-            raise ValueError("Add at least one inband start or end tone rule.")
-    elif not request.form.getlist("recipients"):
-        raise ValueError("Select at least one recipient.")
-    if mode == "contact_closure":
-        try:
-            int(request.form.get("gpio_line"))
-        except (TypeError, ValueError):
-            raise ValueError("Enter a GPIO line number.")
+                int(form.get("gpio_line"))
+            except (TypeError, ValueError):
+                raise ValueError("Enter a GPIO line number.")
+
+    preserve_legacy_rules = any((rule.get("direction") or "start") in {"start", "end"} for rule in existing_tone_rules)
+    if preserve_legacy_rules and mode == "inband_tones":
+        submitted = sound_card_input_config_from_request(request, validate=False)["tone_rules"]
+        existing = sound_input_tone_rules_for_editor(existing_tone_rules)
+        preserve_legacy_rules = (
+            [sound_input_tone_rule_signature(rule) for rule in submitted]
+            == [sound_input_tone_rule_signature(rule) for rule in existing]
+        )
+
+    tones = []
+    if preserve_legacy_rules:
+        tones = existing_tone_rules
+    elif mode == "inband_tones":
+        rule_ids = form.getlist("tone_rule")
+        directions = form.getlist("tone_direction")
+        sequences = form.getlist("tone_sequence")
+        minimums = form.getlist("tone_min_ms")
+        maximums = form.getlist("tone_max_ms")
+        if validate and (
+            len(set(rule_ids)) != len(rule_ids)
+            or any(len(values) != len(rule_ids) for values in (directions, sequences, minimums, maximums))
+        ):
+            raise ValueError("Invalid inband tone rule fields.")
+        message_ids = confirmation_targets = None
+        for rule_id, direction, raw_sequence, min_ms, max_ms in zip(rule_ids, directions, sequences, minimums, maximums):
+            recipients = form.getlist(f"tone_recipients_{rule_id}")
+            end_detection = form.get(f"tone_end_detection_{rule_id}") or "tone"
+            end_with_tone = direction == "paging" and end_detection == "tone"
+            try:
+                sequence = parse_sound_input_tone_sequence(raw_sequence)
+            except ValueError:
+                if validate:
+                    raise
+                sequence = []
+            end_min_ms = form.get(f"tone_end_min_ms_{rule_id}", "100")
+            end_max_ms = form.get(f"tone_end_max_ms_{rule_id}", "")
+            end_sequence = []
+            if end_with_tone:
+                try:
+                    end_sequence = parse_sound_input_tone_sequence(form.get(f"tone_end_sequence_{rule_id}") or "[]")
+                except ValueError:
+                    if validate:
+                        raise
+            if validate:
+                durations = (min_ms, max_ms, end_min_ms, end_max_ms) if end_with_tone else (min_ms, max_ms)
+                try:
+                    if any(value and (not math.isfinite(float(value)) or float(value) < 0) for value in durations):
+                        raise ValueError
+                except (TypeError, ValueError):
+                    raise ValueError("Tone durations must be non-negative numbers.")
+                if direction not in {"paging", "message"}:
+                    raise ValueError("Choose a valid inband tone rule action.")
+                if direction == "paging" and not sequence:
+                    raise ValueError("Add a start tone sequence for each Paging rule.")
+                if end_with_tone and not end_sequence:
+                    raise ValueError("Add an end tone sequence for each Paging rule that ends with tone detection.")
+                if not sequence:
+                    continue
+                if not recipients:
+                    raise ValueError("Select at least one recipient group for each tone rule.")
+            rule = {
+                "recipients": recipients,
+                "direction": direction,
+                "sequence": sequence,
+                "min_ms": min_ms,
+                "max_ms": max_ms,
+            }
+            if direction == "message":
+                message_id = str(form.get(f"tone_message_id_{rule_id}") or "")
+                play_confirmation = form.get(f"tone_play_confirmation_{rule_id}") == "1"
+                target = str(form.get(f"tone_confirmation_target_{rule_id}") or "") if play_confirmation else ""
+                if validate:
+                    if message_ids is None:
+                        message_ids = {str(message["id"]) for message in sip_fetch_messages()}
+                    if message_id not in message_ids:
+                        raise ValueError("Select an available message for each Send Message rule.")
+                    if play_confirmation:
+                        if confirmation_targets is None:
+                            confirmation_targets = dict(sound_input_confirmation_outputs())
+                        if target not in confirmation_targets:
+                            raise ValueError("Select an available confirmation endpoint.")
+                rule.update(message_id=message_id, play_confirmation_tone=play_confirmation, confirmation_target=target)
+            elif direction == "paging":
+                rule["end_detection"] = end_detection
+                if end_with_tone:
+                    rule.update(end_sequence=end_sequence, end_min_ms=end_min_ms, end_max_ms=end_max_ms)
+                elif end_detection == "silence":
+                    seconds = form.get(f"tone_end_silence_{rule_id}", "15")
+                    if validate:
+                        try:
+                            seconds = float(seconds)
+                            if not math.isfinite(seconds) or seconds < 0:
+                                raise ValueError
+                        except (TypeError, ValueError):
+                            raise ValueError("Enter a non-negative silence duration in seconds.")
+                    rule["end_silence_seconds"] = seconds
+                elif validate:
+                    raise ValueError("Choose a valid Paging end detection type.")
+            tones.append(rule)
+        if validate and not tones:
+            raise ValueError("Add at least one inband tone rule.")
     config = {
         "enabled": request.form.get("enabled") == "1",
         "device_id": str(request.form.get("device_id") or ""),
@@ -10811,9 +11518,13 @@ def sound_card_input_config_from_request(request):
 def sound_card_input_config(row):
     try:
         config = json.loads(row.get("config_json") or "{}")
-        return config if isinstance(config, dict) else {}
     except Exception:
         return {}
+    if not isinstance(config, dict):
+        return {}
+    if (config.get("detection_type") or "sound_level") == "sound_level" and config.get("sound_action") == "message":
+        config["enabled"] = False
+    return config
 
 
 def sound_card_dtmf_frequencies(key):
@@ -10881,6 +11592,61 @@ def sound_card_tone_detect(samples, frequencies):
     return True
 
 
+class SoundInputToneSequence:
+    def __init__(self, rule):
+        self.steps = tuple(
+            sound_card_dtmf_frequencies(step.get("template")) if step.get("template")
+            else tuple(sorted(float(value) for value in step.get("frequencies") or [] if value))
+            for step in sound_input_tone_sequence(rule)
+        )
+        self.minimum = float(rule.get("min_ms") or 0) / 1000
+        maximum = rule.get("max_ms")
+        self.maximum = None if maximum in (None, "") else float(maximum) / 1000
+        self.reset()
+
+    def reset(self):
+        self.position = 0
+        self.candidate = None
+        self.hits = 0
+        self.consumed = False
+        self.started_at = 0
+        self.last_detected_at = 0
+        self.last_step_at = 0
+
+    def detect(self, tone, now):
+        if self.position and now - self.last_step_at > 2:
+            self.position = 0
+        released = now - self.last_detected_at >= 0.06
+        if tone is None:
+            if released:
+                self.candidate = None
+            return False
+        if tone != self.candidate or released:
+            self.candidate = tone
+            self.hits = 0
+            self.consumed = False
+            self.started_at = now
+        self.last_detected_at = now
+        if self.consumed:
+            if self.position and tone == self.steps[self.position - 1]:
+                self.last_step_at = now
+            return False
+        self.hits += 1
+        elapsed = now - self.started_at
+        if self.hits < 3 or elapsed < self.minimum or (self.maximum is not None and elapsed > self.maximum):
+            return False
+        self.consumed = True
+        self.last_step_at = now
+        if tone == self.steps[self.position]:
+            self.position += 1
+            if self.position == len(self.steps):
+                self.position = 0
+                return True
+        else:
+            self.position = int(tone == self.steps[0])
+        return False
+
+
 def sound_card_pcm48_stereo_to_mono8(frame):
     samples = struct.unpack("<1920h", bytes(frame[:ENDPOINT_PCM_FRAME_BYTES]))
     mono = []
@@ -10907,12 +11673,6 @@ def sound_card_input_frame_state(endpoint_id, after_sequence=0):
             return None, None, 0.0
         frame = (None, None)
         if state["frames"] and state["sequence"] > after_sequence:
-            # Consume in order so a normally scheduled reader does not throw
-            # away four out of every five 20 ms capture periods. If a reader
-            # genuinely falls behind, skip only the stale backlog. Keep a
-            # small 100 ms jitter window: capture and background playback run
-            # on independent 20 ms clocks, and a two-frame window was narrow
-            # enough for ordinary scheduler jitter to sound like dropouts.
             available = [item for item in state["frames"] if item[0] > after_sequence]
             if len(available) > 5:
                 available = available[-5:]
@@ -11131,8 +11891,15 @@ class BuiltinSoundCardWeb:
                 error = str(exc)
             except Exception as exc:
                 error = "That audio output has already been added." if "duplicate" in str(exc).lower() else str(exc)
-            values["config_json"] = json.dumps(request.form.to_dict(flat=True))
-        return page(self.forms()[form_type]["label"], sip_form_frame(sound_card_input_form_html(values, error) if direction == "input" else sound_card_form_html(values, error)), "endpoints", user)
+            values["config_json"] = json.dumps(
+                sound_card_input_config_from_request(request, validate=False)
+                if direction == "input" else request.form.to_dict(flat=True)
+            )
+        body = (
+            sound_card_input_form_html(values, error, theme=user.get("theme"), accent_color=user.get("accent_color"))
+            if direction == "input" else sound_card_form_html(values, error)
+        )
+        return page(self.forms()[form_type]["label"], sip_form_frame(body), "endpoints", user)
 
     def render_action(self, action, endpoint_id, request, conn_factory, page, user):
         ensure_sound_card_schema()
@@ -11153,7 +11920,9 @@ class BuiltinSoundCardWeb:
                     name = str(request.form.get("device_name") or "").strip()
                     if not token or not name:
                         raise ValueError("Select an audio input.")
-                    config = sound_card_input_config_from_request(request)
+                    config = sound_card_input_config_from_request(
+                        request, existing_tone_rules=sound_card_input_config(row).get("tone_rules") or (),
+                    )
                     sip_execute(f"UPDATE `{SOUND_CARD_TABLE}` SET device_token=%s, device_name=%s, config_json=%s WHERE id=%s", (token, name, json.dumps(config), row_id))
                     return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
                 token = str(request.form.get("device_token") or "").strip()
@@ -11186,12 +11955,18 @@ class BuiltinSoundCardWeb:
                 "device_token": request.form.get("device_token", ""),
                 "device_name": request.form.get("device_name", ""),
                 "volume": request.form.get("volume", ""),
-                "config_json": json.dumps(request.form.to_dict(flat=True)),
+                "config_json": json.dumps(
+                    sound_card_input_config_from_request(request, validate=False)
+                    if kind == "input" else request.form.to_dict(flat=True)
+                ),
             })
         if action == "delete":
             body = f'<form method="post" class="grid surface"><p class="meta">Delete {h(row.get("device_name") or endpoint_id)}?</p><button class="danger" type="submit">Delete Endpoint</button></form>'
         else:
-            body = sound_card_input_form_html(row, error) if kind == "input" else sound_card_form_html(row, error)
+            body = (
+                sound_card_input_form_html(row, error, theme=user.get("theme"), accent_color=user.get("accent_color"))
+                if kind == "input" else sound_card_form_html(row, error)
+            )
         return page("Endpoint Action", sip_form_frame(body), "endpoints", user)
 
     def render_settings(self, request, conn_factory, page, user):
@@ -11225,8 +12000,6 @@ class SoundCardPlayback:
                     "-r", str(self.sample_rate), "-c", str(self.channels),
                     "--period-size", str(period_frames),
                     "--buffer-size", str(buffer_frames),
-                    # Start as soon as the first 20 ms period is available
-                    # instead of waiting for the entire buffer to fill.
                     "--start-delay", str(-ENDPOINT_PCM_FRAME_MS * 1000),
                 ],
                 stdin=subprocess.PIPE,
@@ -11628,10 +12401,44 @@ class BuiltinSoundCardModule:
         starting_groups = set()
         start_generations = {}
         triggered = set()
-        tone_states = {}
         start_retry_after = {}
         last_sound = 0.0
         loud_since = None
+        mode = str(config.get("detection_type") or "sound_level")
+        tone_rules = []
+        if mode == "inband_tones":
+            for rule in config.get("tone_rules") or []:
+                direction = rule.get("direction") or "start"
+                detectors = {}
+                silence_seconds = None
+                try:
+                    detectors["start" if direction == "paging" else direction] = SoundInputToneSequence(rule)
+                    if direction == "paging":
+                        if rule.get("end_detection") == "silence":
+                            silence_seconds = float(rule.get("end_silence_seconds", 15))
+                        else:
+                            detectors["end"] = SoundInputToneSequence({
+                                "sequence": rule.get("end_sequence") or [],
+                                "min_ms": rule.get("end_min_ms", 100),
+                                "max_ms": rule.get("end_max_ms", ""),
+                            })
+                except (TypeError, ValueError):
+                    continue
+                if all(detector.steps and all(detector.steps) for detector in detectors.values()):
+                    tone_rules.append((rule, detectors, silence_seconds))
+        tone_detectors = [detector for _, detectors, _ in tone_rules for detector in detectors.values()]
+        tone_patterns = sorted({step for detector in tone_detectors for step in detector.steps}, key=lambda step: (-len(step), step))
+        if any(len(detector.steps) > 1 for detector in tone_detectors):
+            tone_patterns.extend(
+                pair for pair in map(sound_card_dtmf_frequencies, SOUND_INPUT_DTMF_KEYS) if pair not in tone_patterns
+            )
+        track_silence = any(
+            seconds is not None
+            or (rule.get("direction") == "message" and rule.get("play_confirmation_tone") and rule.get("confirmation_target"))
+            for rule, _, seconds in tone_rules
+        )
+        input_silence = (None, 0.0)
+        confirmation_lock = threading.Lock()
         cutoff_until_clear = False
         started_at = 0.0
         jack_available = True
@@ -11649,6 +12456,40 @@ class BuiltinSoundCardModule:
             end = str(config.get("schedule_end") or "23:59")
             current = now.strftime("%H:%M")
             return start <= current <= end if start <= end else current >= start or current <= end
+
+        def send_tone_message(rule):
+            if stop_event.is_set() or not schedule_active():
+                return
+            try:
+                groups, _ = apply_all_recipients_policy(sound_input_tone_recipients(rule))
+                broadcast_id = input_module_send_message(
+                    SOUND_CARD_MODULE, rule.get("message_id"), "0" if "0" in groups.split(".") else groups,
+                    sender=str(row.get("device_name") or "Sound card"),
+                )
+            except Exception as exc:
+                log(f"sound card input message send failed endpoint={row.get('id')}: {exc}")
+                return
+            confirmation_target = rule.get("confirmation_target")
+            if not rule.get("play_confirmation_tone") or not confirmation_target:
+                return
+            try:
+                while not stop_event.is_set():
+                    delivery = sip_query_all("SELECT delivery FROM broadcasts WHERE id=%s", (broadcast_id,))
+                    status = str(delivery[0].get("delivery") or "pending").lower() if delivery else ""
+                    if status == "sent":
+                        break
+                    if status != "pending" or stop_event.wait(0.5):
+                        return
+                while not stop_event.is_set():
+                    with confirmation_lock:
+                        silent_since, last_frame_at = input_silence
+                        now = time.monotonic()
+                        if silent_since is not None and now - silent_since >= 2 and now - last_frame_at <= 0.25:
+                            play_sound_input_confirmation(confirmation_target, stop_event)
+                            return
+                    stop_event.wait(0.05)
+            except Exception as exc:
+                log(f"sound card input confirmation failed broadcast={broadcast_id} endpoint={confirmation_target}: {exc}")
 
         def start_group(group):
             group = str(group or "").strip()
@@ -11720,6 +12561,7 @@ class BuiltinSoundCardModule:
 
         capture = None
         capture_sequence = 0
+        last_tone_frame_at = 0.0
         try:
             capture = sound_card_input_capture_acquire(device)
             while not stop_event.is_set() and sound_system_is_enabled():
@@ -11738,7 +12580,14 @@ class BuiltinSoundCardModule:
                 peak = max((abs(value) for value in samples), default=0)
                 db = max(0, 96 + 20 * math.log10(max(peak, 1) / 32768))
                 now = time.monotonic()
-                mode = str(config.get("detection_type") or "sound_level")
+                if track_silence:
+                    silent_since, last_frame_at = input_silence
+                    if peak <= 1:
+                        if silent_since is None or now - last_frame_at > 0.25:
+                            silent_since = now
+                    else:
+                        silent_since = None
+                    input_silence = (silent_since, now)
                 if mode == "jack_detection" and now >= next_jack_check:
                     jack_available = sound_card_alsa_jack_available(device)
                     next_jack_check = now + 1
@@ -11748,7 +12597,9 @@ class BuiltinSoundCardModule:
                         stop_group(group)
                     triggered.clear()
                     loud_since = None
-                    cutoff_until_clear = True
+                    cutoff_until_clear = mode != "inband_tones"
+                    for detector in tone_detectors:
+                        detector.reset()
                     continue
                 if mode == "sound_level":
                     minimum = float(config.get("minimum_db", 35))
@@ -11785,47 +12636,36 @@ class BuiltinSoundCardModule:
                         for group in config.get("recipients") or []:
                             start_group(group)
                 elif mode == "inband_tones":
-                    for index, rule in enumerate(config.get("tone_rules") or []):
-                        freqs = rule.get("frequencies") or []
-                        if rule.get("template"):
-                            freqs = sound_card_dtmf_frequencies(rule.get("template"))
-                        key = f"tone:{index}"
-                        state = tone_states.setdefault(key, {"since": None, "last_detected": 0.0, "hits": 0, "fired": False})
-                        detected = bool(freqs and sound_card_tone_detect(mono_samples, freqs))
-                        if detected:
-                            if not state["hits"]:
-                                state["since"] = now
-                            state["hits"] = min(3, state["hits"] + 1)
-                            state["last_detected"] = now
-                        elif state["hits"] and now - state["last_detected"] > 0.12:
-                            state["since"] = None
-                            state["last_detected"] = 0.0
-                            state["hits"] = 0
-                            state["fired"] = False
+                    if now - last_tone_frame_at > 0.25:
+                        for detector in tone_detectors:
+                            detector.reset()
+                    last_tone_frame_at = now
+                    detected_tone = next((step for step in tone_patterns if sound_card_tone_detect(mono_samples, step)), None)
+                    silent_since, _ = input_silence
+                    for rule, detectors, silence_seconds in tone_rules:
+                        actions = [action for action, detector in detectors.items() if detector.detect(detected_tone, now)]
+                        if silence_seconds is not None and silent_since is not None and now - silent_since >= silence_seconds:
+                            actions.append("end")
+                        if not actions:
                             continue
-                        if not state["hits"] or state["since"] is None:
+                        direction = actions[0]
+                        if direction == "message":
+                            threading.Thread(target=send_tone_message, args=(rule,), daemon=True).start()
                             continue
-                        elapsed_ms = (now - state["since"]) * 1000
-                        try:
-                            minimum_ms = max(0.0, float(rule.get("min_ms") or 0))
-                        except (TypeError, ValueError):
-                            minimum_ms = 100.0
-                        maximum_ms = rule.get("max_ms")
-                        try:
-                            maximum_ms = None if maximum_ms in (None, "") else max(0.0, float(maximum_ms))
-                        except (TypeError, ValueError):
-                            maximum_ms = None
-                        valid_duration = state["hits"] >= 3 and elapsed_ms >= minimum_ms and (maximum_ms is None or elapsed_ms <= maximum_ms)
-                        if valid_duration and not state["fired"]:
-                            state["fired"] = True
-                            group = str(rule.get("recipient") or "")
-                            direction = str(rule.get("direction") or "start")
+                        groups = sound_input_tone_recipients(rule)
+                        if "end" in actions and rule.get("direction") == "paging":
+                            with sessions_lock:
+                                page_active = any(str(group) in sessions or str(group) in starting_groups for group in groups)
+                            if page_active or cutoff_until_clear:
+                                direction = "end"
+                            elif direction == "end":
+                                continue
+                        for group in groups:
                             if direction == "start" and not cutoff_until_clear:
                                 start_group(group)
                             elif direction == "end":
                                 stop_group(group)
                                 cutoff_until_clear = False
-                            if direction == "end":
                                 triggered = {item for item in triggered if not item.startswith(f"{group}:start:")}
                     last_sound = now if peak > 100 else last_sound
                 elif mode == "contact_closure":
@@ -11900,13 +12740,13 @@ class BuiltinSoundCardModule:
         for channel in output_channels:
             channel.stop()
 
-    def handle_dispatch(self, action, stream_id, msg_id, sub_targets, metadata=None):
+    def handle_dispatch(self, action, stream_id, msg_id, sub_targets, metadata=None, *, exact_targets=False):
         if action not in {"prepare_audio", "prepare_livepage"}:
             return
         if not sound_system_is_enabled():
             mark_failed(SOUND_CARD_MODULE, stream_id)
             return
-        rows = sound_card_rows_for_targets(sub_targets)
+        rows = sound_card_rows_for_targets(sub_targets, exact=exact_targets)
         codec = (metadata or {}).get("internal_streaming_codec") or configured_internal_streaming_codec()
         linein_broadcast = multicast_broadcast_is_linein(action, metadata, msg_id)
         outputs = []
@@ -12070,6 +12910,11 @@ def is_8k_ulaw(file_path):
 
 
 def resolve_audio_file(audio_file):
+    from srv.plugin_audio import is_reference, resolve_clip
+
+    if is_reference(audio_file):
+        clip = resolve_clip(audio_file)
+        return str(clip) if clip else None
     candidate = Path(audio_file)
     if candidate.is_file():
         return str(candidate)
@@ -12100,12 +12945,9 @@ def audio_frames(audio_files_str):
     for audio_file in split_audio_entries(audio_files_str):
         if not audio_file:
             continue
-        if audio_file.startswith("%silence(") and audio_file.endswith(")"):
-            try:
-                duration = float(audio_file[9:-1])
-            except ValueError:
-                continue
-            for _ in range(int(duration * 8000 / 160)):
+        silence_frames = silence_duration(audio_file, frame_ms=20)
+        if silence_frames is not None:
+            for _ in range(silence_frames):
                 yield b"\xff" * 160
             continue
         tts_payload = decode_tts_token(audio_file)
@@ -12165,12 +13007,9 @@ def endpoint_pcm_audio_frames(audio_files_str):
     for audio_file in split_audio_entries(audio_files_str):
         if not audio_file:
             continue
-        if audio_file.startswith("%silence(") and audio_file.endswith(")"):
-            try:
-                duration = float(audio_file[9:-1])
-            except ValueError:
-                continue
-            for _ in range(int(duration * 1000 / ENDPOINT_PCM_FRAME_MS)):
+        silence_frames = silence_duration(audio_file, frame_ms=ENDPOINT_PCM_FRAME_MS)
+        if silence_frames is not None:
+            for _ in range(silence_frames):
                 yield ENDPOINT_PCM_SILENCE_FRAME
             continue
         tts_payload = decode_tts_token(audio_file)
@@ -12245,7 +13084,10 @@ def developer_audio_frames(internal_codec):
         token = encode_tts_token({
             "engine": voice["engine"],
             "voice": voice["voice"],
-            "text": "Development mode enabled",
+            "text": (
+                "WARNING! Developer mode is enabled on this system. "
+                "Do not use this system for production use."
+            ),
         })
         with contextlib.closing(internal_stream_audio_frames(token, internal_codec)) as frames:
             try:
@@ -12384,6 +13226,7 @@ def hydrate_active_record_from_history(record):
                 "icon",
                 "color",
                 "vendor_specific",
+                "font",
                 "type",
                 "expires",
                 "issued",
@@ -12569,11 +13412,8 @@ def discover_modules():
 
 
 def endpoint_module_registry_columns(cur):
-    try:
-        cur.execute("SHOW COLUMNS FROM endpointmodulesloaded")
-        return {row[0] for row in cur.fetchall()}
-    except Exception:
-        return set()
+    cur.execute("SHOW COLUMNS FROM endpointmodulesloaded")
+    return {row[0].lower() for row in cur.fetchall()}
 
 
 def ensure_module_registry_table():
@@ -12606,7 +13446,11 @@ def ensure_module_registry_table():
             }
             for column, sql in additions.items():
                 if column not in columns:
-                    cur.execute(f"ALTER TABLE endpointmodulesloaded ADD COLUMN {sql}")
+                    try:
+                        cur.execute(f"ALTER TABLE endpointmodulesloaded ADD COLUMN {sql}")
+                    except pymysql.err.OperationalError as exc:
+                        if not exc.args or exc.args[0] != pymysql.constants.ER.DUP_FIELDNAME:
+                            raise
         conn.commit()
     finally:
         conn.close()
@@ -12878,6 +13722,14 @@ def ensure_message_vendor_schema():
             message_columns = {row[0] for row in cur.fetchall()}
             if "vendor_specific" not in message_columns:
                 cur.execute("ALTER TABLE messages ADD COLUMN vendor_specific TEXT DEFAULT NULL")
+            if "font" not in message_columns:
+                cur.execute("ALTER TABLE messages ADD COLUMN font VARCHAR(255) DEFAULT NULL")
+            cur.execute("SHOW COLUMNS FROM messages LIKE 'image'")
+            messages_image = cur.fetchone()
+            if messages_image is None:
+                cur.execute("ALTER TABLE messages ADD COLUMN image TEXT DEFAULT NULL")
+            elif "text" not in str(messages_image[1] or "").lower():
+                cur.execute("ALTER TABLE messages MODIFY COLUMN image TEXT DEFAULT NULL")
             cur.execute("SHOW COLUMNS FROM messages LIKE 'audio'")
             message_audio = cur.fetchone()
             if message_audio and "text" not in str(message_audio[1] or "").lower():
@@ -12888,6 +13740,14 @@ def ensure_message_vendor_schema():
                 cur.execute("ALTER TABLE broadcasts ADD COLUMN vendor_specific TEXT DEFAULT NULL")
             else:
                 cur.execute("ALTER TABLE broadcasts MODIFY COLUMN vendor_specific TEXT DEFAULT NULL")
+            if "font" not in broadcast_columns:
+                cur.execute("ALTER TABLE broadcasts ADD COLUMN font VARCHAR(255) DEFAULT NULL")
+            cur.execute("SHOW COLUMNS FROM broadcasts LIKE 'image'")
+            broadcasts_image = cur.fetchone()
+            if broadcasts_image is None:
+                cur.execute("ALTER TABLE broadcasts ADD COLUMN image TEXT DEFAULT NULL")
+            elif "text" not in str(broadcasts_image[1] or "").lower():
+                cur.execute("ALTER TABLE broadcasts MODIFY COLUMN image TEXT DEFAULT NULL")
             cur.execute("SHOW COLUMNS FROM broadcasts LIKE 'audio'")
             broadcast_audio = cur.fetchone()
             if broadcast_audio and "text" not in str(broadcast_audio[1] or "").lower():
@@ -13664,6 +14524,8 @@ def deliver_broadcast(stream_id, broadcast_id):
     if not broadcast:
         log(f"handle_broadcast missing broadcast={broadcast_id}")
         return "failed"
+    if record_is_bell(broadcast) and not read_bells_enabled(get_db_connection):
+        return "dropped"
     broadcast, should_drop, recipients_changed = apply_broadcast_recipient_policy(broadcast)
     if recipients_changed:
         try:
@@ -13676,16 +14538,30 @@ def deliver_broadcast(stream_id, broadcast_id):
     if active_broadcast_stop_requested(broadcast_id):
         return "stopped"
     targets = broadcast_target_tokens(broadcast)
+    broadcast["shortmessage"] = developer_short_message(broadcast.get("shortmessage") or "")
+    msg_type = broadcast.get("type")
+    internal_codec = configured_internal_streaming_codec() if is_audio_type(msg_type) else None
+
+    try:
+        from srv.email_delivery import queue_broadcast_email
+
+        email_queued = queue_broadcast_email(broadcast, targets, internal_codec)
+    except Exception as exc:
+        email_queued = False
+        log(f"Could not queue broadcast email for {broadcast_id}: {type(exc).__name__}")
     desktop_targeted = any(
         token == "guest" or str(token or "").strip().startswith("user/")
         for token in targets
     )
     if not targets:
+        if email_queued:
+            return "sent"
         log(f"handle_broadcast no_targets stream={stream_id} broadcast={broadcast_id} groups={broadcast.get('groups')}")
         return "failed"
-    broadcast["shortmessage"] = developer_short_message(broadcast.get("shortmessage") or "")
-    msg_type = broadcast.get("type")
     audio_files = broadcast.get("audio") or ""
+    from srv.web.font_support import system_fonts
+    selected_font = str(broadcast.get("font") or "").strip()
+    font_record = system_fonts().get(selected_font)
     metadata = {
         "broadcast_id": broadcast_id,
         "groups": str(broadcast.get("groups") or ""),
@@ -13699,10 +14575,13 @@ def deliver_broadcast(stream_id, broadcast_id):
         "issued": broadcast.get("issued"),
         "shortmessage": broadcast.get("shortmessage") or "",
         "longmessage": broadcast.get("longmessage") or "",
+        "audio": audio_files,
+        "image": broadcast.get("image") or "",
         "color": broadcast.get("color") or "",
+        "font": selected_font,
+        "font_url": f"/message-fonts/{font_record['id']}" if font_record else "",
     }
-    if is_audio_type(msg_type):
-        internal_codec = configured_internal_streaming_codec()
+    if internal_codec is not None:
         use_pcm = internal_streaming_uses_pcm(internal_codec)
         metadata.update(internal_stream_audio_metadata(internal_codec))
         gen = broadcast_audio_frames(audio_files, internal_codec)
@@ -13722,12 +14601,10 @@ def deliver_broadcast(stream_id, broadcast_id):
             try:
                 desktop_sock, desktop_result = start_desktop_broadcast_stream(
                     broadcast_id,
-                    codec="mulaw",
-                    sample_rate=8000,
+                    codec=internal_codec if use_pcm else "mulaw",
+                    sample_rate=ENDPOINT_PCM_SAMPLE_RATE if use_pcm else 8000,
                     broadcast=broadcast,
                 )
-                if desktop_sock is not None:
-                    desktop_sock.settimeout(1.0)
             except Exception as exc:
                 desktop_sock = None
                 desktop_result = {}
@@ -13797,9 +14674,10 @@ def deliver_broadcast(stream_id, broadcast_id):
                         recording = None
                 if desktop_sock is not None:
                     try:
-                        send_stream_frame(desktop_sock, legacy_frame)
+                        send_stream_frame(desktop_sock, frame)
                     except Exception as exc:
                         log(f"desktop broadcast frame error broadcast={broadcast_id}: {exc}")
+                        desktop_sock.close()
                         desktop_sock = None
                 if target_map:
                     deliver_endpoint_frame(frame)
@@ -14340,6 +15218,11 @@ def handle_ipc_client(conn):
         if not parts:
             return
         command = parts[0]
+        if command == "PLUGIN_SIP":
+            from srv.plugin_sip import handle_ipc
+
+            handle_ipc(conn, parts)
+            return
         log(f"handle_ipc_client command={command} parts={parts}")
         if command in {"PREPARELIVE", "PREPARELIVEPCM"}:
             page_debug(f"ipc_preparelive_received parts={parts}")

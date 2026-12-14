@@ -1,7 +1,7 @@
 PyMySQL
 python-dotenv
 mysql-connector-python
-Flask
+Flask>=3.1
 waitress
 argon2-cffi
 av
@@ -11,3 +11,10 @@ authlib
 python3-saml
 google-auth[requests]
 gssapi
+opentype-sanitizer
+markdown-it-py>=4,<5
+reportlab>=4,<5
+cryptography
+webauthn>=3.0.1,<4
+wasmtime>=39
+tzdata; platform_system == "Windows"

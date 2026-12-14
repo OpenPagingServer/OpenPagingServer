@@ -32,6 +32,8 @@ def rtp_sockname(sock):
         return "unknown"
 
 class RTPSession:
+    dtmf_debounce_seconds = 0.15
+
     def __init__(self, target_ip, target_port, payload_generator=None, on_finish=None, rtp_socket=None):
         self.target_ip = target_ip
         self.target_port = target_port
@@ -87,9 +89,18 @@ class RTPSession:
             self.finished_dtmf_event_time = 0
             self.finished_dtmf_event_timestamp = None
 
+    def inherit_dtmf_event(self, previous):
+        with previous.lock:
+            self.active_dtmf_event = previous.active_dtmf_event
+            self.active_dtmf_event_time = previous.active_dtmf_event_time
+            self.active_dtmf_event_timestamp = previous.active_dtmf_event_timestamp
+            self.finished_dtmf_event = previous.finished_dtmf_event
+            self.finished_dtmf_event_time = previous.finished_dtmf_event_time
+            self.finished_dtmf_event_timestamp = previous.finished_dtmf_event_timestamp
+
     def _append_digit(self, d):
         now = time.time()
-        if now - self.last_dtmf_time < 0.15:
+        if now - self.last_dtmf_time < self.dtmf_debounce_seconds:
             return
         self.last_dtmf_time = now
         with self.lock:

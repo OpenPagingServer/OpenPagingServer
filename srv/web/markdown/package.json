@@ -1,0 +1,20 @@
+{
+  "private": true,
+  "scripts": {
+    "build": "esbuild message-markdown.js --bundle --minify --outfile=../assets/message-markdown.js"
+  },
+  "dependencies": {
+    "prosemirror-commands": "1.7.2",
+    "prosemirror-history": "1.5.2",
+    "prosemirror-inputrules": "1.7.0",
+    "prosemirror-keymap": "1.2.3",
+    "prosemirror-markdown": "1.14.0",
+    "prosemirror-model": "1.25.13",
+    "prosemirror-schema-list": "1.6.1",
+    "prosemirror-state": "1.4.4",
+    "prosemirror-view": "1.44.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

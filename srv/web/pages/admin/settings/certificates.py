@@ -1136,13 +1136,14 @@ def handle_request():
                     renew_record = certificate_record(renew_certificate_id) if renew_certificate_id else None
                     if renew_certificate_id and (not renew_record or not renew_record.get("certbot_name")):
                         raise ValueError("The Certbot-managed certificate was not found.")
+                    verification_method = request.form.get("verification_method")
+                    if not verification_method and renew_record:
+                        verification_method = renew_record.get("certbot_mode")
                     job = start_certbot_job(
                         request.form.getlist("hostnames"),
                         existing_certbot_name=renew_record.get("certbot_name") if renew_record else None,
                         renew_certificate_id=renew_record.get("id") if renew_record else None,
-                        verification_method=(
-                            renew_record.get("certbot_mode") if renew_record else request.form.get("verification_method")
-                        ) or "dns",
+                        verification_method=verification_method or "dns",
                     )
                 else:
                     job_id = str(request.form.get("job_id") or "").strip()

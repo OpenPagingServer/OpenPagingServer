@@ -4,12 +4,14 @@ import threading
 import time
 from collections import deque
 from datetime import datetime
+from pathlib import Path
 
 from flask import Flask, Response, jsonify, request
 
 import endpoints
 from group_features import apply_all_recipients_policy
 from broadcasts import (
+    image_web_url,
     create_custom_broadcast,
     expire_any_message_rule_broadcasts,
     expire_message_rule_broadcasts,
@@ -49,6 +51,7 @@ CUSTOM_MESSAGE_FIELDS = {
     "expires",
     "priority",
     "vendor_specific",
+    "font",
 }
 
 
@@ -339,7 +342,7 @@ def messages():
     ensure_message_vendor_schema()
     rows = query_all(
         """
-        SELECT messageid, name, type, shortmessage, longmessage, color, audio, expires, priority, vendor_specific
+        SELECT messageid, name, type, shortmessage, longmessage, color, audio, image, expires, priority, vendor_specific, font
         FROM messages
         ORDER BY name ASC
         """
@@ -385,6 +388,9 @@ def send_message():
     if priority_error:
         return jsonify(error=priority_error), 400
     overrides = {}
+    if "font" in payload:
+        from srv.web.font_support import normalize_message_font
+        overrides["font"] = normalize_message_font(payload.get("font"))
     if priority:
         overrides["priority"] = priority
     vendor_specific = request_vendor_specific(payload, module_id)
@@ -410,6 +416,16 @@ def send_custom_message_payload(payload, _token, module_id, sender, group_id):
     if priority_error:
         return jsonify(error=priority_error), 400
     values = {key: payload.get(key, "") for key in CUSTOM_MESSAGE_FIELDS}
+    image = values.get("image")
+    if image is not None and not isinstance(image, str):
+        return jsonify(error="image must be an asset name, web URL, or absolute local path"), 400
+    image = (image or "").strip()
+    if image and any(char in image for char in "/\\:") and not image_web_url(image):
+        if not module_id or not Path(image).is_absolute() or image.startswith(("//", "\\\\")):
+            return jsonify(error="A local image path must be absolute and supplied by an input module"), 400
+    values["image"] = image
+    from srv.web.font_support import normalize_message_font
+    values["font"] = normalize_message_font(values.get("font"))
     values["type"] = msg_type
     values["name"] = values.get("name") or "Custom message"
     values["priority"] = priority or "Normal"

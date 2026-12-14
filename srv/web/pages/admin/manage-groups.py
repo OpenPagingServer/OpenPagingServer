@@ -4,7 +4,7 @@ from srv.web.pages.messages.form_common import _audio_file_picker_item_html, _au
 
 
 GROUPS_STYLE = r"""
-body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:300; background-color:#FFF; height:100%; }
+body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; }
 #sidebar { width:220px; background-color:var(--ops-accent); color:#FFF; height:100vh; position:fixed; top:0; left:0; display:flex; flex-direction:column; box-shadow:2px 0 8px rgba(0,0,0,0.2); transition:transform 0.3s ease; z-index:1200; }
 @media (max-width:767px){ #sidebar{ transform:translateX(-100%); } #sidebar.open{ transform:translateX(0); } }
 #sidebar h2 { text-align:center; padding:20px 0; margin:0; font-weight:500; background-color:var(--ops-accent-hover); font-size:1.2em; color:#FFF; }
@@ -66,6 +66,7 @@ body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:3
 .tl-controls .btn-primary{justify-content:center;padding:10px;width:42px;height:42px;}
 .field-group{display:grid;grid-template-columns:1fr;gap:10px;}
 .checkbox-list{display:flex;flex-direction:column;gap:8px;}
+.checkbox-list[hidden]{display:none;}
 .md-checkbox-container{display:flex;align-items:center;position:relative;cursor:pointer;font-size:14px;font-weight:500;color:#555;user-select:none;width:100%;padding:5px 0;gap:12px;}
 .md-checkbox-container input{position:absolute;opacity:0;cursor:pointer;height:0;width:0;}
 .md-checkmark{position:relative;display:inline-block;flex:0 0 auto;height:20px;width:20px;background-color:#fff;border:2px solid #5f6368;border-radius:2px;transition:all 0.2s;}
@@ -469,6 +470,7 @@ def handle_request():
         abort(403)
     ensure_group_feature_schema()
     ctx = legacy_user_context(user)
+    show_bells = bells_enabled(ctx["settings"])
     demo = demo_mode_enabled()
     conn = db()
     try:
@@ -501,10 +503,20 @@ def handle_request():
             name = request.form.get("name", "").strip()
             members = [item.strip() for item in request.form.getlist("members[]") if item.strip() in allowed]
             monitor_members = [item.strip() for item in request.form.getlist("monitor_members[]") if item.strip() in allowed]
-            monitor_categories = serialize_monitor_categories(request.form.getlist("monitor_categories[]"))
+            categories = request.form.getlist("monitor_categories[]")
+            previous_group = all_group_lookup.get(gid, {})
+            if not show_bells:
+                categories = [category for category in categories if category != "bells"]
+                if "bells" in previous_group.get("monitor_categories", ()):
+                    categories.append("bells")
+            monitor_categories = serialize_monitor_categories(categories)
             page_pre_tone = request.form.get("page_pre_tone", "").strip()
             page_post_tone = request.form.get("page_post_tone", "").strip()
+            record_pages = "1" if request.form.get("record_pages") else "0"
+            record_linein = "1" if request.form.get("record_linein") else "0"
             suspend_bells = "1" if request.form.get("suspend_bells_on_emergency") else "0"
+            if not show_bells:
+                suspend_bells = "1" if previous_group.get("suspend_bells_on_emergency") else "0"
             hidden_from_users = "1" if request.form.get("hidden_from_users") else "0"
             show_hidden_to_admins = "1" if request.form.get("show_hidden_to_admins") else "0"
             if name:
@@ -515,6 +527,8 @@ def handle_request():
                     monitor_categories,
                     page_pre_tone,
                     page_post_tone,
+                    record_pages,
+                    record_linein,
                     suspend_bells,
                     hidden_from_users,
                     show_hidden_to_admins,
@@ -522,7 +536,7 @@ def handle_request():
                 if not gid:
                     gid = next_group_id()
                     columns = table_columns("groups")
-                    insert_columns = ["id", "name", "members", "monitor_members", "monitor_categories", "page_pre_tone", "page_post_tone", "suspend_bells_on_emergency", "hidden_from_users", "show_hidden_to_admins"]
+                    insert_columns = ["id", "name", "members", "monitor_members", "monitor_categories", "page_pre_tone", "page_post_tone", "record_pages", "record_linein", "suspend_bells_on_emergency", "hidden_from_users", "show_hidden_to_admins"]
                     insert_values = [gid, *params]
                     if "owner_user_id" in columns:
                         insert_columns.append("owner_user_id")
@@ -535,7 +549,7 @@ def handle_request():
                     execute(
                         """
                         UPDATE `groups`
-                        SET name=%s, members=%s, monitor_members=%s, monitor_categories=%s, page_pre_tone=%s, page_post_tone=%s, suspend_bells_on_emergency=%s, hidden_from_users=%s, show_hidden_to_admins=%s
+                        SET name=%s, members=%s, monitor_members=%s, monitor_categories=%s, page_pre_tone=%s, page_post_tone=%s, record_pages=%s, record_linein=%s, suspend_bells_on_emergency=%s, hidden_from_users=%s, show_hidden_to_admins=%s
                         WHERE id=%s
                         """,
                         params + (gid,),
@@ -588,6 +602,7 @@ def handle_request():
                 ("paging", "Paging"),
                 ("bells", "Bells"),
             )
+            if category != "bells" or show_bells
         )
         content = f"""<div class="header-actions">
     <div>
@@ -621,6 +636,18 @@ def handle_request():
             </div>
         </div>
         <div class="form-section checkbox-list">
+            <label class="md-checkbox-container">
+                <input type="checkbox" name="record_pages" value="1"{" checked" if (edit_group or {}).get("record_pages") else ""}>
+                <span class="md-checkmark"></span>
+                <span class="checkbox-text"><span>Record Pages</span></span>
+            </label>
+            <label class="md-checkbox-container">
+                <input type="checkbox" name="record_linein" value="1"{" checked" if (edit_group or {}).get("record_linein") else ""}>
+                <span class="md-checkmark"></span>
+                <span class="checkbox-text"><span>Record Line-in</span></span>
+            </label>
+        </div>
+        <div class="form-section checkbox-list"{"" if show_bells else " hidden"}>
             <label class="md-checkbox-container">
                 <input type="checkbox" name="suspend_bells_on_emergency" value="1"{" checked" if (edit_group or {}).get("suspend_bells_on_emergency") else ""}>
                 <span class="md-checkmark"></span>

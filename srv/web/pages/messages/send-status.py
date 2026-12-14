@@ -1,18 +1,16 @@
 from srv.web.app import *
 from active_broadcast_store import RUNTIME_DIR, fetch_active_broadcast
+from srv.web.pages.messages.navigation import message_return_path
+from srv.web.pages.progress import ICON_SPINNER, SPINNER_STYLE
 
 SEND_STATUS_KEY_RE = re.compile(r"^[A-Fa-f0-9]{16,64}$")
 
-SEND_STATUS_STYLE = r"""
+SEND_STATUS_STYLE = SPINNER_STYLE + r"""
 .status-wrap{min-height:calc(100vh - 100px);display:flex;align-items:center;justify-content:center;}
 .status-card{width:100%;max-width:520px;background:transparent;border:none;padding:40px 32px;text-align:center;}
 .status-icon{width:72px;height:72px;margin:0 auto 20px auto;display:block;}
 .status-title{font-size:1.25em;font-weight:500;margin:0 0 8px 0;color:#212121;}
 .status-detail{color:#5F6368;font-size:0.95em;margin:0 0 24px 0;line-height:1.5;}
-.md-spinner{animation:md-rotate 1.4s linear infinite;}
-.md-spinner circle{stroke:var(--ops-accent);stroke-dasharray:187;stroke-dashoffset:46.75;stroke-linecap:round;transform-origin:center;animation:md-dash 1.4s ease-in-out infinite;}
-@keyframes md-rotate{100%{transform:rotate(360deg);}}
-@keyframes md-dash{0%{stroke-dashoffset:187;}50%{stroke-dashoffset:46.75;transform:rotate(135deg);}100%{stroke-dashoffset:187;transform:rotate(450deg);}}
 .status-actions{display:flex;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap;}
 .btn-return,.btn-debug{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:44px;box-sizing:border-box;color:#FFF;border:none;padding:0 20px;border-radius:24px;font-size:14px;font-weight:500;line-height:1;cursor:pointer;text-decoration:none;box-shadow:0 1px 3px rgba(0,0,0,0.2);}
 .btn-return{background:var(--ops-accent);}
@@ -31,7 +29,6 @@ SEND_STATUS_STYLE = r"""
 }
 """
 
-ICON_SPINNER = '<svg class="status-icon md-spinner" viewBox="0 0 66 66"><circle fill="none" stroke-width="6" cx="33" cy="33" r="30"></circle></svg>'
 ICON_SUCCESS = '<svg class="status-icon" viewBox="0 0 24 24"><path fill="#2E7D32" d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>'
 ICON_WARNING = '<svg class="status-icon" viewBox="0 0 24 24"><path fill="#F9A825" d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/></svg>'
 ICON_ERROR = '<svg class="status-icon" viewBox="0 0 24 24"><path fill="#C62828" d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/></svg>'
@@ -121,11 +118,12 @@ def handle_request():
         return user
     if not can_send_messages(user):
         abort(403)
+    return_path = message_return_path()
     bid = str(request.args.get("bid") or "").strip()
     fail_key = str(request.args.get("fail") or "").strip()
     key = bid or fail_key
     if not key or not SEND_STATUS_KEY_RE.fullmatch(key):
-        return redirect("/messages/")
+        return redirect(return_path)
     if request.args.get("debug") == "1":
         if not APP_DEBUG:
             abort(404)
@@ -152,7 +150,7 @@ def handle_request():
         <p class="status-title" id="status-title">Sending broadcast...</p>
         <p class="status-detail" id="status-detail"></p>
         <div class="status-actions" id="status-actions" style="display:none;">
-            <a href="/messages/" class="btn-return" id="return-button">{ICON_RETURN} Return <span id="return-countdown">(15)</span></a>
+            <a href="{h(return_path)}" class="btn-return" id="return-button">{ICON_RETURN} Return <span id="return-countdown">(15)</span></a>
             <a href="{debug_url}" target="_blank" class="btn-debug" id="debug-button" style="display:none;">Show Debug</a>
         </div>
     </div>
@@ -195,7 +193,7 @@ function finish(state, showDebug, detailText) {{
         countdown.textContent = '(' + remaining + ')';
         if (remaining <= 0) {{
             clearInterval(timer);
-            window.location.href = '/messages/';
+            window.location.href = document.getElementById('return-button').href;
         }}
     }}, 1000);
 }}

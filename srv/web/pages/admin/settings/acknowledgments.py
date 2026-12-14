@@ -117,7 +117,7 @@ def render_acknowledgments(markdown):
 PAGE_STYLE = r"""
 :root{color-scheme:light dark}
 *{box-sizing:border-box}
-html,body{margin:0;min-height:100%;font-family:"Roboto",Arial,sans-serif;background:#fff;color:#222}
+html,body{margin:0;min-height:100%;font-family:var(--ops-ui-font, "Roboto",Arial,sans-serif);background:#fff;color:#222}
 main{width:min(900px,100%);margin:0 auto;padding:28px 24px 48px}
 .logo{display:block;width:min(420px,82vw);height:auto;margin:0 auto 30px}
 .logo-dark{display:none}
@@ -173,7 +173,6 @@ def handle_request():
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Acknowledgments</title>
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
-<link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&amp;display=swap" rel="stylesheet">
 <style>{PAGE_STYLE}</style>
 </head>
 <body>

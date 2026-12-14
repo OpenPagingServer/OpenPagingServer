@@ -1,8 +1,9 @@
 
 from srv.web.app import demo_mode_enabled, h, legacy_page
+from srv.web.pages.settings_controls import SETTINGS_CONTROL_STYLE
 
 SETTINGS_STYLE = r"""
-body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:300; background-color:#FFF; height:100%; }
+body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; }
 strong { font-weight:700; }
 #sidebar { width:220px; background-color:var(--ops-accent); color:#FFF; height:100vh; position:fixed; top:0; left:0; display:flex; flex-direction:column; box-shadow:2px 0 8px rgba(0,0,0,0.2); transition:transform 0.3s ease; z-index:1200; }
 @media (max-width:767px){ #sidebar{ transform:translateX(-100%); } #sidebar.open{ transform:translateX(0); } }
@@ -26,9 +27,6 @@ strong { font-weight:700; }
 #content h2{ color:var(--ops-accent); margin-bottom:16px; font-weight:400; }
 #content h1{ font-weight:400; }
 .info-card{ background:#FFF; padding:16px; border:1px solid #EEE; border-radius:8px; box-shadow:0 2px 4px rgba(0,0,0,0.1); margin-bottom:16px; }
-.info-row { display:flex; justify-content:space-between; padding:10px 0; border-bottom:1px solid #f0f0f0; align-items: center; }
-.info-row:last-child { border-bottom:none; }
-.info-label { font-weight:500; color:#555; }
 .info-description { display:block; margin-top:4px; color:#777; font-size:0.88em; font-weight:300; line-height:1.35; }
 .info-description a { color:var(--ops-accent); text-decoration:none; }
 .info-description a:hover { text-decoration:underline; }
@@ -39,23 +37,6 @@ strong { font-weight:700; }
 .tabs-mobile { display: none; width: 100%; padding: 10px; border-radius: 5px; border: 1px solid #CCC; margin-bottom: 15px; font-size: 16px; }
 .tab-content { display: none; }
 .tab-content.active { display: block; }
-.switch { position: relative; display: inline-block; width: 36px; height: 14px; }
-.switch input { opacity: 0; width: 0; height: 0; }
-.slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: #ccc; transition: .4s; border-radius: 14px; }
-.slider:before { position: absolute; content: ""; height: 20px; width: 20px; left: -2px; bottom: -3px; background-color: white; transition: .4s; border-radius: 50%; box-shadow: 0 2px 4px rgba(0,0,0,0.2); }
-input:checked + .slider { background-color:var(--ops-accent); }
-input:checked + .slider:before { transform: translateX(20px); background-color: var(--ops-accent); }
-.login-settings input[type="text"], .login-settings input[type="password"], .login-settings input[type="number"], .login-settings select, .login-settings textarea { width:100%; padding:10px; border-radius:6px; border:1px solid #CCC; font-family:inherit; font-size:14px; box-sizing:border-box; }
-.login-settings textarea { resize:vertical; min-height:80px; }
-.login-settings input:disabled, .login-settings select:disabled, .login-settings textarea:disabled { background:rgba(0,0,0,0.05); color:#999; cursor:not-allowed; }
-.md-checkbox-container { display:flex; align-items:center; position:relative; cursor:pointer; font-size:14px; font-weight:500; color:#555; user-select:none; gap:12px; }
-.md-checkbox-container input { position:absolute; opacity:0; cursor:pointer; height:0; width:0; }
-.md-checkmark { position:relative; display:inline-block; flex:0 0 auto; height:20px; width:20px; background:#FFF; border:2px solid #5f6368; border-radius:2px; transition:all 0.2s; }
-.md-checkbox-container:hover input ~ .md-checkmark { border-color:#202124; }
-.md-checkbox-container input:checked ~ .md-checkmark { background:var(--ops-accent); border-color:var(--ops-accent); }
-.md-checkmark:after { content:""; position:absolute; display:none; left:6px; top:2px; width:4px; height:10px; border:solid #FFF; border-width:0 2px 2px 0; transform:rotate(45deg); }
-.md-checkbox-container input:checked ~ .md-checkmark:after { display:block; }
-.md-checkbox-text { flex:1 1 auto; min-width:0; }
 .login-settings button { background:var(--ops-accent); color:#FFF; border:none; padding:10px 16px; border-radius:6px; font-size:14px; cursor:pointer; }
 .login-settings button:hover { background:var(--ops-accent-hover); }
 .login-settings h4 { margin: 0 0 4px 0; font-weight: 500; font-size: 1.1em; }
@@ -64,7 +45,16 @@ input:checked + .slider:before { transform: translateX(20px); background-color: 
 .invalid-port { border-color: #F44336 !important; background-color: rgba(244, 67, 54, 0.05) !important; }
 .server-image { width:300px; height:auto; margin:0 auto 24px auto; display:block; border-radius:12px; }
 .save-status { margin-left: 10px; font-size: 0.85em; transition: opacity 0.5s; }
-@media(max-width:767px){ .tabs-desktop { display: none; } .tabs-mobile { display: block; } }
+.email-settings fieldset { min-width:0; margin:0; padding:0; border:0; }
+.email-settings .email-field { flex-direction:column; align-items:stretch; gap:8px; }
+.email-settings .email-toggle { gap:16px; }
+.email-settings .email-toggle .switch { flex:none; }
+.email-settings .switch input:focus-visible + .slider { outline:2px solid var(--ops-accent); outline-offset:3px; }
+@media(max-width:767px){
+    .tabs-desktop { display:none; }
+    .tabs-container { border-bottom:0; margin-bottom:16px; }
+    .tabs-mobile { display:block; box-sizing:border-box; min-height:44px; margin:0; }
+}
 @media(min-width:768px){ #mobile-header{ display:none; } }
 @media(prefers-color-scheme:dark){
 body,html{ background-color:#121212; color:#E0E0E0; }
@@ -77,30 +67,19 @@ body,html{ background-color:#121212; color:#E0E0E0; }
 #content{ background-color:#121212; }
 .info-card{ border:1px solid #333; background-color:#1E1E1E; }
 h2,h3,h4{ color:var(--ops-accent); }
-.info-label { color:#BBB; }
 .info-description { color:#999; }
 .info-description a { color:var(--ops-accent); }
-.info-row { border-bottom:1px solid #333; }
 .tabs-container { border-bottom-color: #333; }
 .tab-link { background: #333; color: #BBB; }
 .tab-link.active { background:var(--ops-accent); color:#FFF; }
 .tabs-mobile { background: #1E1E1E; color: #E0E0E0; border-color: #444; }
-input:checked + .slider { background-color:rgba(200,101,76,.28); }
-input:checked + .slider:before { background-color:var(--ops-accent); }
-.login-settings input[type="text"], .login-settings input[type="password"], .login-settings input[type="number"], .login-settings select, .login-settings textarea { background:#1E1E1E; border:1px solid #444; color:#E0E0E0; }
-.login-settings input:disabled, .login-settings select:disabled, .login-settings textarea:disabled { background:#2A2A2A; color:#777; }
-.md-checkbox-container { color:#BBB; }
-.md-checkmark { border-color:#9AA0A6; background:#1E1E1E; }
-.md-checkbox-container:hover input ~ .md-checkmark { border-color:#E8EAED; }
-.md-checkbox-container input:checked ~ .md-checkmark { background:var(--ops-accent); border-color:var(--ops-accent); }
-.md-checkmark:after { border-color:#1E1E1E; }
 .login-settings button { background:var(--ops-accent); color:#FFF; }
 .login-settings button:hover { background:var(--ops-accent-hover); }
 .login-settings p { color: #AAA; }
 .port-error-text { color: #ff5252; }
 .invalid-port { border-color: #ff5252 !important; }
 }
-"""
+""" + SETTINGS_CONTROL_STYLE
 
 SETTINGS_SCRIPT = r"""
 function postSettings(formId, buttonId, statusId, successText, reloadAfter) {
@@ -150,13 +129,16 @@ def settings_tabs(active):
     items = [
         ("general", "General", "/admin/settings/general"),
         ("polices", "Polices", "/admin/settings/polices"),
+        ("features", "Features", "/admin/settings/features"),
         ("login", "Login", "/admin/settings/login"),
+        ("email", "Email", "/admin/settings/email"),
         ("identity", "Identity", "/admin/settings/identity"),
         ("sound-card", "Sound card", "/admin/settings/sound-card"),
         ("sip", "SIP", "/admin/settings/sip"),
         ("web", "Web", "/admin/settings/web"),
         ("api", "API", "/admin/settings/api"),
         ("certificates", "Certificates", "/admin/settings/certificates"),
+        ("fonts", "Fonts", "/admin/settings/fonts"),
         ("branding", "Branding", "/admin/settings/branding"),
         ("advanced", "Advanced", "/admin/settings/advanced"),
         ("about", "About", "/admin/settings/about"),
@@ -176,7 +158,7 @@ def settings_tabs(active):
     return f"""    <h1>Settings</h1>
     <div class="tabs-container">
         <div class="tabs-desktop">{links}</div>
-        <select class="tabs-mobile" onchange="window.location.href=this.value">{options}</select>
+        <select class="tabs-mobile" aria-label="System settings tab" onchange="window.location.href=this.value">{options}</select>
     </div>"""
 
 

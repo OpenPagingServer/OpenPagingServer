@@ -10,7 +10,7 @@ import subprocess
 import uuid
 from pathlib import Path
 
-from srv import developer_log_message, print_developer_log
+from srv import print_developer_log, write_daemon_debug_log
 import xml.etree.ElementTree as ET
 import pymysql
 from dotenv import load_dotenv
@@ -35,7 +35,7 @@ from endpoints import (
     multicast_rtp_endpoint_count,
 )
 from group_features import apply_all_recipients_policy, fetch_group_rows, regular_group_targets
-from tts import decode_tts_token, iter_tts_ffmpeg_chunks, split_audio_entries
+from tts import decode_tts_token, iter_tts_ffmpeg_chunks, silence_duration, split_audio_entries
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -46,7 +46,6 @@ DB_PASS = os.getenv("DB_PASS")
 DB_NAME = os.getenv("DB_NAME")
 DEBUG = os.getenv("DEBUG", "").strip().lower() == "true"
 
-LOG_FILE = BASE_DIR / "sendmsgd_debug.log"
 ASSET_PATH = os.getenv("ASSET_PATH", "/var/lib/openpagingserver/assets/")
 SAMPLE_RATE = 8000
 FRAME_SIZE = 160
@@ -76,15 +75,8 @@ def get_db_connection():
     )
 
 def debug_log(message):
-    message = developer_log_message(message)
-    if not DEBUG:
-        return
-    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        with open(LOG_FILE, "a", encoding="utf-8") as handle:
-            handle.write(f"[{timestamp}] {message}\n")
-    except Exception:
-        pass
+    if DEBUG:
+        write_daemon_debug_log("sendmsgd_debug.log", time.strftime("%Y-%m-%d %H:%M:%S"), message)
 
 def connect_ipc():
     return connect_endpoint_ipc(timeout=10)
@@ -166,6 +158,11 @@ def is_8k_ulaw(file_path):
         return False
 
 def resolve_audio_file(audio_file):
+    from srv.plugin_audio import is_reference, resolve_clip
+
+    if is_reference(audio_file):
+        clip = resolve_clip(audio_file)
+        return str(clip) if clip else None
     candidate = Path(audio_file)
     if candidate.is_file():
         return str(candidate)
@@ -197,17 +194,12 @@ def get_all_audio_frames(audio_files_str):
         if not audio_file:
             continue
 
-        if audio_file.startswith("%silence(") and audio_file.endswith(")"):
-            duration_str = audio_file[9:-1]
-            try:
-                duration = float(duration_str)
-                silence_frames = int(duration * SAMPLE_RATE / FRAME_SIZE)
-                silence_payload = b'\xff' * FRAME_SIZE
-                for _ in range(silence_frames):
-                    yielded = True
-                    yield silence_payload
-            except ValueError:
-                continue
+        silence_frames = silence_duration(audio_file, frame_ms=1000 * FRAME_SIZE / SAMPLE_RATE)
+        if silence_frames is not None:
+            silence_payload = b"\xff" * FRAME_SIZE
+            for _ in range(silence_frames):
+                yielded = True
+                yield silence_payload
             continue
         tts_payload = decode_tts_token(audio_file)
         if tts_payload:

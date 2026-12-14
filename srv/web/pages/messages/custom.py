@@ -1,25 +1,24 @@
+from srv.broadcast_engagement import form_value
 from srv.web.app import *
-from broadcasts import insert_broadcast_record
-from broadcasts import (
-    expand_broadcast_record_variables,
-    expire_any_message_rule_broadcasts,
-    expire_message_rule_broadcasts,
-    parse_expires,
-    put_active_broadcast,
-    runtime_type,
-)
-from group_features import build_monitor_message_child_records
-from group_features import fetch_group_rows
+from srv.web.font_support import normalize_message_font
+from srv.web.pages.messages.navigation import message_return_path, message_url
+from srv.web.pages.messages.recipients import recipient_groups
+from srv.web.pages.messages.review import load_review, start_review
 from srv.web.pages.messages.form_common import (
+    MARKDOWN_ASSETS,
+    long_message_editor_html,
     MESSAGE_FORM_SCRIPT,
     MESSAGE_FORM_STYLE,
     audio_transfer_html,
     message_expiration_field_html,
     message_expiration_from_form,
     message_icon_field_html,
+    message_image_field_html,
+    resolve_message_image_value,
     message_variable_field_html,
     message_variable_guide_html,
     message_multiline_text,
+    message_font_field_html,
     resolve_message_icon_value,
     vendor_specific_editor_html,
     vendor_specific_from_form,
@@ -64,60 +63,11 @@ def custom_form_state():
         "send_all": bool(request.form.get("send_all")),
         "color": str(request.form.get("color", "") or "").strip().lstrip("#").upper(),
         "icon": request.form.get("icon", ""),
+        "image": request.form.get("image", ""),
         "priority": request.form.get("priority", "Normal"),
+        "font": normalize_message_font(request.form.get("font", "")),
     }
 
-
-def create_custom_broadcast(values, expires_rule):
-    issued = datetime.now()
-    expires_at, normalized_rule = parse_expires(expires_rule, issued)
-    broadcast_id = uuid.uuid4().hex
-    record = {
-        "id": broadcast_id,
-        "name": values.get("name") or "Custom message",
-        "shortmessage": values.get("shortmessage") or "",
-        "longmessage": values.get("longmessage") or "",
-        "icon": values.get("icon") or "",
-        "color": values.get("color") or "",
-        "vendor_specific": values.get("vendor_specific") or "",
-        "expires_rule": normalized_rule,
-        "type": runtime_type(values.get("type")),
-        "expires": expires_at,
-        "issued": issued,
-        "groups": values.get("groups") or "",
-        "image": values.get("image") or "",
-        "audio": values.get("audio") or "",
-        "sender": values.get("sender") or "",
-        "priority": values.get("priority") or "Normal",
-        "delivery": "pending",
-    }
-    conn = db()
-    try:
-        with conn.cursor() as cur:
-            expand_broadcast_record_variables(cur, record, source_values=values)
-            excluded_targets, monitor_children = build_monitor_message_child_records(cur, record)
-            if excluded_targets:
-                record["exclude_targets"] = list(excluded_targets)
-            insert_broadcast_record(cur, record)
-            for child in monitor_children:
-                put_active_broadcast(child)
-            trigger_priority = record.get("priority")
-            if str(trigger_priority or "").strip().lower() != "emergency":
-                expire_message_rule_broadcasts(
-                    cur,
-                    normalized_rule,
-                    [broadcast_id],
-                    trigger_groups=record.get("groups"),
-                )
-                expire_any_message_rule_broadcasts(
-                    cur,
-                    [broadcast_id],
-                    trigger_groups=record.get("groups"),
-                )
-        conn.commit()
-    finally:
-        conn.close()
-    return broadcast_id
 
 def handle_request():
     user = require_non_receiver()
@@ -125,6 +75,7 @@ def handle_request():
         return user
     if not can_send_messages(user):
         abort(403)
+    return_path = message_return_path()
     ctx = legacy_user_context(user)
     disable_all_recipients = all_recipients_disabled(ctx.get("settings"))
     if demo_mode_enabled():
@@ -132,74 +83,74 @@ def handle_request():
     ensure_message_vendor_schema()
     error = ""
     form_state = custom_form_state()
+    expires_rule = "manual"
+    vendor_specific = ""
+    response_form = ""
+    groups = recipient_groups(user)
+    allowed_group_ids = {str(group["id"]) for group in groups}
+
+    draft_token = request.args.get("draft") or request.args.get("review")
+    if request.method == "GET" and draft_token:
+        review = load_review(user, draft_token)
+        if review and review["draft"] is not None:
+            return_path = message_return_path(review.get("returnto", return_path))
+            draft = review["draft"]
+            form_state = draft["form"]
+            expires_rule = draft["expires"]
+            vendor_specific = draft["vendor_specific"]
+            response_form = draft.get("response_form") or ""
 
     if request.method == "POST":
         audio_value = ":".join(form_state["audio"])
         shortmessage = form_state["shortmessage"]
         longmessage = form_state["longmessage"]
         has_audio = bool(audio_value)
-        has_text = bool(shortmessage.strip() or longmessage.strip())
+        has_text = bool(shortmessage.strip() or longmessage.strip() or form_state["image"].strip())
+        expires_rule = message_expiration_from_form(request.form)
+        vendor_specific = vendor_specific_from_form(request.form)
+        response_form = request.form.get("response_form") or ""
+        selected = list(dict.fromkeys(form_state["groups"]))
+        if form_state["send_all"] and not disable_all_recipients:
+            selected = [str(group["id"]) for group in groups]
         if not has_audio and not has_text:
-            error = "Enter a message, add audio, or both."
-        msg_type = "text+audio" if (has_audio and has_text) else ("audio" if has_audio else "text")
-        if not error and form_state["send_all"] and not disable_all_recipients:
-            groups_value = all_group_ids_value(user)
-        elif not error:
-            allowed_group_ids = {
-                str(group.get("id") or "").strip()
-                for group in filter_group_rows_for_user_interface(user, filter_group_rows_for_user(
-                    user,
-                    query_all("SELECT * FROM `groups` ORDER BY name ASC"),
-                ))
-                if str(group.get("id") or "").strip()
-            }
-            selected = [group_id for group_id in form_state["groups"] if group_id in allowed_group_ids]
-            groups_value = ".".join(selected)
-        else:
-            groups_value = ""
-        if not error and groups_value in {"", "0"}:
-            error = "Select at least one group." if disable_all_recipients else "Select at least one group, or choose All Recipients."
+            error = "Enter a message or add audio or an image."
+        elif not set(selected).issubset(allowed_group_ids):
+            error = "Some recipient groups are unavailable. Review your selection."
+        elif not selected:
+            error = "Select at least one recipient group."
         if not error:
-            expires_rule = message_expiration_from_form(request.form)
             try:
-                broadcast_id = create_custom_broadcast(
-                    {
-                        "name": "Custom message",
-                        "shortmessage": shortmessage if has_text else "",
-                        "longmessage": longmessage if has_text else "",
-                        "icon": resolve_message_icon_value(form_state["icon"]) if has_text else "",
-                        "color": form_state["color"] if has_text else "",
-                        "groups": groups_value,
-                        "image": request.form.get("image", ""),
-                        "audio": audio_value,
-                        "sender": user.get("username") or session.get("username") or "User",
-                        "priority": form_state["priority"],
-                        "type": msg_type,
-                        "vendor_specific": vendor_specific_from_form(request.form),
-                    },
-                    expires_rule,
-                )
-                return redirect(f"/messages/send-status?bid={broadcast_id}")
-            except Exception:
-                fail_key = uuid.uuid4().hex
-                try:
-                    from active_broadcast_store import RUNTIME_DIR
-                    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-                    with open(RUNTIME_DIR / f"send-debug-{fail_key}.log", "a", encoding="utf-8") as handle:
-                        handle.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] custom send failed groups={groups_value}\n")
-                        handle.write(traceback.format_exc() + "\n")
-                except OSError:
-                    pass
-                return redirect(f"/messages/send-status?fail={fail_key}")
+                icon = resolve_message_icon_value(form_state["icon"]) if has_text else ""
+                image = resolve_message_image_value(form_state["image"])
+                validated_response_form = form_value(request.form)
+            except (RuntimeError, ValueError) as exc:
+                error = str(exc)
+        if not error:
+            msg_type = "text+audio" if (has_audio and has_text) else ("audio" if has_audio else "text")
+            return start_review(
+                user,
+                {
+                    "name": "Custom message",
+                    "shortmessage": shortmessage if has_text else "",
+                    "longmessage": longmessage if has_text else "",
+                    "icon": icon,
+                    "color": form_state["color"] if has_text else "",
+                    "font": form_state["font"] if has_text else "",
+                    "image": image,
+                    "audio": audio_value,
+                    "sender": user.get("username") or session.get("username") or "User",
+                    "priority": form_state["priority"],
+                    "type": msg_type,
+                    "expires": expires_rule,
+                    "vendor_specific": vendor_specific,
+                    "response_form": validated_response_form,
+                },
+                selected,
+                send_all=form_state["send_all"] and not disable_all_recipients,
+                return_path=return_path,
+                draft={"form": form_state, "expires": expires_rule, "vendor_specific": vendor_specific, "response_form": response_form},
+            )
 
-    conn = db()
-    try:
-        with conn.cursor() as cur:
-            groups = fetch_group_rows(cur)
-    finally:
-        conn.close()
-    groups = filter_group_rows_for_user(user, groups)
-    groups = filter_group_rows_for_user_interface(user, groups)
     expiration_messages = filter_message_rows_for_user(
         user,
         query_all("SELECT messageid, name FROM messages ORDER BY name ASC, messageid ASC"),
@@ -245,7 +196,7 @@ def handle_request():
     else:
         groups_html = '<p class="help-text">No groups are available.</p>'
     transfer = audio_transfer_html(audio_files(), form_state["audio"])
-    vendor_specific_html = vendor_specific_editor_html(context={"mode": "message_custom"})
+    vendor_specific_html = vendor_specific_editor_html(vendor_specific, context={"mode": "message_custom"})
     error_html = f'<div class="error">{h(error)}</div>' if error else ""
     variable_fields = (
         message_variable_field_html(
@@ -257,7 +208,7 @@ def handle_request():
         + message_variable_field_html(
             "longmessage",
             "Long Message",
-            f'<textarea name="longmessage" id="longmessage" class="form-control textarea-long" rows="7" wrap="soft">{h(form_state["longmessage"])}</textarea>',
+            long_message_editor_html(form_state["longmessage"]),
             "Use variables for timestamps, sender details, live API text, or the product name.",
         )
     )
@@ -266,7 +217,7 @@ def handle_request():
     </div>
     <div class="info-card">
         {error_html}
-        <form method="POST">
+        <form action="{h(message_url("/messages/custom", return_path))}" method="POST">
             <div class="form-group">
                 <label class="main-label">Recipients</label>
                 <div class="checkbox-row">
@@ -282,6 +233,8 @@ def handle_request():
             <div id="visual-fields">
 {variable_fields}
 {message_icon_field_html(form_state["icon"])}
+{message_image_field_html(form_state["image"])}
+{message_font_field_html(form_state["font"])}
                 <div class="form-group">
                     <label class="main-label">Color</label>
                 <div class="color-picker-container">
@@ -290,7 +243,7 @@ def handle_request():
                 </div>
             </div>
             </div>
-            {message_expiration_field_html(expiration_messages)}
+            {message_expiration_field_html(expiration_messages, expires_rule)}
             <div class="form-group">
                 <label class="main-label" for="priority">Priority</label>
                 <select name="priority" id="priority" class="form-control">
@@ -301,11 +254,14 @@ def handle_request():
                 </select>
             </div>
             {vendor_specific_html}
+            <section class="ops-response-editor" data-response-editor>
+                <input type="hidden" name="response_form" value="{h(response_form or '{}')}">
+            </section>
             <div class="custom-form-actions">
-                <button type="submit" class="btn-send"><i class="fa-solid fa-paper-plane" style="margin-right:8px;"></i> Send Custom Message</button>
-                <a href="/messages/" class="btn-cancel">Cancel</a>
+                <button type="submit" class="btn-send"><i class="fa-solid fa-eye" style="margin-right:8px;"></i> Review</button>
+                <a href="{h(return_path)}" class="btn-cancel">Cancel</a>
             </div>
         </form>
     </div>
 {message_variable_guide_html()}"""
-    return legacy_page("Send Custom Message", ctx, "messages", MESSAGE_FORM_STYLE + CUSTOM_EXTRA_STYLE, content, CUSTOM_SCRIPT)
+    return legacy_page("Send Custom Message", ctx, "messages", MESSAGE_FORM_STYLE + CUSTOM_EXTRA_STYLE, content, CUSTOM_SCRIPT, MARKDOWN_ASSETS)

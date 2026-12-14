@@ -440,7 +440,7 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
         background:transparent;
         outline:none;
         color:#333;
-        font-family:"Roboto", sans-serif;
+        font-family:var(--ops-ui-font, "Roboto", sans-serif);
         box-sizing:border-box;
     }}
     .sip-sensitive-input-field input:focus {{
@@ -482,7 +482,7 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
         font-size:16px;
         border-radius:4px;
         cursor:pointer;
-        font-family:"Roboto", sans-serif;
+        font-family:var(--ops-ui-font, "Roboto", sans-serif);
         text-transform:uppercase;
         height:45px;
         display:inline-flex;

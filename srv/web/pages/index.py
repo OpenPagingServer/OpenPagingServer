@@ -1,3 +1,7 @@
+from srv.web.login_style import (
+    LOGIN_LOGO_SCRIPT, login_background_css, login_banner_markup, login_input_field, login_logo_markup,
+    login_stylesheet_url, versioned_asset_url,
+)
 import hmac
 import ipaddress
 import json
@@ -6,7 +10,9 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlencode
 
+import srv.web.app as web_app
 from srv.web.app import *
+from srv.web import passkeys
 
 CAPTCHA_PROVIDERS = {"basic", "turnstile", "recaptcha"}
 CAPTCHA_DISABLED_VALUES = {"", "disabled", "none", "off", "0", "false"}
@@ -246,7 +252,67 @@ def _captcha_script_tag(provider):
     return ""
 
 
+def _passkey_login_allowed(data, enforced_upgrade):
+    if enforced_upgrade:
+        return False
+    provider = configured_identity_provider(data)
+    if provider == "local":
+        return True
+    if provider == "ldap":
+        return identity_provider_settings(data)["ldap_local_login_fallback"] == "1"
+    return request.args.get("local") == "1" and (
+        identity_local_login_allowed(data) or sso_failure_count() >= 2
+    )
+
+
+def _complete_login(user, provider, data):
+    clear_sso_failure_state()
+    begin_web_login_session(user, provider)
+    redirect_target = post_login_redirect_target(user, provider)
+    if demo_mode_active() and demo_mode_maintenance_username_matches(user["username"]):
+        session[DEMO_MODE_MAINTENANCE_SESSION_KEY] = "1"
+        session[DEMO_MODE_MAINTENANCE_PENDING_KEY] = "1"
+        demo_mode_maintenance_touch()
+        return jsonify(success=True, maintenance_popup=True, maintenance=demo_mode_maintenance_state(data), redirect=redirect_target)
+    return jsonify(success=True, redirect=redirect_target)
+
+
+def _handle_passkey_login(action, data, enforced_upgrade, ip, user_agent, desktop_request_id=None):
+    if not desktop_request_id and not _passkey_login_allowed(data, enforced_upgrade):
+        return jsonify(success=False, message="Local sign-in is unavailable."), 403
+    try:
+        if action == "start":
+            if not _verify_captcha(data, ip):
+                return _captcha_failed_response()
+            return passkeys.options_response(passkeys.start_login(desktop_request_id))
+        if action == "finish":
+            user = passkeys.finish_login(request.form.get("credential", ""), data, desktop_request_id)
+            _record_login_attempt(ip, user["username"], True, user_agent)
+            if desktop_request_id:
+                session.pop(DESKTOP_PASSKEY_SESSION_KEY, None)
+                if user_requires_password_change(user, "local"):
+                    message = "Change your password on the website before signing in to the desktop app."
+                    fail_desktop_sso_request(desktop_request_id, message)
+                    return jsonify(success=False, message=message), 403
+                if not complete_desktop_sso_request(desktop_request_id, user, "local", passkey=True):
+                    return jsonify(success=False, message="Start passkey sign-in again from the desktop app."), 410
+                target = desktop_sso_finish_redirect(desktop_request_id).location
+                return jsonify(success=True, redirect=target)
+            return _complete_login(user, "local", data)
+        return jsonify(success=False, message="Invalid passkey request."), 400
+    except (passkeys.WebAuthnException, passkeys.PasskeyError, ValueError, TypeError):
+        if action == "finish":
+            _record_login_attempt(ip, "", False, user_agent)
+            return jsonify(success=False, message="Could not sign in with this passkey. Try again."), 400
+        return jsonify(success=False, message="Could not start passkey sign-in."), 400
+
+
 def handle_request():
+    from srv.web.registration import (
+        LOGIN_RESEND_SESSION_KEY, available as registration_available, login_verification_required,
+        resend_login_verification,
+    )
+
     login_error = ""
     reauth_user = None
     enforced_reauth_user = None
@@ -262,10 +328,22 @@ def handle_request():
         data = {}
         login_error = "Initialization failed: " + str(exc)
 
-    maintenance_popup_open = demo_mode_active() and demo_mode_maintenance_popup_pending()
+    desktop_only = request.args.get("desktop_passkey") == "1"
+    desktop_request_id = None
+    if desktop_only:
+        desktop_request_id = session.get(DESKTOP_PASSKEY_SESSION_KEY)
+        if (
+            not passkeys.AVAILABLE or not passkeys.local_passkey_login_allowed(data)
+            or not desktop_request_id or not desktop_sso_request_pending(desktop_request_id, passkey=True)
+        ):
+            message = "Start passkey sign-in again from the desktop app."
+            if request.method == "POST":
+                return jsonify(success=False, message=message), 410
+            return desktop_sso_finish_redirect(desktop_request_id, ok=False, message=message)
+    maintenance_popup_open = not desktop_only and demo_mode_active() and demo_mode_maintenance_popup_pending()
     maintenance_state = demo_mode_maintenance_state(data) if maintenance_popup_open else None
 
-    if session.get("user_id") is not None and session.get("user_id") != "" and not maintenance_popup_open:
+    if not desktop_only and session.get("user_id") not in (None, "") and not maintenance_popup_open:
         user_check = current_user()
         if (
             isinstance(user_check, dict)
@@ -275,7 +353,7 @@ def handle_request():
         ):
             enforced_reauth_user = user_check
         if isinstance(user_check, dict) and user_check and not getattr(g, "ops_soft_logout", False):
-            return redirect("/dashboard")
+            return redirect(take_login_redirect() or "/dashboard")
         if (
             isinstance(user_check, dict)
             and user_check
@@ -285,15 +363,28 @@ def handle_request():
             reauth_user = user_check
 
     if request.method == "POST":
+        if desktop_only and not request.form.get("passkey_action"):
+            return jsonify(success=False, message="Use a passkey to complete this desktop sign-in."), 400
+        if "resend_verification" in request.form:
+            return resend_login_verification(data)
+        passkey_action = request.form.get("passkey_action")
+        if passkey_action and not passkeys.AVAILABLE:
+            return jsonify(success=False, message="Passkeys are unavailable on this server."), 503
         ip = request.remote_addr or ""
         ua = request.headers.get("User-Agent", "unknown")
         _sleep_before_login_check(ip)
 
         try:
             if _ip_rate_limited(ip):
+                if passkey_action:
+                    return jsonify(success=False, message="Too many attempts. Please wait and try again."), 429
                 return _invalid_login_response()
 
+            if passkey_action:
+                return _handle_passkey_login(passkey_action, data, bool(enforced_reauth_user), ip, ua, desktop_request_id)
+
             if "get_challenge" in request.form:
+                session.pop(LOGIN_RESEND_SESSION_KEY, None)
                 username = str(
                     (enforced_reauth_user or {}).get("username")
                     or request.form.get("username", "")
@@ -328,7 +419,7 @@ def handle_request():
                     session.pop("temp_user", None)
                     session.pop("temp_auth_mode", None)
                     return jsonify(success=False, message="This demo server is currently in maintenance mode by a clerk or system administrator. Please try again later. We apologize for any inconvenience.")
-                authed_user = None
+                pending_user = None
                 if auth_mode == "ldap":
                     password = request.form.get("password", "")
                     result = authenticate_user_credentials(username, password, data)
@@ -339,14 +430,32 @@ def handle_request():
                         session.pop("temp_user", None)
                         session.pop("temp_auth_mode", None)
                         return jsonify(success=False, message=str(result.get("error") or identity_access_denied_message(data)))
+                    if (
+                        not ok and local_user and not email_sign_in_allowed(local_user)
+                        and _can_use_local_login_record(local_user) and not user_account_is_expired(local_user)
+                        and should_try_local_fallback(identity_provider_settings(data), result)
+                        and verify_local_password(password, local_user)
+                    ):
+                        pending_user = local_user
                 else:
                     expected = hashlib.sha256(((local_user or {}).get("password", "") + challenge).encode()).hexdigest() if local_user and challenge else ""
                     ok = bool(local_user and _can_use_local_login_record(local_user) and challenge and request.form.get("response") == expected)
+                    if ok and not email_sign_in_allowed(local_user):
+                        pending_user = local_user
+                        ok = False
                     authed_user = local_user if ok else None
                 _record_login_attempt(ip, username, ok, ua)
+                if pending_user:
+                    session.pop("temp_challenge", None)
+                    session.pop("temp_user", None)
+                    session.pop("temp_auth_mode", None)
+                    return login_verification_required(data, pending_user)
                 if auth_mode == "ldap" and result.get("reason") == "password_expired":
                     config = identity_provider_settings(data)
+                    return_path = take_login_redirect()
                     session.clear()
+                    if return_path:
+                        session["login_return_path"] = return_path
                     session["ldap_password_pending"] = {
                         "dn": result["dn"],
                         "directory": [config["ldap_server_address"], config["ldap_base_dn"]],
@@ -355,16 +464,8 @@ def handle_request():
                     }
                     return jsonify(success=True, redirect="/login/ldap-password")
                 if ok:
-                    clear_sso_failure_state()
                     auth_provider = result.get("provider") if auth_mode == "ldap" else "local"
-                    begin_web_login_session(authed_user, auth_provider)
-                    redirect_target = post_login_redirect_target(authed_user, auth_provider)
-                    if demo_mode_active() and demo_mode_maintenance_username_matches(authed_user["username"]):
-                        session[DEMO_MODE_MAINTENANCE_SESSION_KEY] = "1"
-                        session[DEMO_MODE_MAINTENANCE_PENDING_KEY] = "1"
-                        demo_mode_maintenance_touch()
-                        return jsonify(success=True, maintenance_popup=True, maintenance=demo_mode_maintenance_state(data), redirect=redirect_target)
-                    return jsonify(success=True, redirect=redirect_target)
+                    return _complete_login(authed_user, auth_provider, data)
                 session.pop("temp_challenge", None)
                 session.pop("temp_user", None)
                 session.pop("temp_auth_mode", None)
@@ -372,9 +473,13 @@ def handle_request():
 
             return _invalid_login_response()
         except Exception:
+            if passkey_action:
+                app.logger.exception("Passkey sign-in failed")
+                return jsonify(success=False, message="Passkey sign-in is temporarily unavailable."), 500
             return _invalid_login_response()
 
     product_name = data.get("product_name") or "Open Paging Server"
+    g.offline_product_name = product_name
     login_accent, login_accent_hover, login_on_accent = ACCENT_COLORS[accent_color_key(request.cookies.get(ACCENT_COLOR_COOKIE))]
     favicon = data.get("favicon") or ""
     identity_provider = configured_identity_provider(data)
@@ -388,17 +493,12 @@ def handle_request():
     enforced_upgrade = bool(enforced_reauth_user and enforced_auto_login_context())
     show_local_login_form = enforced_upgrade or identity_provider in {"local", "ldap"} or local_mode
     reauth_identity = str((reauth_user or {}).get("username") or (reauth_user or {}).get("email") or "").strip()
-    sso_auto_redirect = redirect_provider and identity_redirect_auto_enabled(data) and not local_mode and not sso_error and not enforced_upgrade
-    banner_enabled = _setting_bool(data, "login_banner_enabled")
-    banner_title = data.get("login_banner_title") or ""
-    banner_message = data.get("login_banner_message") or ""
-    separate_dark_logo = _setting_bool(data, "separate_dark_logo")
-    enable_login_logo = _setting_bool(data, "enable_login_logo")
-    login_logo_light = data.get("login_logo_light") or ""
-    login_logo_dark = data.get("login_logo_dark") or ""
-    login_background_image = login_background_asset_path(data.get("login_background_image"))
+    show_registration = not desktop_only and session.get("user_id") in (None, "") and registration_available(data)
+    sso_auto_redirect = (redirect_provider and identity_redirect_auto_enabled(data) and not local_mode and not sso_error
+                         and not enforced_upgrade and not show_registration and not desktop_only)
+    login_background = login_background_css(data)
     client_ip = request.remote_addr or ""
-    captcha_provider = _captcha_required(data, client_ip) if show_local_login_form and not enforced_upgrade else ""
+    captcha_provider = _captcha_required(data, client_ip) if desktop_only or (show_local_login_form and not enforced_upgrade) else ""
     captcha_site_key = _captcha_site_key(data)
     captcha_html = _captcha_markup(captcha_provider, captcha_site_key)
     captcha_script = _captcha_script_tag(captcha_provider)
@@ -409,6 +509,8 @@ def handle_request():
           <i class="fa-solid fa-bag-shopping"></i>
           <span>Demo Mode</span>
         </div>"""
+    developer_badge = getattr(web_app, "developer_mode_login_badge", None)
+    developer_badge_html = developer_badge() if developer_badge is not None else ""
     desktop_settings_login_visible = bool(session.get("desktop_client"))
     desktop_settings_login_html = (
         '<button type="button" id="login-app-settings-btn" class="desktop-app-settings-btn login-app-settings-btn"'
@@ -438,30 +540,8 @@ def handle_request():
     </div>"""
 
     favicon_html = f'<link rel="icon" href="{h(favicon)}" type="image/x-icon">' if favicon else ""
-    dark_logo_css = ".logo-light { display: none; }\n        .logo-dark { display: block; }" if separate_dark_logo else ""
-    logo_html = ""
-    if enable_login_logo:
-        if separate_dark_logo:
-            logo_html = f"""
-    <div class="logo">
-        <img src="{h(login_logo_light)}" alt="{h(product_name)} logo" class="logo-light" />
-        <img src="{h(login_logo_dark)}" alt="{h(product_name)} logo" class="logo-dark" />
-    </div>"""
-        else:
-            logo_html = f"""
-    <div class="logo">
-        <img src="{h(login_logo_light)}" alt="{h(product_name)} logo" />
-    </div>"""
-
-    banner_html = ""
-    if banner_enabled and (banner_title or banner_message):
-        title_html = f"<h3>{h(banner_title)}</h3>" if banner_title else ""
-        message_html = f"<p>{h(banner_message).replace(chr(10), '<br>')}</p>" if banner_message else ""
-        banner_html = f"""
-        <div class="login-banner">
-          {title_html}
-          {message_html}
-        </div>"""
+    logo_html = login_logo_markup(data, product_name)
+    banner_html = login_banner_markup(data)
 
     local_login_switch = ""
     if redirect_provider and not show_local_login_form and local_login_button_enabled:
@@ -484,21 +564,48 @@ def handle_request():
         local_back_button = '<button type="button" class="text-action" onclick="showSsoOptions()">Back</button>'
     enforced_identity = str((enforced_reauth_user or {}).get("username") or reauth_identity or "")
     username_attrs = ' readonly aria-readonly="true" class="enforced-identity"' if enforced_upgrade else ""
-    if show_local_login_form:
+    account_links = []
+    show_passkey_login = desktop_only or (
+        passkeys.AVAILABLE and show_local_login_form and _passkey_login_allowed(data, enforced_upgrade)
+    )
+    if show_passkey_login:
+        account_links.append(
+            '<button type="button" class="text-action login-account-link" id="login-passkey" hidden>'
+            '<i class="fa-solid fa-key" aria-hidden="true"></i>Login with Passkey</button>'
+        )
+    if show_registration:
+        account_links.append(
+            '<a class="text-action login-account-link" href="/register">'
+            '<i class="fa-solid fa-user-plus" aria-hidden="true"></i>Register</a>'
+        )
+    if show_local_login_form and not enforced_upgrade:
+        from srv.web.account_email import available as account_email_available
+
+        if account_email_available(data, "reset"):
+            account_links.append(
+                '<a class="text-action login-account-link" href="/account/email/reset">'
+                '<i class="fa-solid fa-circle-question" aria-hidden="true"></i>Forgot password?</a>'
+            )
+    account_actions = f'<div class="login-account-actions">{"".join(account_links)}</div>' if account_links else ""
+    if desktop_only:
+        login_box_inner = f"""
+        <h2>Sign in to the desktop app</h2>
+        {captcha_html}
+        {account_actions}
+        <p id="login-error" class="error" role="status" data-desktop-passkey></p>"""
+    elif show_local_login_form:
+        username_value = h(enforced_identity if enforced_upgrade else reauth_identity)
+        username_field = login_input_field("username", "Username or Email", f'type="text" value="{username_value}"{username_attrs} required')
+        password_field = login_input_field("pw", "Password", 'type="password" required')
         login_box_inner = f"""
         <h2>Login</h2>
-        <div class="input-field">
-          <input type="text" id="username" placeholder=" " value="{h(enforced_identity if enforced_upgrade else reauth_identity)}"{username_attrs} required />
-          <label for="username">Username or Email</label>
-        </div>
-        <div class="input-field">
-          <input type="password" id="pw" placeholder=" " required />
-          <label for="pw">Password</label>
-        </div>
+        {username_field}
+        {password_field}
         {captcha_html}
         <button id="login-button" onclick="startLogin()">Login</button>
+        {account_actions}
         {local_back_button}
-        <p id="login-error" class="error">{h(login_error)}</p>"""
+        <p id="login-error" class="error" role="status">{h(login_error)}</p>"""
     else:
         sso_button_label = "LOGIN (SSO)" if local_login_button_enabled else "LOGIN"
         if sso_error in {"failed", "denied"}:
@@ -508,68 +615,57 @@ def handle_request():
         {sso_retry_html}
         <button id="sso-login-button" onclick="startSsoLogin()">{h(sso_button_label)}</button>
         {local_login_switch}
+        {account_actions}
         <p id="login-error" class="error">{h(login_error)}</p>"""
 
+    guest_links = ""
+    if not desktop_only and guest_receiver_enabled(data) and session.get("user_id") in (None, ""):
+        links = plugin_sidebar_links()
+        if links:
+            guest_links = f'<nav class="login-guest-links" aria-label="Guest plugins">{"".join(links)}</nav>'
+
+    verification_prompt = ""
+    if show_local_login_form:
+        cancel_url = "/login?local=1" if local_mode else "/login"
+        verification_prompt = f"""
+        <section id="login-verification-prompt" aria-labelledby="login-verification-title" hidden>
+          <i class="fa-regular fa-envelope login-verification-icon" aria-hidden="true"></i>
+          <h2 id="login-verification-title" tabindex="-1">Verify your email address before signing in</h2>
+          <button type="button" id="login-resend-verification" onclick="resendVerificationEmail()">Resend verification email</button>
+          <p id="login-resend-status" role="status" hidden></p>
+          <a class="text-action" href="{h(cancel_url)}">Cancel</a>
+        </section>"""
+
     body = f"""<!DOCTYPE html>
-<html lang="en" style="--ops-accent:{login_accent};--ops-accent-hover:{login_accent_hover};--ops-on-accent:{login_on_accent}">
+<html lang="en" style="--ops-accent:{login_accent};--ops-accent-hover:{login_accent_hover};--ops-on-accent:{login_on_accent};--ops-login-background:{login_background}">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Login - {h(product_name)}</title>
     {favicon_html}
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet"/>
+    <link href="/bundled-assets/fontawesome/css/all.min.css" rel="stylesheet"/>
     <script src="https://cdn.jsdelivr.net/npm/js-sha256@0.9.0/src/sha256.min.js"></script>
+    {f'<script defer src="{h(versioned_asset_url("passkeys.js"))}"></script>' if show_passkey_login else ''}
     {captcha_script}
+    <link rel="stylesheet" href="{h(login_stylesheet_url())}">
     <style>
-      *, *::before, *::after {{ box-sizing: border-box; }}
-      body, html {{ margin: 0; padding: 0; font-family: "Tahoma", sans-serif; height: 100%; width: 100%; position: fixed; display: flex; align-items: center; justify-content: center; background: #e3f2fd; overflow-x: hidden; }}
-      body {{ background-image: {"url('/assets/file/login-background')" if login_background_image else "none"}; background-size: cover; background-position: center; background-repeat: no-repeat; }}
-      *[hidden] {{ display:none !important; }}
-      .desktop-login-back-btn {{ position:fixed; top:16px; left:16px; z-index:4; min-width:88px; height:40px; padding:0 16px; border:0; border-radius:20px; background:#e8def8; color:#1d192b; font:500 14px "Roboto","Segoe UI",sans-serif; cursor:pointer; align-items:center; justify-content:center; gap:10px; box-shadow:0 1px 3px rgba(0,0,0,.18); transition:background-color .15s ease,box-shadow .15s ease; }}
+      .desktop-login-back-btn {{ position:fixed; top:16px; left:16px; z-index:4; min-width:88px; height:40px; padding:0 16px; border:0; border-radius:20px; background:#e8def8; color:#1d192b; font:500 14px var(--ops-ui-font, "Roboto","Segoe UI",sans-serif); cursor:pointer; align-items:center; justify-content:center; gap:10px; box-shadow:0 1px 3px rgba(0,0,0,.18); transition:background-color .15s ease,box-shadow .15s ease; }}
       .desktop-login-back-btn:not([hidden]) {{ display:inline-flex; }}
       .desktop-login-back-btn:hover {{ background:#d0bcff; box-shadow:0 2px 6px rgba(0,0,0,.22); }}
       .desktop-login-back-btn:focus-visible {{ outline:3px solid var(--ops-accent); outline-offset:3px; }}
       @media (prefers-color-scheme: dark) {{ .desktop-login-back-btn {{ background:#4a4458; color:#f4efff; }} .desktop-login-back-btn:hover {{ background:#625b71; }} }}
       .background-slideshow {{ position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 0; }}
       @media (max-width: 768px) {{ .background-slideshow {{ display: none; }} }}
-      .center-container {{ display: flex; flex-direction: column; justify-content: center; align-items: center; width: 100%; height: 100%; position: relative; z-index: 1; }}
-      .logo {{ position: fixed; top: 20px; left: 50%; transform: translateX(-50%); z-index: 2; width: 830px; height: 97px; display: flex; justify-content: center; align-items: center; }}
-      .logo img {{ max-width: 100%; max-height: 100%; object-fit: contain; }}
-      .logo-light {{ display: block; }}
-      .logo-dark {{ display: none; }}
-      @media (max-width: 768px) {{ .logo {{ position: relative; top: auto; left: auto; transform: none; width: min(82vw, 360px); height: auto; margin: 18px auto 12px auto; padding: 0; flex: 0 0 auto; }} .logo img {{ width: 100%; height: auto; max-height: 110px; }} }}
-      @media (min-width: 769px) {{ .logo.logo-corner {{ top: 16px; left: 16px; transform: none; width: min(320px, 34vw); height: auto; justify-content: flex-start; }} .logo.logo-corner img {{ width: 100%; height: auto; max-height: 70px; object-fit: contain; object-position: left center; }} }}
-      .login-banner {{ background: #fff3e0; border: 1px solid #ffe0b2; border-radius: 6px; padding: 15px; margin-bottom: 15px; width: 100%; max-width: 390px; box-sizing: border-box; text-align: left; color: #e65100; box-shadow: 0 2px 4px rgba(0,0,0,0.05); }}
-      .login-banner h3 {{ margin: 0 0 5px 0; font-size: 15px; font-weight: 700; text-transform: uppercase; }}
-      .login-banner p {{ margin: 0; font-size: 14px; line-height: 1.4; }}
-      .login-box {{ background: #fff; padding: 30px; border-radius: 6px; box-shadow: 0 4px 6px rgba(0,0,0,0.1),0 1px 3px rgba(0,0,0,0.08); max-width: 390px; width: min(92vw, 390px); text-align: center; }}
-      @media (max-width: 768px) {{ 
-        body, html {{ position: static; height: auto; min-height: 100%; display: block; }}
-        body {{ background-color: #fff; min-height: 100vh; overflow-y: auto; }}
-        .center-container {{ width: 100%; height: auto; min-height: auto; padding: 0 16px 24px 16px; align-items: center; justify-content: flex-start; }}
-        .login-box {{ max-width: 360px; width: 100%; height: auto; border-radius: 6px; padding: 22px; }} 
-        .login-banner {{ max-width: 360px; width: 100%; border-radius: 4px; }}
-      }}
-      .login-box h2 {{ color: var(--ops-accent); font-weight: 500; margin-bottom: 20px; margin-top: 0; }}
-      .input-field {{ position: relative; margin-bottom: 20px; }}
-      .input-field input {{ width: 100%; padding: 8px 0; border: none; border-bottom: 2px solid #ccc; font-size: 16px; background: transparent; outline: none; color: #333; font-family: "Roboto", sans-serif; }}
       .input-field input.enforced-identity {{ background:#d6d6d6; color:#666; cursor:not-allowed; padding-left:8px; padding-right:8px; border-radius:4px 4px 0 0; }}
-      .input-field input:focus {{ border-bottom: 2px solid var(--ops-accent); }}
-      .input-field label {{ position: absolute; top: 8px; left: 0; color: #888; font-size: 14px; pointer-events: none; transition: 0.2s ease all; }}
-      .input-field input:focus ~ label, .input-field input:not(:placeholder-shown) ~ label {{ top: -16px; left: 0; font-size: 12px; color: var(--ops-accent); }}
       .captcha-section {{ width: 100%; margin: 0 0 18px 0; display: flex; flex-direction: column; align-items: center; gap: 12px; }}
       .basic-captcha-row {{ display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; }}
       .basic-captcha-row img {{ width: 220px; max-width: calc(100% - 50px); height: 70px; border: 1px solid #ccc; border-radius: 4px; background: #f5f5f5; }}
       .login-box .basic-captcha-refresh {{ width: 42px; height: 42px; padding: 0; flex: 0 0 42px; border-radius: 4px; font-size: 16px; text-transform: none; }}
       .captcha-answer-field {{ width: 100%; margin-bottom: 0; }}
       .cf-turnstile, .g-recaptcha {{ max-width: 100%; }}
-      .login-box button {{ width: 100%; padding: 12px; background-color: var(--ops-accent); border: none; color: var(--ops-on-accent); font-size: 16px; border-radius: 4px; cursor: pointer; font-family: "Roboto", sans-serif; text-transform: uppercase; position: relative; height: 45px; display: inline-flex; align-items: center; justify-content: center; }}
-      .login-box .text-action {{ width: auto; height: auto; padding: 6px 0; margin-top: 10px; background: transparent; color: var(--ops-accent); border-radius: 0; text-transform: none; font-size: 14px; justify-content: center; }}
-      .login-box .text-action:hover {{ background: transparent; text-decoration: underline; }}
       .login-box button.loading {{ pointer-events: none; background-color: var(--ops-accent-hover); }}
       .loading-circle {{ width: 24px; height: 24px; border: 2px solid rgba(255,255,255,0.3); border-top: 2px solid #fff; border-radius: 50%; animation: spin 1s linear infinite; position: absolute; }}
       @keyframes spin {{ from {{ transform: rotate(0deg); }} to {{ transform: rotate(360deg); }} }}
-      .error {{ color: #d32f2f; font-size: 0.9em; margin-top: 10px; min-height: 1.2em; }}
       .sso-error-title {{ color: #d32f2f; font-size: 1em; font-weight: 600; margin-bottom: 6px; }}
       .sso-error-message {{ color: #555; font-size: 0.92em; line-height: 1.4; margin-bottom: 16px; }}
       .sso-error-detail {{ color: #5f6368; font-size: 0.84em; line-height: 1.45; margin: -6px 0 16px 0; overflow-wrap: anywhere; }}
@@ -589,16 +685,7 @@ def handle_request():
       .maintenance-action-btn.secondary {{ width: auto; min-width: 120px; background: #5f6368; }}
       .maintenance-action-btn.danger {{ background: #c62828; }}
       @media (prefers-color-scheme: dark) {{
-        body, html {{ background-color: #121212; color: #fff; }}
-        .login-banner {{ background: #3e2723; border: 1px solid #5d4037; color: #ffb74d; }}
-        .login-box {{ background: #1e1e1e; box-shadow: 0 4px 6px rgba(0,0,0,0.6); }}
-        .login-box h2 {{ color: #fff; }}
-        .input-field input {{ color: #fff; border-bottom: 2px solid #555; }}
-        .input-field label {{ color: #ccc; }}
         .basic-captcha-row img {{ background: #2a2a2a; border-color: #555; }}
-        .login-box button {{ background-color:var(--ops-accent); color:var(--ops-on-accent); }}
-        .login-box .text-action {{ color:var(--ops-accent); }}
-        .error {{ color: #ffcdd2; }}
         .sso-error-title {{ color: #ffcdd2; }}
         .sso-error-message {{ color: #bbb; }}
         .sso-error-detail {{ color: #d0d0d0; }}
@@ -612,11 +699,9 @@ def handle_request():
         .maintenance-action-btn {{ background:var(--ops-accent); color:#fff; }}
         .maintenance-action-btn.secondary {{ background: #5f6368; color: #fff; }}
         .maintenance-action-btn.danger {{ background: #ef5350; color: #fff; }}
-        {dark_logo_css}
       }}
-      @media (prefers-color-scheme: dark) and (max-width: 768px) {{ body {{ background-color: #121212; }} }}
       @media (max-width: 768px) {{ .demo-mode-login {{ position: static; transform: none; margin: 16px 0 10px 0; }} }}
-      .login-app-settings-btn {{ position: fixed; top: 16px; right: 16px; z-index: 3; display: inline-flex; align-items: center; gap: 8px; width: auto; height: auto; padding: 8px 14px; background: rgba(255,255,255,0.9); color: #444; border: 1px solid #ddd; border-radius: 6px; font-size: 14px; font-family: "Roboto", sans-serif; text-transform: none; cursor: pointer; box-shadow: 0 1px 3px rgba(0,0,0,0.08); transition: background 0.15s ease; }}
+      .login-app-settings-btn {{ position: fixed; top: 16px; right: 16px; z-index: 3; display: inline-flex; align-items: center; gap: 8px; width: auto; height: auto; padding: 8px 14px; background: rgba(255,255,255,0.9); color: #444; border: 1px solid #ddd; border-radius: 6px; font-size: 14px; font-family: var(--ops-ui-font, "Roboto", sans-serif); text-transform: none; cursor: pointer; box-shadow: 0 1px 3px rgba(0,0,0,0.08); transition: background 0.15s ease; }}
       .login-app-settings-btn:hover {{ background: #f0f0f0; }}
       .login-app-settings-btn .nav-icon {{ display: inline-flex; }}
       @media (prefers-color-scheme: dark) {{
@@ -632,10 +717,14 @@ def handle_request():
     <div class="center-container">
       {banner_html}
       <div class="login-box">
-        {login_box_inner}
+        <div id="login-form-panel">
+          {login_box_inner}
+          {guest_links}
+        </div>
+        {verification_prompt}
       </div>
       {demo_mode_html}
-      {developer_mode_login_badge()}
+      {developer_badge_html}
     </div>
     {maintenance_popup_html}
     {desktop_settings_login_html}
@@ -647,40 +736,7 @@ def handle_request():
         button.setAttribute('aria-hidden', visible ? 'false' : 'true');
       }};
 
-      function rectsOverlap(a, b) {{
-        return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
-      }}
-
-      function adjustLogoPosition() {{
-        const logo = document.querySelector('.logo');
-        if (!logo) return;
-
-        if (window.innerWidth <= 768) {{
-          logo.classList.remove('logo-corner');
-          return;
-        }}
-
-        logo.classList.remove('logo-corner');
-
-        requestAnimationFrame(() => {{
-          const logoRect = logo.getBoundingClientRect();
-          const targets = Array.from(document.querySelectorAll('.login-banner, .login-box'));
-          const horizontallyClipped = logoRect.left < 8 || logoRect.right > window.innerWidth - 8;
-          const overlaps = targets.some((target) => {{
-            const targetRect = target.getBoundingClientRect();
-            return rectsOverlap(logoRect, targetRect);
-          }});
-
-          if (horizontallyClipped || overlaps) {{
-            logo.classList.add('logo-corner');
-          }}
-        }});
-      }}
-
-      window.addEventListener('load', adjustLogoPosition);
-      window.addEventListener('resize', adjustLogoPosition);
-      document.addEventListener('DOMContentLoaded', adjustLogoPosition);
-      Array.from(document.images).forEach((img) => img.addEventListener('load', adjustLogoPosition));
+      {LOGIN_LOGO_SCRIPT}
 
       const captchaProvider = "{captcha_provider}";
       const localLoginMode = {"true" if redirect_provider and show_local_login_form else "false"};
@@ -794,6 +850,44 @@ def handle_request():
         }}
       }}
 
+      let resendVerificationToken = '';
+
+      async function resendVerificationEmail() {{
+        const button = document.getElementById('login-resend-verification');
+        const status = document.getElementById('login-resend-status');
+        if (!button || !status || !resendVerificationToken) return;
+        button.disabled = true;
+        status.hidden = false;
+        status.textContent = 'Sending verification email…';
+        try {{
+          const response = await fetch('/login', {{
+            method: 'POST',
+            credentials: 'same-origin',
+            body: new URLSearchParams({{resend_verification: resendVerificationToken}}),
+          }});
+          const result = await response.json();
+          status.textContent = result.message;
+          if (result.success || response.status === 403) {{
+            resendVerificationToken = '';
+          }}
+        }} catch (e) {{
+          status.textContent = 'Unable to resend the verification email. Try again.';
+        }} finally {{
+          button.disabled = !resendVerificationToken;
+        }}
+      }}
+
+      function showVerificationPrompt(token) {{
+        resendVerificationToken = token || '';
+        document.getElementById('login-form-panel').hidden = true;
+        document.getElementById('login-verification-prompt').hidden = false;
+        document.getElementById('login-resend-verification').disabled = !resendVerificationToken;
+        const status = document.getElementById('login-resend-status');
+        status.hidden = Boolean(resendVerificationToken);
+        status.textContent = resendVerificationToken ? '' : 'Email delivery is unavailable. Contact your administrator.';
+        document.getElementById('login-verification-title').focus();
+      }}
+
       async function startLogin() {{
         const usernameField = document.getElementById('username');
         const passwordField = document.getElementById('pw');
@@ -802,7 +896,7 @@ def handle_request():
         const btn = document.getElementById('login-button');
         const err = document.getElementById('login-error');
 
-        if (!btn || !err) return;
+        if (!btn || !err || btn.disabled) return;
 
         if (!username || !password) {{
           err.innerText = 'Enter username and password';
@@ -824,7 +918,11 @@ def handle_request():
         try {{
           const isDesktopClient = !!window.__OPS_DESKTOP_CLIENT__;
           const enforcedAutoLogin = {str(enforced_upgrade).lower()};
-          const loginUrl = isDesktopClient ? '/login?desktop_client=1' + (enforcedAutoLogin ? '&enforced_auto_login=1' : '') : '/login';
+          const loginUrl = new URL('/login', window.location.href);
+          const returnPath = new URL(window.location.href).searchParams.get('redirect');
+          if (returnPath) loginUrl.searchParams.set('redirect', returnPath);
+          if (isDesktopClient) loginUrl.searchParams.set('desktop_client', '1');
+          if (enforcedAutoLogin) loginUrl.searchParams.set('enforced_auto_login', '1');
           const loginHeaders = {{ 'Content-Type': 'application/x-www-form-urlencoded' }};
           if (isDesktopClient) loginHeaders['X-OPS-Desktop-Client'] = '1';
           if (enforcedAutoLogin) loginHeaders['X-OPS-Enforced-Auto-Login'] = '1';
@@ -881,6 +979,11 @@ def handle_request():
             openMaintenancePopup(data2.maintenance || {{}});
           }} else if (data2.success) {{
             window.location.href = data2.redirect || '/dashboard';
+          }} else if (data2.verification_required) {{
+            passwordField.value = '';
+            btn.classList.remove('loading');
+            btn.innerHTML = 'Login';
+            showVerificationPrompt(data2.resend_token);
           }} else {{
             throw new Error(data2.message || 'Invalid username or password.');
           }}
@@ -943,4 +1046,6 @@ def handle_request():
     </script>
   </body>
 </html>""".replace("__OPS_MAINTENANCE_STATE__", json.dumps(maintenance_state or {})).replace("__OPS_MAINTENANCE_POPUP_OPEN__", "true" if maintenance_popup_open else "false")
-    return Response(body, mimetype="text/html")
+    response = Response(body, mimetype="text/html")
+    response.vary.add("Cookie")
+    return response

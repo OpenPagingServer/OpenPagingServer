@@ -1,0 +1,356 @@
+"""Identity settings for self-registration and group assignment."""
+
+import hmac
+import json
+import secrets
+
+from srv.web import app as web
+from srv import plugins
+from srv.web import registration, user_permission_controls as permission_controls
+
+
+def csrf_valid(form):
+    expected = web.session.get("registration_settings_csrf", "")
+    provided = form.get("registration_settings_csrf", "")
+    return bool(expected and hmac.compare_digest(expected.encode(), provided.encode()))
+
+
+def normalize(form, config, valid_ids):
+    enabled = form.get("registration_enabled") == "1"
+    previous = registration.policy(config)
+    if not enabled:
+        return registration.encode_policy({**previous, "enabled": False})
+    if not previous["enabled"] and (error := registration.availability_error(config)):
+        raise ValueError(error)
+    try:
+        access = json.loads(form["registration_access"])
+        questions = json.loads(form["registration_questions"])
+    except (KeyError, ValueError):
+        raise ValueError("Reload Identity Settings and try again.") from None
+    if not isinstance(access, dict):
+        raise ValueError("Enter valid default registration permissions.")
+    role = _role(access.get("role", form.get("registration_role", registration.account_role(previous))))
+    access_entries = [access]
+    if isinstance(questions, list):
+        for question in questions:
+            if isinstance(question, dict) and isinstance(question.get("answers"), list):
+                access_entries.extend(answer for answer in question["answers"] if isinstance(answer, dict))
+    active_plugin_keys = set()
+    if any(entry.get("plugin_permissions") for entry in access_entries):
+        active_plugin_keys = {
+            key for package in plugins.user_permission_packages()
+            for key, _label in permission_controls.plugin_choices(package)
+        }
+    default = _access(access, valid_ids, active_plugin_keys, role=role)
+    normalized_questions = _questions(questions, valid_ids, active_plugin_keys)
+    encoded = registration.encode_policy({
+        "enabled": enabled,
+        "role": role,
+        **default,
+        "questions": normalized_questions,
+    })
+    if len(encoded.encode()) > 48000:
+        raise ValueError("Shorten the registration questions or group lists.")
+    return encoded
+
+
+def _role(value):
+    if not isinstance(value, str) or value not in dict(permission_controls.REGISTRATION_ROLES):
+        raise ValueError("Select Receiver or User for registration roles.")
+    return value
+
+
+def _access(value, valid_ids, plugin_keys, *, role):
+    permissions = web.serialize_permission_tokens(value.get("permissions")) if role == "user" else ""
+    scopes = value.get("scopes", {}) if role == "user" else {}
+    if not isinstance(scopes, dict):
+        raise ValueError("Enter valid registration restrictions.")
+    return {
+        "permissions": permissions.split(",") if permissions else [],
+        "plugin_permissions": sorted(plugin_keys.intersection(plugins.normalize_ldap_permission_keys(value.get("plugin_permissions")))),
+        "groups": web.normalize_role_mapping_ids(value.get("groups"), valid_ids["groups"]),
+        "scopes": {
+            key: web.normalize_role_mapping_ids(scopes[key], valid_ids[key])
+            for key in registration.SCOPE_LABELS if key in scopes
+        },
+    }
+
+
+def _questions(questions, valid_ids, plugin_keys):
+    if not isinstance(questions, list) or len(questions) > registration.MAX_QUESTIONS:
+        raise ValueError(f"Add up to {registration.MAX_QUESTIONS} registration questions.")
+    cleaned = []
+    for question in questions:
+        if not isinstance(question, dict):
+            raise ValueError("Enter valid registration questions.")
+        label = _label(question.get("label"))
+        kind = question.get("type", "choice")
+        if kind not in ("text", "choice", "checkboxes"):
+            raise ValueError("Select a valid registration question type.")
+        answers = question.get("answers")
+        minimum = 0 if kind == "text" else 1
+        if not isinstance(answers, list) or not minimum <= len(answers) <= registration.MAX_ANSWERS:
+            raise ValueError(f"Add between {minimum} and {registration.MAX_ANSWERS} answers to the question.")
+        options = []
+        seen = set()
+        for answer in answers:
+            if not isinstance(answer, dict):
+                raise ValueError("Enter valid registration answers.")
+            name = _label(answer.get("label"))
+            if name.casefold() in seen:
+                raise ValueError("Use distinct answer labels for each question.")
+            seen.add(name.casefold())
+            role = _role(answer.get("role", registration.account_role(answer)))
+            access = _access(answer, valid_ids, plugin_keys, role=role)
+            options.append({"label": name, "role": role, **access})
+        entry = {"label": label, "answers": options}
+        if kind != "choice":
+            entry["type"] = kind
+        if question.get("required") is True:
+            entry["required"] = True
+        cleaned.append(entry)
+    return cleaned
+
+
+def _label(value):
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= 160 or not value.strip().isprintable():
+        raise ValueError("Enter a label of up to 160 characters for each question and answer.")
+    return value.strip()
+
+
+def panel(config, unavailable_permissions, plugin_packages):
+    value = registration.policy(config)
+    csrf = web.session.setdefault("registration_settings_csrf", secrets.token_urlsafe(32))
+    role = registration.account_role(value)
+    roles = [(key, label, False) for key, label in permission_controls.REGISTRATION_ROLES]
+    role_options = permission_controls.role_options(roles, "receiver")
+    builtin = permission_controls.builtin_blocks(data_attribute="data-registration-permission", hidden=unavailable_permissions)
+    plugin_blocks = "".join(
+        permission_controls.permission_block(package.name, permission_controls.plugin_choices(package),
+                                             data_attribute="data-registration-plugin-permission")
+        for package in plugin_packages
+    )
+    scopes = "".join(
+        f'<div class="ldap-role-scope-box" data-registration-scope="{key}">'
+        f'<div class="ldap-role-scope-toggle"><span>{web.h(label)}</span>'
+        f'<label class="switch"><input type="checkbox" role="switch" aria-label="{web.h(label)}">'
+        '<span class="slider"></span></label></div>'
+        '<div class="ldap-role-scope-list" data-registration-allowlist hidden></div></div>'
+        for key, label in registration.SCOPE_LABELS.items()
+    )
+    saved = registration.encode_policy({
+        "questions": value["questions"],
+        "role": role,
+        "groups": value["groups"],
+        "permissions": value["permissions"] if role == "user" else sorted(web.role_default_user_permissions("user")),
+        "plugin_permissions": value.get("plugin_permissions", []),
+        "scopes": value.get("scopes", {}),
+    }).replace("<", "\\u003c")
+    warning = registration.availability_error(config)
+    notice = f'<p>{web.h(warning)}</p>' if warning else ""
+    return f"""
+    <style>
+        #registrationSettings .ldap-role-user-permissions {{ overflow: visible; }}
+    </style>
+    <section id="registrationSettings" style="margin-top:24px;" aria-labelledby="registrationSettingsTitle">
+        <h4 id="registrationSettingsTitle">Self-registration</h4>
+            <input type="hidden" name="registration_settings_csrf" value="{web.h(csrf)}">
+            <div class="info-row">
+                <label class="info-label identity-switch-label" id="registrationEnableLabel" for="registrationEnabled">Allow users to self-register</label>
+                <label class="switch"><input type="checkbox" role="switch" id="registrationEnabled"
+                    name="registration_enabled" value="1" aria-labelledby="registrationEnableLabel"
+                    aria-controls="registrationOptions"{" checked" if value["enabled"] else ""}><span class="slider"></span></label>
+            </div>
+            {notice}
+            <div id="registrationOptions" class="ldap-settings-panel"{"" if value["enabled"] else " hidden"}>
+                <p>New accounts are created immediately. Users verify their email address before they can sign in.</p>
+                <details class="ldap-role-user-permissions" id="registrationPermissions">
+                    <summary><span>Default permissions and recipient groups</span><i class="fa-solid fa-chevron-down"></i></summary>
+                    <div class="ldap-role-user-permissions-body" data-registration-default-access></div>
+                </details>
+                <div class="settings-section-divider" style="margin-top:24px;">
+                    <h4>Registration questions</h4>
+                    <p>Permissions and recipient groups from matching answers are added to the defaults. When any mapping restricts access, the allowed lists are combined.</p>
+                    <p>New answers default to Receiver. If any matching answer assigns the User role, the account gets the User role.</p>
+                    <p>Text answers match the values below, ignoring capitalization and surrounding spaces.</p>
+                    <div id="registrationQuestions" class="ldap-role-mapping-list"></div>
+                    <button type="button" id="addRegistrationQuestion">Add question</button>
+                </div>
+            </div>
+        <template id="registrationQuestionTemplate">
+            <div class="ldap-role-mapping-card">
+                <label class="info-label ldap-role-mapping-field">Question text<input type="text" class="registration-question-label" maxlength="160"></label>
+                <label class="info-label ldap-role-mapping-field">Answer type
+                    <select class="registration-question-type">
+                        <option value="choice">Multiple choice (one answer)</option>
+                        <option value="checkboxes">Checkboxes (multiple answers)</option>
+                        <option value="text">Short text</option>
+                    </select>
+                </label>
+                <label class="md-checkbox-container">
+                    <input type="checkbox" class="registration-question-required">
+                    <span class="md-checkmark"></span><span class="md-checkbox-text">Required question</span>
+                </label>
+                <div class="identity-actions">
+                    <button type="button" class="add-registration-answer">Add answer</button>
+                    <button type="button" class="remove-registration-question identity-delete-button">Remove question</button>
+                </div>
+                <div class="registration-answers ldap-role-mapping-list"></div>
+            </div>
+        </template>
+        <template id="registrationAnswerTemplate">
+            <div class="ldap-role-scope-box ldap-role-mapping-field">
+                <label class="info-label ldap-role-mapping-field">Answer text<input type="text" class="registration-answer-label" maxlength="160"></label>
+                <details class="ldap-role-user-permissions">
+                    <summary><span>Role, permissions and recipient groups</span><i class="fa-solid fa-chevron-down"></i></summary>
+                    <div class="ldap-role-user-permissions-body" data-registration-answer-access></div>
+                </details>
+                <div><button type="button" class="remove-registration-answer identity-delete-button">Remove answer</button></div>
+            </div>
+        </template>
+        <template id="registrationAccessTemplate">
+            <div class="permission-stack">
+                <label class="info-label ldap-role-mapping-field">Role
+                    <select data-registration-role>{role_options}</select>
+                </label>
+                <div class="ldap-role-mapping-field">
+                    <span class="info-label">Recipient groups</span>
+                    <div data-registration-recipient-groups></div>
+                </div>
+                <div data-registration-builtin class="permission-stack">{builtin}</div>
+                {permission_controls.plugin_permission_section(plugin_blocks)}
+                <div data-registration-scopes class="ldap-role-scope-panel">{scopes}</div>
+            </div>
+        </template>
+        <script id="registrationSavedSettings" type="application/json">{saved}</script>
+    </section>"""
+
+
+SCRIPT = """
+function initRegistrationSettings(catalog, groupDropdown, bindGroupDropdown, scopeChoices) {
+    const enabled = document.getElementById('registrationEnabled');
+    if (!enabled) return;
+    const form = enabled.form;
+    const options = document.getElementById('registrationOptions');
+    const questions = document.getElementById('registrationQuestions');
+    const questionTemplate = document.getElementById('registrationQuestionTemplate');
+    const answerTemplate = document.getElementById('registrationAnswerTemplate');
+    const accessTemplate = document.getElementById('registrationAccessTemplate');
+    const addQuestionButton = document.getElementById('addRegistrationQuestion');
+    const permissions = document.getElementById('registrationPermissions');
+    const saved = JSON.parse(document.getElementById('registrationSavedSettings').textContent);
+
+    function mountAccess(container, entry) {
+        const fields = accessTemplate.content.cloneNode(true);
+        const role = fields.querySelector('[data-registration-role]');
+        const builtin = fields.querySelector('[data-registration-builtin]');
+        const scopes = fields.querySelector('[data-registration-scopes]');
+        role.value = entry.role === 'user' || (!entry.role && entry.permissions?.length) ? 'user' : 'receiver';
+        function syncRole() {
+            const receiver = role.value !== 'user';
+            builtin.hidden = receiver;
+            scopes.hidden = receiver;
+        }
+        syncRole();
+        role.addEventListener('change', syncRole);
+        const recipients = fields.querySelector('[data-registration-recipient-groups]');
+        recipients.innerHTML = groupDropdown(catalog.groups, entry.groups || []);
+        bindGroupDropdown(recipients.firstElementChild, catalog.groups);
+        for (const [attribute, selected] of [
+            ['data-registration-permission', entry.permissions || []],
+            ['data-registration-plugin-permission', entry.plugin_permissions || []],
+        ]) {
+            for (const input of fields.querySelectorAll('[' + attribute + ']')) {
+                input.checked = selected.includes(input.value);
+            }
+        }
+        for (const restriction of fields.querySelectorAll('[data-registration-scope]')) {
+            const key = restriction.dataset.registrationScope;
+            const list = restriction.querySelector('[data-registration-allowlist]');
+            const toggle = restriction.querySelector('input[type="checkbox"]');
+            const selected = (entry.scopes || {})[key];
+            toggle.checked = Array.isArray(selected);
+            function syncScope() {
+                if (toggle.checked && !list.hasChildNodes()) {
+                    list.innerHTML = scopeChoices(catalog[key], selected || [], 'data-registration-allowed');
+                }
+                list.hidden = !toggle.checked;
+            }
+            syncScope();
+            toggle.addEventListener('change', syncScope);
+        }
+        container.append(fields);
+    }
+
+    function readAccess(container) {
+        const checked = selector => Array.from(container.querySelectorAll(selector + ':checked'), input => input.value);
+        const scopes = {};
+        for (const restriction of container.querySelectorAll('[data-registration-scope]')) {
+            if (restriction.querySelector('input[type="checkbox"]').checked) {
+                scopes[restriction.dataset.registrationScope] = Array.from(
+                    restriction.querySelectorAll('[data-registration-allowed]:checked'), input => input.value
+                );
+            }
+        }
+        return {
+            role: container.querySelector('[data-registration-role]').value,
+            groups: checked('[data-registration-recipient-groups] input'),
+            permissions: checked('[data-registration-permission]'),
+            plugin_permissions: checked('[data-registration-plugin-permission]'),
+            scopes,
+        };
+    }
+
+    const defaultAccess = permissions.querySelector('[data-registration-default-access]');
+    mountAccess(defaultAccess, saved);
+
+    function addQuestion(record = {label: '', answers: [{label: '', groups: []}]}) {
+        const question = questionTemplate.content.firstElementChild.cloneNode(true);
+        question.querySelector('.registration-question-label').value = record.label;
+        question.querySelector('.registration-question-type').value = record.type || 'choice';
+        question.querySelector('.registration-question-required').checked = record.required === true;
+        const answers = question.querySelector('.registration-answers');
+        const addAnswerButton = question.querySelector('.add-registration-answer');
+
+        function addAnswer(record = {label: '', groups: []}) {
+            const answer = answerTemplate.content.firstElementChild.cloneNode(true);
+            const label = answer.querySelector('.registration-answer-label');
+            label.value = record.label;
+            mountAccess(answer.querySelector('[data-registration-answer-access]'), record);
+            answer.querySelector('.remove-registration-answer').addEventListener('click', () => {
+                answer.remove();
+                addAnswerButton.disabled = false;
+            });
+            answers.append(answer);
+            addAnswerButton.disabled = answers.children.length >= MAX_ANSWERS;
+            return label;
+        }
+
+        for (const answer of record.answers) addAnswer(answer);
+        addAnswerButton.addEventListener('click', () => addAnswer().focus());
+        question.querySelector('.remove-registration-question').addEventListener('click', () => {
+            question.remove();
+            addQuestionButton.disabled = false;
+        });
+        questions.append(question);
+        addQuestionButton.disabled = questions.children.length >= MAX_QUESTIONS;
+    }
+
+    for (const question of saved.questions) addQuestion(question);
+    addQuestionButton.addEventListener('click', () => addQuestion());
+    enabled.addEventListener('change', () => { options.hidden = !enabled.checked; });
+    form.addEventListener('formdata', event => {
+        const value = Array.from(questions.children, question => ({
+            label: question.querySelector('.registration-question-label').value,
+            type: question.querySelector('.registration-question-type').value,
+            required: question.querySelector('.registration-question-required').checked,
+            answers: Array.from(question.querySelector('.registration-answers').children, answer => ({
+                ...readAccess(answer.querySelector('[data-registration-answer-access]')),
+                label: answer.querySelector('.registration-answer-label').value,
+            })),
+        }));
+        event.formData.set('registration_questions', JSON.stringify(value));
+        event.formData.set('registration_access', JSON.stringify(readAccess(defaultAccess)));
+    });
+}
+""".replace("MAX_ANSWERS", str(registration.MAX_ANSWERS)).replace("MAX_QUESTIONS", str(registration.MAX_QUESTIONS))

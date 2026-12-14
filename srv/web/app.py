@@ -24,10 +24,20 @@ from datetime import date as date_value_type, datetime, time as time_value_type,
 from pathlib import Path
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse, urlsplit
 
 import pymysql
+from srv.web.branding import (
+    ACCENT_COLORS,
+    ACCENT_COLOR_COOKIE,
+    OFFLINE_ACCENT_COOKIE,
+    OFFLINE_PRODUCT_COOKIE,
+    accent_color_key,
+)
+from srv.web.offline import OFFLINE_CLIENT, OFFLINE_REGISTRATION, OFFLINE_WORKER
 from active_broadcast_store import list_active_broadcasts
+from broadcasts import read_message_image
+from tts import decode_silence_token
 try:
     from argon2 import PasswordHasher
     from argon2.exceptions import InvalidHashError, VerificationError
@@ -61,6 +71,10 @@ try:
 except ImportError:
     OneLogin_Saml2_Auth = None
 import endpoints
+from srv.bell_feature import SETTING as BELLS_SETTING, bells_enabled, bells_override
+from srv.email_verification import email_sign_in_allowed
+from srv.notification_preferences import SETTINGS_PATH as NOTIFICATION_SETTINGS_PATH
+from srv.optional_features import CALL_RECORDING, WAKEUP_CALLS, feature_enabled, feature_override
 from clientd import (
     DESKTOP_CLIENT_HEADER,
     GUEST_MEMBER_TOKEN,
@@ -128,19 +142,6 @@ APP_DEBUG = str(os.getenv("DEBUG", "")).strip().lower() in {"1", "true", "yes", 
 ALLOW_SEARCH_INDEX = str(os.getenv("ALLOW_SEARCH_INDEX", "")).strip().lower() == "yes"
 TRACEBACKS = {}
 API_TOKEN_LABEL_LENGTH = 120
-ACCENT_COLOR_COOKIE = "ops_last_accent"
-ACCENT_COLORS = {
-    "orange": ("#C8654C", "#B0553E", "#FFFFFF"),
-    "generated-purple": ("#BB86FC", "#9965F4", "#121212"),
-    "blue": ("#1976D2", "#1565C0", "#FFFFFF"),
-    "blue-green": ("#00897B", "#00796B", "#FFFFFF"),
-    "green": ("#388E3C", "#2E7D32", "#FFFFFF"),
-    "yellow": ("#F9A825", "#F57F17", "#202124"),
-    "red": ("#D32F2F", "#C62828", "#FFFFFF"),
-    "red-violet": ("#C2185B", "#AD1457", "#FFFFFF"),
-    "violet": ("#7B1FA2", "#6A1B9A", "#FFFFFF"),
-    "blue-violet": ("#5E35B1", "#512DA8", "#FFFFFF"),
-}
 ENDPOINT_IPC_TIMEOUT = max(2.0, float(os.getenv("OPS_ENDPOINT_IPC_TIMEOUT", "5")))
 API_TOKEN_HASHER = PasswordHasher() if PasswordHasher is not None else None
 MESSAGE_VENDOR_SCHEMA_READY = False
@@ -159,6 +160,7 @@ OIDC_START_LOCK = threading.Lock()
 OIDC_UNAVAILABLE_UNTIL = 0.0
 OIDC_UNAVAILABLE_ERROR = ""
 DESKTOP_SSO_SESSION_KEY = "desktop_sso_request_id"
+DESKTOP_PASSKEY_SESSION_KEY = "desktop_passkey_request_id"
 DESKTOP_GUEST_SESSION_KEY = "desktop_guest_receiver"
 ENFORCED_AUTO_LOGIN_HEADER = "X-OPS-Enforced-Auto-Login"
 ENFORCED_AUTO_LOGIN_SESSION_KEY = "desktop_enforced_auto_login"
@@ -242,10 +244,12 @@ USER_PERMISSION_LABELS = [
     ("messages-delete", "Delete Messages"),
     ("history", "View History"),
     ("bells", "Manage Bells"),
+    ("wake-up-calls", "Schedule Wake Up Calls"),
     ("assets", "View Assets"),
     ("asset-edit", "Upload Assets"),
     ("groups-manage", "Manage Groups"),
     ("broadcasts-manage", "Manage Broadcasts"),
+    ("call-recordings", "Call Recordings"),
 ]
 DEFAULT_USER_PAGE_PERMISSIONS = {
     "admin": {"all"},
@@ -255,6 +259,7 @@ DEFAULT_USER_PAGE_PERMISSIONS = {
     "receiver": set(),
     "tempreceiver": set(),
 }
+NO_ASSIGNED_USER_PERMISSIONS = "none"
 LDAP_SETTING_DEFAULTS = {
     "identity_provider": "local",
     "ldap_enabled": "0",
@@ -660,7 +665,7 @@ def render_unsupported_browser_response():
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         "<title>Your browser is outdated and unsupported</title>\n"
-        "<style>body{font-family:Arial,Helvetica,sans-serif;margin:0;padding:40px;"
+        "<style>body{font-family:var(--ops-ui-font, Arial,Helvetica,sans-serif);margin:0;padding:40px;"
         "color:#333;background:#fff;}h1{font-weight:normal;}"
         "p{max-width:600px;line-height:1.5;}a{color:#1565C0;}</style>\n"
         "</head>\n"
@@ -759,15 +764,22 @@ def enforce_web_page_permissions():
     path = request.path or ""
     if not path:
         return None
-    if path.startswith("/api/") or path.startswith("/bundled-assets/") or path.startswith("/demo-mode") or path == "/assets/file/login-background":
+    if (path == "/bells" or path.startswith("/bells/")) and not bell_feature_available():
+        abort(404)
+    if path.startswith(("/api/", "/account/email/")) or path.startswith("/bundled-assets/") or path.startswith("/demo-mode") or path == "/assets/file/login-background":
         return None
-    if path in {"/", "/index", "/login", "/logout", "/login/basic-captcha.svg", "/favicon.ico", "/robots.txt"}:
+    if path in {"/", "/index", "/login", "/logout", "/register", "/register/verify", "/login/basic-captcha.svg", "/favicon.ico", "/robots.txt"}:
         return None
     if path in {"/assets/", "/assets/index"} and request.args.get("raw"):
         return None
     user = current_user()
     if not isinstance(user, dict):
         return None
+    if not path.startswith("/desktop/"):
+        from srv.web.account_email import email_is_verified, verification_enforced
+
+        if verification_enforced(settings()) and not email_is_verified(user["id"], user.get("email")):
+            return redirect("/account/email/required", code=303)
     normalized_path = path[:-1] if path.endswith("/") and path != "/" else path
     if normalized_path.startswith("/dashboard"):
         if not can_access_page(user, "dashboard"):
@@ -807,10 +819,6 @@ def enforce_web_page_permissions():
         return None
     if normalized_path.startswith("/messages"):
         if not (can_send_messages(user) or can_manage_messages(user)):
-            abort(403)
-        return None
-    if normalized_path.startswith("/admin/manage-broadcasts"):
-        if not (is_admin_user(user) or can_manage_broadcasts(user)):
             abort(403)
         return None
     if normalized_path.startswith("/admin/manage-groups"):
@@ -934,6 +942,19 @@ def settings():
     if has_request_context() and (truthy(data.get("ldap_enabled")) or data.get("identity_provider") == "ldap"):
         start_ldap_sync_worker()
     return data
+
+
+def bell_feature_available():
+    override = bells_override()
+    if override is not None:
+        return override
+    if has_request_context() and "ops_bells_enabled" in g:
+        return g.ops_bells_enabled
+    row = query_one("SELECT value FROM systemsettings WHERE parameter=%s LIMIT 1", (BELLS_SETTING,))
+    enabled = bells_enabled({BELLS_SETTING: row["value"]} if row else {})
+    if has_request_context():
+        g.ops_bells_enabled = enabled
+    return enabled
 
 
 def save_setting(parameter, value, description):
@@ -1161,6 +1182,15 @@ def ensure_message_vendor_schema():
     message_columns = table_columns("messages")
     if "vendor_specific" not in message_columns:
         statements.append(("ALTER TABLE messages ADD COLUMN vendor_specific TEXT DEFAULT NULL", ()))
+    if "response_form" not in message_columns:
+        statements.append(("ALTER TABLE messages ADD COLUMN response_form MEDIUMTEXT DEFAULT NULL", ()))
+    if "font" not in message_columns:
+        statements.append(("ALTER TABLE messages ADD COLUMN font VARCHAR(255) DEFAULT NULL", ()))
+    messages_image = query_one("SHOW COLUMNS FROM `messages` LIKE 'image'")
+    if messages_image is None:
+        statements.append(("ALTER TABLE messages ADD COLUMN image TEXT DEFAULT NULL", ()))
+    elif "text" not in str(messages_image.get("Type") or "").lower():
+        statements.append(("ALTER TABLE messages MODIFY COLUMN image TEXT DEFAULT NULL", ()))
     message_audio = query_one("SHOW COLUMNS FROM `messages` LIKE 'audio'")
     if message_audio and "text" not in str(message_audio.get("Type") or "").lower():
         statements.append(("ALTER TABLE messages MODIFY COLUMN audio TEXT DEFAULT NULL", ()))
@@ -1169,6 +1199,17 @@ def ensure_message_vendor_schema():
         statements.append(("ALTER TABLE broadcasts ADD COLUMN vendor_specific TEXT DEFAULT NULL", ()))
     else:
         statements.append(("ALTER TABLE broadcasts MODIFY COLUMN vendor_specific TEXT DEFAULT NULL", ()))
+    if "response_form" not in broadcast_columns:
+        statements.append(("ALTER TABLE broadcasts ADD COLUMN response_form MEDIUMTEXT DEFAULT NULL", ()))
+    if "sender_user_id" not in broadcast_columns:
+        statements.append(("ALTER TABLE broadcasts ADD COLUMN sender_user_id BIGINT DEFAULT NULL, ADD INDEX broadcast_sender_user (sender_user_id, issued)", ()))
+    if "font" not in broadcast_columns:
+        statements.append(("ALTER TABLE broadcasts ADD COLUMN font VARCHAR(255) DEFAULT NULL", ()))
+    broadcasts_image = query_one("SHOW COLUMNS FROM `broadcasts` LIKE 'image'")
+    if broadcasts_image is None:
+        statements.append(("ALTER TABLE broadcasts ADD COLUMN image TEXT DEFAULT NULL", ()))
+    elif "text" not in str(broadcasts_image.get("Type") or "").lower():
+        statements.append(("ALTER TABLE broadcasts MODIFY COLUMN image TEXT DEFAULT NULL", ()))
     broadcast_audio = query_one("SHOW COLUMNS FROM `broadcasts` LIKE 'audio'")
     if broadcast_audio and "text" not in str(broadcast_audio.get("Type") or "").lower():
         statements.append(("ALTER TABLE broadcasts MODIFY COLUMN audio TEXT DEFAULT NULL", ()))
@@ -1402,7 +1443,8 @@ def ensure_desktop_sso_schema():
 
 def prune_desktop_sso_requests():
     ensure_desktop_sso_schema()
-    execute("DELETE FROM desktop_sso_requests WHERE expires_at < (NOW() - INTERVAL 1 HOUR)")
+    execute("DELETE FROM desktop_sso_requests WHERE expires_at < %s",
+            (db_datetime_value(datetime.now() - timedelta(hours=1)),))
 
 
 def desktop_sso_secret_hash(request_id, secret):
@@ -1410,7 +1452,7 @@ def desktop_sso_secret_hash(request_id, secret):
     return hmac.new(str(app.secret_key or "").encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
-def create_desktop_sso_request():
+def create_desktop_sso_request(*, passkey=False):
     ensure_desktop_sso_schema()
     prune_desktop_sso_requests()
     request_id = secrets.token_urlsafe(24)[:64]
@@ -1419,12 +1461,13 @@ def create_desktop_sso_request():
     execute(
         """
         INSERT INTO desktop_sso_requests (
-            request_id, secret_hash, status, ip, user_agent, expires_at
-        ) VALUES (%s,%s,'pending',%s,%s,%s)
+            request_id, secret_hash, status, auth_provider, ip, user_agent, expires_at
+        ) VALUES (%s,%s,'pending',%s,%s,%s,%s)
         """,
         (
             request_id,
             desktop_sso_secret_hash(request_id, request_secret),
+            "passkey" if passkey else None,
             client_ip(),
             str(request.headers.get("User-Agent", "unknown") or "unknown"),
             db_datetime_value(expires_at),
@@ -1441,9 +1484,9 @@ def desktop_sso_request_record(request_id):
     return query_one("SELECT * FROM desktop_sso_requests WHERE request_id=%s LIMIT 1", (wanted,))
 
 
-def desktop_sso_request_pending(request_id):
+def desktop_sso_request_pending(request_id, *, passkey=False):
     record = desktop_sso_request_record(request_id)
-    if not record:
+    if not record or record.get("auth_provider") != ("passkey" if passkey else None):
         return False
     if str(record.get("status") or "").strip().lower() != "pending":
         return False
@@ -1451,18 +1494,22 @@ def desktop_sso_request_pending(request_id):
     return bool(expires_at and expires_at > datetime.now())
 
 
-def complete_desktop_sso_request(request_id, user, auth_provider):
-    if not desktop_sso_request_pending(request_id):
-        return False
-    execute(
-        """
+def complete_desktop_sso_request(request_id, user, auth_provider, *, passkey=False):
+    ensure_desktop_sso_schema()
+    with identity_transaction():
+        execute(
+            """
         UPDATE desktop_sso_requests
         SET status='complete', user_id=%s, auth_provider=%s, completed_at=NOW(), error=NULL
-        WHERE request_id=%s AND status='pending' AND expires_at > NOW()
-        """,
-        ((user or {}).get("id"), str(auth_provider or "local"), str(request_id or "")),
-    )
-    return True
+        WHERE request_id=%s AND status='pending' AND expires_at > %s AND auth_provider <=> %s
+            """,
+            (user["id"], auth_provider, request_id, db_datetime_value(datetime.now()), "passkey" if passkey else None),
+        )
+        return query_one("SELECT ROW_COUNT() AS updated")["updated"] == 1
+
+
+def desktop_passkey_pairing_code(request_id):
+    return desktop_sso_secret_hash(request_id, "passkey-browser-pairing")[:8].upper()
 
 
 def fail_desktop_sso_request(request_id, error):
@@ -1506,6 +1553,33 @@ def ensure_identity_access_schema():
 def _upgrade_identity_access_schema():
     execute_many(
         [
+            (
+                """
+                CREATE TABLE IF NOT EXISTS user_passkeys (
+                    user_id INT NOT NULL,
+                    rp_id VARCHAR(253) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                    credential_id VARBINARY(1023) NOT NULL,
+                    public_key BLOB NOT NULL,
+                    sign_count INT UNSIGNED NOT NULL,
+                    label VARCHAR(80) NOT NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    last_used_at DATETIME DEFAULT NULL,
+                    PRIMARY KEY (rp_id, credential_id),
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """,
+                (),
+            ),
+            (
+                """
+                CREATE TABLE IF NOT EXISTS passkey_challenges (
+                    challenge BINARY(32) NOT NULL PRIMARY KEY,
+                    expires_at DATETIME NOT NULL,
+                    KEY passkey_challenge_expiration (expires_at)
+                ) ENGINE=InnoDB
+                """,
+                (),
+            ),
             (
                 """
                 CREATE TABLE IF NOT EXISTS user_group_access (
@@ -1595,8 +1669,12 @@ def _upgrade_identity_access_schema():
         statements.append(("ALTER TABLE users ADD COLUMN display_name VARCHAR(255) DEFAULT NULL AFTER external_id", ()))
     if "ldap_groups" not in user_columns:
         statements.append(("ALTER TABLE users ADD COLUMN ldap_groups LONGTEXT DEFAULT NULL AFTER display_name", ()))
+    if "ldap_plugin_permissions" not in user_columns:
+        statements.append(("ALTER TABLE users ADD COLUMN ldap_plugin_permissions LONGTEXT DEFAULT NULL", ()))
     if "identity_recipient_groups" not in user_columns:
         statements.append(("ALTER TABLE users ADD COLUMN identity_recipient_groups LONGTEXT DEFAULT NULL AFTER ldap_groups", ()))
+    if "self_registered" not in user_columns:
+        statements.append(("ALTER TABLE users ADD COLUMN self_registered TINYINT(1) NOT NULL DEFAULT 0", ()))
     statements.append(("ALTER TABLE users MODIFY COLUMN accountexpire DATETIME DEFAULT NULL", ()))
     if "restrict_groups" not in user_columns:
         statements.append(("ALTER TABLE users ADD COLUMN restrict_groups TINYINT(1) NOT NULL DEFAULT 0 AFTER userperm", ()))
@@ -1608,10 +1686,20 @@ def _upgrade_identity_access_schema():
         statements.append(("ALTER TABLE users ADD COLUMN ldap_account_disabled TINYINT(1) NOT NULL DEFAULT 0", ()))
     if "require_password_change" not in user_columns:
         statements.append(("ALTER TABLE users ADD COLUMN require_password_change TINYINT(1) NOT NULL DEFAULT 0 AFTER restrict_bell_schedules", ()))
+    if "password_changed_at" not in user_columns:
+        statements.append(("ALTER TABLE users ADD COLUMN password_changed_at DATETIME DEFAULT NULL", ()))
+    if "passkey_user_handle" not in user_columns:
+        statements.append(("ALTER TABLE users ADD COLUMN passkey_user_handle BINARY(32) DEFAULT NULL", ()))
     if "theme" not in user_columns:
         statements.append(("ALTER TABLE users ADD COLUMN theme VARCHAR(16) NOT NULL DEFAULT 'system' AFTER require_password_change", ()))
     if "accent_color" not in user_columns:
         statements.append(("ALTER TABLE users ADD COLUMN accent_color VARCHAR(32) NOT NULL DEFAULT 'orange' AFTER theme", ()))
+    if "ui_font" not in user_columns:
+        statements.append(("ALTER TABLE users ADD COLUMN ui_font VARCHAR(16) NOT NULL DEFAULT 'roboto'", ()))
+    if "notification_preferences" not in user_columns:
+        statements.append(("ALTER TABLE users ADD COLUMN notification_preferences TEXT DEFAULT NULL", ()))
+    if "dashboards" not in user_columns:
+        statements.append(("ALTER TABLE users ADD COLUMN dashboards LONGTEXT DEFAULT NULL", ()))
     if "CSS" not in user_columns:
         statements.append(("ALTER TABLE users ADD COLUMN `CSS` LONGTEXT DEFAULT NULL AFTER accent_color", ()))
     if "owner_user_id" not in group_columns:
@@ -1620,6 +1708,7 @@ def _upgrade_identity_access_schema():
         statements.append(("ALTER TABLE messages ADD COLUMN owner_user_id INT DEFAULT NULL", ()))
     if statements:
         execute_many(statements)
+    _upgrade_email_verification_schema()
     setting_statements = [
         (
             "INSERT IGNORE INTO systemsettings (`parameter`, `value`, `description`) VALUES (%s,%s,%s)",
@@ -1644,7 +1733,7 @@ def _upgrade_identity_access_schema():
     )
     execute_many(setting_statements + [
         (
-            "INSERT IGNORE INTO systemsettings (`parameter`, `value`, `description`) VALUES ('allow_user_custom_css','1','Allow users to set their own custom CSS (0/1)')",
+            "INSERT IGNORE INTO systemsettings (`parameter`, `value`, `description`) VALUES ('allow_user_custom_css','0','Allow users to set their own custom CSS (0/1)')",
             (),
         ),
         (
@@ -1655,6 +1744,30 @@ def _upgrade_identity_access_schema():
             (),
         ),
     ])
+
+
+def _upgrade_email_verification_schema():
+    from srv.web.account_email import ensure_schema as ensure_email_schema
+
+    column = query_one("SHOW COLUMNS FROM users WHERE Field='email_verified'")
+    if column and column["Null"] == "NO":
+        return
+    ensure_email_schema()
+    if not column:
+        try:
+            execute("ALTER TABLE users ADD COLUMN email_verified TINYINT UNSIGNED DEFAULT NULL")
+        except pymysql.err.OperationalError as exc:
+            if exc.args[0] != 1060:
+                raise
+    execute("""
+        UPDATE users AS u
+        LEFT JOIN user_email_actions AS a ON a.user_id=u.id AND a.purpose='verify'
+            AND BINARY a.email=BINARY u.email AND a.verified_at IS NOT NULL
+        SET u.email_verified=CASE WHEN a.user_id IS NOT NULL THEN 2
+            WHEN u.self_registered=1 AND TRIM(COALESCE(u.email,''))<>'' THEN 0 ELSE 1 END
+        WHERE u.email_verified IS NULL
+    """)
+    execute("ALTER TABLE users MODIFY COLUMN email_verified TINYINT UNSIGNED NOT NULL DEFAULT 1")
 
 
 def db_datetime_value(value):
@@ -1674,6 +1787,11 @@ def create_user_session_record(user, auth_provider="local", session_type="web", 
     user_id = normalized_user.get("id")
     if user_id in (None, ""):
         raise RuntimeError("A valid user is required to create a session.")
+    email_state = normalized_user if {"email", "email_verified"} <= normalized_user.keys() else (
+        query_one("SELECT email, email_verified FROM users WHERE id=%s", (user_id,)) or {}
+    )
+    if not email_sign_in_allowed(email_state):
+        abort(403, "Verify your email address before signing in.")
     session_id = str(session_id or secrets.token_hex(32)).strip()
     if not session_id:
         raise RuntimeError("Session ID is required.")
@@ -2004,7 +2122,9 @@ def is_receiver_user(user):
 
 def user_permission_tokens(user):
     tokens = normalize_permission_tokens((user or {}).get("userperm"))
-    return {"all"} if "all" in tokens else (tokens if tokens else role_default_user_permissions((user or {}).get("role")))
+    if not tokens:
+        return role_default_user_permissions((user or {}).get("role"))
+    return {"all"} if "all" in tokens else tokens - {NO_ASSIGNED_USER_PERMISSIONS}
 
 
 def admin_permission_tokens(user):
@@ -2032,6 +2152,8 @@ def can_access_page(user, page_key):
         return False
     if token == "dashboard":
         return bool(user)
+    if token == "bells" and not bell_feature_available():
+        return False
     tokens = user_permission_tokens(user)
     return "all" in tokens or token in tokens
 
@@ -2064,8 +2186,34 @@ def can_manage_broadcasts(user):
     return user_has_permission(user, "broadcasts-manage")
 
 
+def can_view_call_recordings(user):
+    return bool(
+        user and (is_admin_user(user) or user_has_permission(user, "call-recordings"))
+        and call_recording_available()
+    )
+
+
+def call_recording_available(data=None):
+    override = feature_override("FEATURE_CALLRECORDING")
+    if override is not None:
+        return override
+    return feature_enabled(settings() if data is None else data, CALL_RECORDING, "FEATURE_CALLRECORDING")
+
+
+def wakeup_feature_available(data=None):
+    override = feature_override("FEATURE_WAKEUPCALL")
+    if override is not None:
+        return override
+    return feature_enabled(settings() if data is None else data, WAKEUP_CALLS, "FEATURE_WAKEUPCALL")
+
+
+def can_schedule_wakeup_calls(user, data=None):
+    return bool(user and (is_admin_user(user) or user_has_permission(user, "wake-up-calls"))
+                and wakeup_feature_available(data))
+
+
 def can_create_bell_schedules(user):
-    if not user:
+    if not user or not bell_feature_available():
         return False
     if is_admin_user(user):
         return True
@@ -2085,10 +2233,9 @@ def default_web_landing_path(user):
         ("/dashboard", can_access_page(user, "dashboard")),
         ("/messages/", can_send_messages(user) or can_manage_messages(user)),
         ("/paging/", can_access_page(user, "paging")),
-        ("/history/", can_access_page(user, "history")),
         ("/bells/", can_access_page(user, "bells")),
         ("/assets/", can_view_assets_page(user)),
-        ("/admin/manage-broadcasts", can_manage_broadcasts(user)),
+        ("/broadcasts/", bool(user)),
         ("/admin/manage-groups", can_manage_groups(user)),
     ]
     for path, allowed in candidates:
@@ -2238,6 +2385,8 @@ def claims_match_requirement(claims_source, configured_value):
 
 
 def normalize_ldap_role_mapping_entry(entry, valid_group_ids=None, valid_message_ids=None, valid_schedule_ids=None):
+    from srv.plugins import normalize_ldap_permission_keys
+
     entry = entry if isinstance(entry, dict) else {}
     role = normalize_identity_mapping_role(entry.get("role") or "receiver")
     group_match = str(entry.get("group_match") or entry.get("group") or "").strip()
@@ -2247,6 +2396,7 @@ def normalize_ldap_role_mapping_entry(entry, valid_group_ids=None, valid_message
         "claim_match": "" if fallback else normalize_claim_match_text(entry.get("claim_match") or entry.get("match_claims") or entry.get("claims") or ""),
         "recipient_groups": normalize_role_mapping_ids(entry.get("recipient_groups") or [], valid_group_ids),
         "role": role,
+        "plugin_permissions": normalize_ldap_permission_keys(entry.get("plugin_permissions")) if role in {"user", "receiver"} else [],
         "userperm": "",
         "restrict_groups": "0",
         "allowed_groups": [],
@@ -2344,6 +2494,11 @@ def identity_access_profile(provider, config, raw_groups, claims_source=None):
             for mapping in mappings
             for group_id in (mapping.get("recipient_groups") or [])]
         )
+        plugin_permissions = sorted({
+            key for mapping in mappings
+            if normalize_identity_mapping_role(mapping.get("role")) in {"user", "receiver"}
+            for key in mapping.get("plugin_permissions", [])
+        }) if normalized_provider == "ldap" and role in {"user", "receiver"} else []
         if role == "user":
             user_mappings = [mapping for mapping in mappings if normalize_identity_mapping_role(mapping.get("role")) == "user"]
 
@@ -2369,6 +2524,7 @@ def identity_access_profile(provider, config, raw_groups, claims_source=None):
                     for mapping in user_mappings
                     for permission in permission_token_set(mapping.get("userperm") or [])]
                 ),
+                "plugin_permissions": plugin_permissions,
                 "restrict_groups": restrict_groups,
                 "allowed_groups": allowed_groups,
                 "restrict_messages": restrict_messages,
@@ -2382,6 +2538,7 @@ def identity_access_profile(provider, config, raw_groups, claims_source=None):
             "role": role,
             "recipient_groups": recipient_groups,
             "userperm": "",
+            "plugin_permissions": plugin_permissions,
             "restrict_groups": "0",
             "allowed_groups": [],
             "restrict_messages": "0",
@@ -2475,8 +2632,9 @@ def sync_identity_recipient_groups(user_id, group_ids):
         affected_group_ids = previous_group_set | target_group_ids
         if member_token and affected_group_ids:
             placeholders = ",".join(["%s"] * len(affected_group_ids))
+            lock_clause = " FOR UPDATE" if IDENTITY_TRANSACTION.get() is not None else ""
             rows = query_all(
-                f"SELECT id, members FROM `groups` WHERE id IN ({placeholders})",
+                f"SELECT id, members FROM `groups` WHERE id IN ({placeholders}){lock_clause}",
                 tuple(sorted(affected_group_ids)),
             )
             for row in rows:
@@ -2496,10 +2654,10 @@ def sync_identity_recipient_groups(user_id, group_ids):
 def identity_user_select_clause():
     return """
         SELECT
-            id, username, email, role, auth_provider, external_id, display_name, ldap_groups, identity_recipient_groups,
+            id, username, email, email_verified, role, auth_provider, external_id, display_name, ldap_groups, identity_recipient_groups,
             accountexpire,
             adminperm, userperm, msgsendperm, restrict_groups, restrict_messages, restrict_bell_schedules,
-            require_password_change, ldap_account_disabled, theme, accent_color, `CSS`
+            require_password_change, ldap_account_disabled, theme, accent_color, ui_font, `CSS`
         FROM users
     """
 
@@ -2576,18 +2734,22 @@ def apply_identity_access_profile_to_user(user_id, provider, username, email, di
     execute(
         """
         UPDATE users
-        SET username=%s, email=%s, display_name=%s, auth_provider=%s, external_id=%s, ldap_groups=%s,
-            role=%s, userperm=%s, restrict_groups=%s, restrict_messages=%s, restrict_bell_schedules=%s,
+        SET email_verified=CASE WHEN BINARY email <=> BINARY %s THEN email_verified
+                WHEN email_verified=0 OR self_registered=1 THEN 0 ELSE 1 END,
+            username=%s, email=%s, display_name=%s, auth_provider=%s, external_id=%s, ldap_groups=%s,
+            ldap_plugin_permissions=%s, role=%s, userperm=%s, restrict_groups=%s, restrict_messages=%s, restrict_bell_schedules=%s,
             require_password_change=%s, ldap_account_disabled=%s
         WHERE id=%s
         """,
         (
+            safe_email,
             username,
             safe_email,
             display_name or None,
             provider,
             external_id or None,
             ldap_groups or None,
+            json.dumps(access_profile.get("plugin_permissions", []), separators=(",", ":")) if provider == "ldap" else None,
             role_value,
             userperm_value if role_value == "user" else "",
             restrict_groups,
@@ -2933,6 +3095,8 @@ def iter_asset_files():
 def asset_reference_names(value):
     names = set()
     for token in str(value or "").split(":"):
+        if decode_silence_token(token):
+            continue
         normalized = asset_filename(token)
         if not normalized:
             continue
@@ -2967,8 +3131,11 @@ def resource_asset_names_for_user(user):
         except Exception:
             message_rows = []
         for row in message_rows:
-            for field_name in ("icon", "image", "audio"):
+            for field_name in ("icon", "audio"):
                 names.update(asset_reference_names((row or {}).get(field_name)))
+            image = str((row or {}).get("image") or "")
+            if image and not any(char in image for char in "/\\:"):
+                names.update(asset_reference_names(image))
     if can_access_page(user, "bells"):
         try:
             bell_rows = query_all("SELECT audio FROM bell_events")
@@ -3146,9 +3313,9 @@ def current_user():
     user = query_one(
         """
         SELECT
-            id, username, email, role, auth_provider, external_id, display_name,
+            id, username, email, email_verified, role, auth_provider, external_id, display_name,
             adminperm, userperm, msgsendperm, accountexpire, restrict_groups, restrict_messages,
-            restrict_bell_schedules, require_password_change, ldap_account_disabled, theme, accent_color, `CSS`
+            restrict_bell_schedules, require_password_change, ldap_account_disabled, ldap_plugin_permissions, theme, accent_color, ui_font, `CSS`
         FROM users
         WHERE id=%s
         LIMIT 1
@@ -3160,7 +3327,7 @@ def current_user():
             revoke_user_session_record(session_id)
         session.clear()
         return None
-    if user_account_is_expired(user):
+    if user_account_is_expired(user) or not email_sign_in_allowed(user):
         if session_id:
             revoke_user_session_record(session_id, user_id)
         session.clear()
@@ -3212,6 +3379,7 @@ def current_user():
             if now_value - last_full_touched >= USER_SESSION_TOUCH_INTERVAL_SECONDS:
                 touch_full_activity(session_id)
                 session["full_activity_touched_at"] = str(now_value)
+    g.ops_ui_font = user.get("ui_font", "roboto")
     return user
 
 
@@ -3226,7 +3394,7 @@ def local_user_record(username):
         SELECT
             id, username, email, password, salt, role, auth_provider, external_id,
             display_name, adminperm, userperm, msgsendperm, accountexpire,
-            loginsleft, restrict_groups, restrict_messages, restrict_bell_schedules, require_password_change,
+            loginsleft, restrict_groups, restrict_messages, restrict_bell_schedules, require_password_change, email_verified,
             theme, accent_color, `CSS`
         FROM users
         WHERE username=%s OR email=%s
@@ -3242,7 +3410,7 @@ def authenticate_local_user(username, password):
         return None
     if not verify_local_password(password, user):
         return None
-    if user_account_is_expired(user):
+    if user_account_is_expired(user) or not email_sign_in_allowed(user):
         return None
     return user
 
@@ -3441,6 +3609,7 @@ def change_ldap_password(dn, current_password, new_password, config):
             for key in ("ldap_server_address", "ldap_server_port", "ldap_base_dn")
         ):
             raise IdentityAccessDenied("Directory settings changed. Sign in again before changing your password.")
+        accounts = query_all("SELECT username, email FROM users WHERE auth_provider='ldap' AND external_id=%s", (dn,))
         with ldap_directory_connection(current_config) as connection:
             connection.search(dn, "(objectClass=*)", BASE, attributes=list(ldap_status_attributes(current_config)) or ["1.1"])
             if not connection.entries or ldap_account_status(current_config, connection.entries[0].entry_raw_attributes)["disabled"]:
@@ -3460,7 +3629,11 @@ def change_ldap_password(dn, current_password, new_password, config):
                     raise IdentityAccessDenied("The directory rejected the password change. Check your current password and the directory's password rules.")
             finally:
                 close_ldap_connection(user_connection)
-        execute("UPDATE users SET require_password_change=0 WHERE auth_provider='ldap' AND external_id=%s", (dn,))
+        execute("UPDATE users SET require_password_change=0, password_changed_at=NOW() WHERE auth_provider='ldap' AND external_id=%s", (dn,))
+    from srv.email_delivery import queue_account_security_email
+
+    for account in accounts:
+        queue_account_security_email(account, "password_changed")
 
 
 def ldap_search_filter(config, username):
@@ -3902,7 +4075,7 @@ def match_sso_user(provider, config, identity_result):
         if user and email_user and user["id"] != email_user["id"]:
             raise IdentityAccessDenied(identity_access_denied_message(config))
         user = user or email_user
-    if not user or user_account_is_expired(user):
+    if not user or user_account_is_expired(user) or not email_sign_in_allowed(user):
         raise IdentityAccessDenied(identity_access_denied_message(config))
     return user
 
@@ -4127,8 +4300,11 @@ def begin_web_login_session(user, auth_provider="local"):
     previous_session_id = str(session.get("web_session_id") or "").strip()
     previous_user_id = session.get("user_id")
     previous_record = active_user_session_record(previous_session_id, previous_user_id) if previous_session_id else None
+    return_path = safe_login_redirect(session.get("login_return_path"))
     now_value = time.time()
     session.clear()
+    if return_path:
+        session["login_return_path"] = return_path
     if was_desktop_client:
         session["desktop_client"] = True
         session.permanent = True
@@ -4154,11 +4330,6 @@ def begin_web_login_session(user, auth_provider="local"):
     ):
         revoke_user_session_record(previous_session_id, previous_user_id)
     remember_accent_cookie(user)
-
-
-def accent_color_key(value):
-    key = str(value or "orange").strip().lower()
-    return key if key in ACCENT_COLORS else "orange"
 
 
 def user_accent_color_key(user):
@@ -4188,8 +4359,39 @@ def remember_accent_cookie(user_or_accent):
         return response
 
 
+def safe_login_redirect(target):
+    if not isinstance(target, str) or len(target) > 2048 or not target.startswith("/") or target.startswith("//"):
+        return ""
+    try:
+        parts = urlsplit(target)
+    except ValueError:
+        return ""
+    path = unquote(parts.path)
+    if (
+        parts.scheme or parts.netloc or not path.startswith("/") or path.startswith("//")
+        or "\\" in path or any(ord(char) < 32 or ord(char) == 127 for char in target + path)
+        or any(segment in {".", ".."} for segment in path.split("/"))
+        or path.lower().split("/", 2)[1] in {"login", "logout"}
+    ):
+        return ""
+    return target
+
+
+def login_page_url(target="", **params):
+    target = safe_login_redirect(target)
+    if target:
+        params["redirect"] = target
+    return "/login" + ("?" + urlencode(params) if params else "")
+
+
+def take_login_redirect():
+    return safe_login_redirect(session.pop("login_return_path", None))
+
+
 def post_login_redirect_target(user, auth_provider="local"):
-    return password_change_redirect_target() if user_requires_password_change(user, auth_provider) else default_web_landing_path(user)
+    if user_requires_password_change(user, auth_provider):
+        return password_change_redirect_target()
+    return take_login_redirect() or default_web_landing_path(user)
 
 
 def should_try_local_fallback(config, ldap_result):
@@ -4210,6 +4412,9 @@ def authenticate_user_credentials(username, password, data=None):
             try:
                 user = sync_ldap_user_record(config, ldap_result)
                 if user and not user_account_is_expired(user):
+                    if not email_sign_in_allowed(user):
+                        return {"ok": False, "provider": "ldap", "reason": "denied",
+                                "error": "Verify your email address before signing in."}
                     return {"ok": True, "user": user, "provider": "ldap"}
             except IdentityAccessDenied as exc:
                 return {"ok": False, "provider": "ldap", "reason": "denied", "error": str(exc)}
@@ -4227,11 +4432,16 @@ def authenticate_user_credentials(username, password, data=None):
 
 def require_user():
     user = current_user()
+    return_path = ""
+    if request.method in {"GET", "HEAD"}:
+        return_path = request.full_path if request.query_string else request.path
     if not user:
-        return redirect("/login")
+        return redirect(login_page_url(return_path))
     if getattr(g, "ops_soft_logout", False) and not soft_access_path(request.path or ""):
-        return redirect("/login?reauth=1")
-    if user_requires_password_change(user) and request.path.rstrip("/") != "/user/settings":
+        return redirect(login_page_url(return_path, reauth=1))
+    if user_requires_password_change(user) and request.path.rstrip("/") not in {
+        "/user/settings", "/account/email/send-verification",
+    }:
         return redirect(password_change_redirect_target())
     return user
 
@@ -4251,6 +4461,30 @@ def require_non_receiver():
 
 def h(value):
     return html.escape("" if value is None else str(value), quote=True)
+
+
+LOW_DATA_COOKIE = "ops_low_data_mode"
+REVEAL_PICKER_PREVIEW = (
+    "const preview = this.querySelector('template.deferred-media'); "
+    "if (preview) { preview.parentElement.replaceChildren(preview.content.cloneNode(true)); return; } "
+)
+
+
+def low_data_mode_enabled():
+    return has_request_context() and request.cookies.get(LOW_DATA_COOKIE) == "1"
+
+
+def media_preview_html(media, label="Click to preview", *, picker=False):
+    if not low_data_mode_enabled():
+        return media
+    template = f'<template class="deferred-media">{media}</template>'
+    if picker:
+        return f'<span class="deferred-media-label">{h(label)}</span>{template}'
+    return (
+        '<button type="button" class="deferred-media-button" '
+        'onclick="const preview = this.nextElementSibling; '
+        f'this.replaceWith(preview.content.cloneNode(true)); preview.remove();">{h(label)}</button>{template}'
+    )
 
 
 def product_context():
@@ -4561,6 +4795,16 @@ def render_system_banners(ctx):
     return '<div id="ops-system-banners" class="system-banners">' + "".join(items) + "</div>"
 
 
+def plugin_sidebar_links(user=None, active=""):
+    from srv.web.plugin_views import sidebar_links
+
+    try:
+        return sidebar_links(user, active)
+    except pymysql.MySQLError:
+        app.logger.exception("Could not load plugin sidebar items")
+        return []
+
+
 def legacy_sidebar_html(ctx, active):
     user = ctx.get("user") or {}
     desktop_settings_button = ""
@@ -4571,6 +4815,8 @@ def legacy_sidebar_html(ctx, active):
         nav_links = [
             f'<a href="/dashboard"{cls}><span class="nav-icon"><i class="fa-solid fa-house"></i></span><span class="nav-label">Dashboard</span></a>'
         ]
+        if guest_receiver_enabled(ctx["settings"]):
+            nav_links.extend(plugin_sidebar_links(active=active))
         if ctx.get("show_online_docs") == "1":
             nav_links.append(
                 '<a href="https://docs.openpagingserver.org"><span class="nav-icon"><i class="fa-solid fa-book"></i></span><span class="nav-label">Online Documentation</span></a>'
@@ -4600,16 +4846,19 @@ def legacy_sidebar_html(ctx, active):
     links = []
     if can_access_page(user, "dashboard"):
         links.append(("/dashboard", "house", "Dashboard", "dashboard"))
+    links.append(("/broadcasts/", "tower-broadcast", "Broadcasts", "broadcasts"))
     if can_access_page(user, "paging"):
         links.append(("/paging/", "bullhorn", "Paging", "paging"))
     if can_send_messages(user) or can_manage_messages(user):
         links.append(("/messages/", "message", "Messages", "messages"))
-    if can_access_page(user, "history"):
-        links.append(("/history/", "clock-rotate-left", "History", "history"))
     if can_access_page(user, "bells"):
         links.append(("/bells/", "bell", "Bells", "bells"))
+    if can_schedule_wakeup_calls(user, ctx["settings"]):
+        links.append(("/wake-up-calls/", "bed", "Wake Up Calls", "wake-up-calls"))
     if can_view_assets_page(user):
         links.append(("/assets/", "folder-open", "Assets", "assets"))
+    if can_view_call_recordings(user):
+        links.append(("/call-recordings/", "phone-volume", "Call Recordings", "call-recordings"))
     nav_links = []
     for href, icon, label, key in links:
         cls = ' class="active"' if active == key else ""
@@ -4618,7 +4867,6 @@ def legacy_sidebar_html(ctx, active):
         )
     if ctx.get("is_admin"):
         admin_links = [
-            ("/admin/manage-broadcasts", "tower-broadcast", "Manage Broadcasts", "broadcasts"),
             ("/admin/manage-users", "users-cog", "Manage Users", "users"),
             ("/admin/manage-endpoints", "shapes", "Manage Endpoints", "endpoints"),
             ("/admin/manage-groups", "user-group", "Manage Groups", "groups"),
@@ -4630,16 +4878,13 @@ def legacy_sidebar_html(ctx, active):
                 f'<a href="{h(href)}" class="{cls}"><span class="nav-icon"><i class="fa-solid fa-{icon}"></i></span><span class="nav-label">{h(label)}</span></a>'
             )
     else:
-        if can_manage_broadcasts(user):
-            cls = "admin-only active" if active == "broadcasts" else "admin-only"
-            nav_links.append(
-                f'<a href="/admin/manage-broadcasts" class="{cls}"><span class="nav-icon"><i class="fa-solid fa-tower-broadcast"></i></span><span class="nav-label">Manage Broadcasts</span></a>'
-            )
         if can_manage_groups(user):
             cls = "admin-only active" if active == "groups" else "admin-only"
             nav_links.append(
                 f'<a href="/admin/manage-groups" class="{cls}"><span class="nav-icon"><i class="fa-solid fa-user-group"></i></span><span class="nav-label">Manage Groups</span></a>'
             )
+    if user and not getattr(g, "ops_soft_logout", False):
+        nav_links.extend(plugin_sidebar_links(user, active))
     if ctx.get("show_online_docs") == "1":
         nav_links.append(
             '<a href="https://docs.openpagingserver.org"><span class="nav-icon"><i class="fa-solid fa-book"></i></span><span class="nav-label">Online Documentation</span></a>'
@@ -4707,6 +4952,7 @@ def resolve_color_scheme_css(css, theme):
 
 
 def legacy_page(title, ctx, active, style, content, extra_script="", extra_after=""):
+    g.offline_product_name = ctx["product_name"]
     favicon_html = '<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">'
     common_sidebar_style = """
 #sidebar a,.logout-btn,.admin-only,.desktop-app-settings-btn{display:flex!important;align-items:center;gap:10px}
@@ -4742,9 +4988,27 @@ def legacy_page(title, ctx, active, style, content, extra_script="", extra_after
 #ops-page-banners .system-banner-identity a:hover{color:#FFF;text-decoration-thickness:2px}
 #ops-page-banners .system-banner-disable-link{flex:0 0 auto;margin-left:auto;white-space:nowrap;align-self:center}
 body.has-system-banners #sidebar{top:var(--ops-banner-offset, 0px)!important;height:calc(100vh - var(--ops-banner-offset, 0px))!important}
-body.has-system-banners #mobile-header{top:var(--ops-banner-offset, 0px)!important}
 body.has-system-banners #content{margin-top:var(--ops-banner-offset, 0px)!important;height:calc(100vh - var(--ops-banner-offset, 0px))!important;min-height:calc(100vh - var(--ops-banner-offset, 0px))!important}
-@media(max-width:767px){.sidebar-account{margin-top:0;order:0}.sidebar-nav{order:1}.mobile-nav-divider{display:block;height:1px;background:#000;margin:0}#ops-page-banners .system-banner{padding:10px 12px}#ops-page-banners .system-banner-text{font-size:0.95em}}
+#sidebar-menu-button{display:none}
+@media(max-width:767px){
+  #sidebar{width:min(280px, calc(100% - 48px));height:100dvh;box-sizing:border-box;
+    padding-bottom:env(safe-area-inset-bottom);visibility:hidden}
+  #sidebar.open{visibility:visible}
+  #sidebar a,#sidebar .logout-btn,#sidebar .desktop-app-settings-btn{min-height:44px;padding:10px 16px}
+  #sidebar .nav-label{overflow-wrap:anywhere}
+  .sidebar-account{margin-top:0;order:0}
+  .sidebar-nav{order:1;overscroll-behavior:contain}
+  .mobile-nav-divider{display:block;height:1px;background:rgba(255,255,255,.22);margin:4px 0}
+  #sidebar-menu-button{position:fixed;z-index:1100;display:grid;place-items:center;width:44px;height:44px;
+    top:calc(var(--ops-banner-offset, 0px) + env(safe-area-inset-top) + 10px);
+    left:calc(env(safe-area-inset-left) + 12px);padding:0;border:0;border-radius:50%;
+    background:var(--ops-accent-hover);color:#fff;box-shadow:0 2px 6px #0003;
+    font-size:1.25rem;cursor:pointer}
+  #sidebar-menu-button:focus-visible{outline:2px solid currentColor;outline-offset:-4px}
+  #content{scroll-padding-top:calc(env(safe-area-inset-top) + 64px)}
+  #ops-page-banners .system-banner{padding:10px 12px}
+  #ops-page-banners .system-banner-text{font-size:0.95em}
+}
 """
     banner_markup = render_system_banners(ctx)
     demo_markup = ""
@@ -4797,11 +5061,19 @@ document.addEventListener('DOMContentLoaded', function() {{
     if theme not in {"system", "light", "dark"}:
         theme = "system"
     accent_key = str(user_preferences.get("accent_color") or "orange").strip().lower()
-    accent, accent_hover, on_accent = ACCENT_COLORS[accent_color_key(accent_key)]
-    custom_css = str(user_preferences.get("CSS") or "") if str(ctx.get("settings", {}).get("allow_user_custom_css", "1")) == "1" else ""
+    g.offline_accent = accent_color_key(accent_key)
+    accent, accent_hover, on_accent = ACCENT_COLORS[g.offline_accent]
+    custom_css = str(user_preferences.get("CSS") or "") if str(ctx.get("settings", {}).get("allow_user_custom_css", "0")) == "1" else ""
     custom_css_json = json.dumps(custom_css).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     page_style = resolve_color_scheme_css(f"{LEGACY_GENERIC_STYLE}\n{style}\n{common_sidebar_style}", theme)
     color_scheme = "light dark" if theme == "system" else theme
+    sender_id = user_preferences.get("id")
+    if sender_id and active in {"dashboard", "broadcasts"}:
+        session.setdefault("broadcast_engagement_csrf", secrets.token_urlsafe(32))
+    response_notices = (
+        f'<div class="ops-response-notices" data-response-notifications="{h(sender_id)}" hidden></div>'
+        if sender_id and can_send_messages(user_preferences) else ""
+    )
     html_doc = f"""<!DOCTYPE html>
 <html lang="en" data-theme="{h(theme)}" style="color-scheme:{h(color_scheme)};--ops-accent:{accent};--ops-accent-hover:{accent_hover};--ops-on-accent:{on_accent}">
 <head>
@@ -4810,16 +5082,22 @@ document.addEventListener('DOMContentLoaded', function() {{
 <title>{h(title)} - {h(ctx["product_name"])}</title>
 {favicon_html}
 <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin />
-<link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet" />
+<link href="/assets/fontawesome/css/all.min.css" rel="stylesheet" />
 <link href="/assets/sidebar-brand.css?theme={h(theme)}" rel="stylesheet" />
+<link rel="stylesheet" href="/bundled-assets/page-navigation.css" />
+<script defer src="/bundled-assets/page-navigation.js"></script>
 {desktop_inject}
+<script src="/assets/broadcast-audio.js"></script>
 <script defer src="/assets/broadcast-sync.js"></script>
+<link rel="stylesheet" href="/assets/broadcast-engagement.css" />
+<script defer src="/assets/broadcast-engagement.js"></script>
 <style>
 {page_style}
 </style>
 <link rel="stylesheet" href="/assets/theme.css?theme={h(theme)}">
 <script>const opsCustomStyle=document.createElement('style');opsCustomStyle.textContent={custom_css_json};document.head.appendChild(opsCustomStyle);</script></head>
 <body class="{'has-system-banners' if banner_markup else ''}" data-page="{h(active)}">
+<div id="ops-navigation-progress" aria-hidden="true"></div>
 {f'<div id="ops-page-banners">{banner_markup}</div>' if banner_markup else ''}
 <script>
 function bannerDismissStorageKey(key) {{
@@ -4879,27 +5157,44 @@ function rememberBannerDismissal(key, banner) {{
   document.documentElement.style.setProperty('--ops-banner-offset', (document.getElementById('ops-page-banners').offsetHeight || 0) + 'px');
 }})();
 </script>
-<div id="mobile-header">
-    <span class="hamburger" onclick="toggleSidebar()"><i class="fa-solid fa-bars"></i></span>
-    {ctx["brand_html"]}
-</div>
-<div id="overlay" onclick="closeSidebar()"></div>
+<button type="button" id="sidebar-menu-button" aria-label="Open navigation"
+        aria-controls="sidebar" aria-expanded="false" onclick="toggleSidebar()">
+    <i class="fa-solid fa-bars" aria-hidden="true"></i>
+</button>
+<div id="overlay" onclick="closeSidebar(true)"></div>
 <div id="sidebar">
     {legacy_sidebar_html(ctx, active)}
 </div>
 <div id="content" onclick="closeSidebarOnContentClick()">
-{content}
+{response_notices}{content}
 </div>
 <script>
 function toggleSidebar() {{
   const sidebar = document.getElementById("sidebar");
-  sidebar.classList.toggle("open");
-  document.getElementById("overlay").classList.toggle("active", sidebar.classList.contains("open"));
+  if (sidebar.classList.contains("open")) {{
+    closeSidebar(true);
+    return;
+  }}
+  sidebar.classList.add("open");
+  document.getElementById("overlay").classList.add("active");
+  document.getElementById("sidebar-menu-button").setAttribute("aria-expanded", "true");
+  sidebar.querySelector("a, button")?.focus();
 }}
-function closeSidebar() {{
+function closeSidebar(restoreFocus = false) {{
   document.getElementById("sidebar").classList.remove("open");
   document.getElementById("overlay").classList.remove("active");
+  const menu = document.getElementById("sidebar-menu-button");
+  menu.setAttribute("aria-expanded", "false");
+  if (restoreFocus) menu.focus();
 }}
+document.addEventListener("keydown", event => {{
+  if (event.key === "Escape" && document.getElementById("sidebar").classList.contains("open")) {{
+    closeSidebar(true);
+  }}
+}});
+matchMedia("(max-width:767px)").addEventListener("change", event => {{
+  if (!event.matches) closeSidebar();
+}});
 function closeSidebarOnContentClick() {{
   if (document.getElementById("sidebar").classList.contains("open")) closeSidebar();
 }}
@@ -4984,20 +5279,20 @@ def sidebar(active="dashboard", is_admin=False, is_receiver=False):
     links = []
     if can_access_page(user, "dashboard"):
         links.append(("/dashboard", "house", "Dashboard", "dashboard"))
+    links.append(("/broadcasts/", "tower-broadcast", "Broadcasts", "broadcasts"))
     if can_access_page(user, "paging"):
         links.append(("/paging/", "bullhorn", "Paging", "paging"))
     if can_send_messages(user) or can_manage_messages(user):
         links.append(("/messages/", "message", "Messages", "messages"))
-    if can_access_page(user, "history"):
-        links.append(("/history/", "clock-rotate-left", "History", "history"))
     if can_access_page(user, "bells"):
         links.append(("/bells/", "bell", "Bells", "bells"))
+    if can_schedule_wakeup_calls(user, data):
+        links.append(("/wake-up-calls/", "bed", "Wake Up Calls", "wake-up-calls"))
     if can_view_assets_page(user):
         links.append(("/assets/", "folder-open", "Assets", "assets"))
     if is_admin:
         links.extend(
             [
-                ("/admin/manage-broadcasts", "tower-broadcast", "Manage Broadcasts", "broadcasts"),
                 ("/admin/manage-users", "users-cog", "Manage Users", "users"),
                 ("/admin/manage-endpoints", "shapes", "Manage Endpoints", "endpoints"),
                 ("/admin/manage-groups", "user-group", "Manage Groups", "groups"),
@@ -5005,8 +5300,6 @@ def sidebar(active="dashboard", is_admin=False, is_receiver=False):
             ]
         )
     else:
-        if can_manage_broadcasts(user):
-            links.append(("/admin/manage-broadcasts", "tower-broadcast", "Manage Broadcasts", "broadcasts"))
         if can_manage_groups(user):
             links.append(("/admin/manage-groups", "user-group", "Manage Groups", "groups"))
     if ctx["show_online_docs"] == "1":
@@ -5035,7 +5328,7 @@ def sidebar(active="dashboard", is_admin=False, is_receiver=False):
 BASE_CSS = """
 *[hidden]{display:none!important}
 .sidebar a.automatic-login-btn[hidden],.sidebar a.logout[hidden],.system-banner-action.automatic-login-btn[hidden]{display:none!important}
-body,html{margin:0;padding:0;font-family:Tahoma,Arial,sans-serif;background:#fff;color:#222;min-height:100%}
+body,html{margin:0;padding:0;font-family:var(--ops-ui-font, Tahoma,Arial,sans-serif);background:#fff;color:#222;min-height:100%}
 a{color:var(--ops-accent);text-decoration:none}a:hover{text-decoration:underline}
 .layout{display:flex;min-height:100vh}.sidebar{width:220px;background:var(--ops-accent);color:white;position:fixed;inset:0 auto 0 0;display:flex;flex-direction:column;box-shadow:2px 0 8px rgba(0,0,0,.2)}
 .sidebar a,.sidebar .brand{color:white;display:flex;align-items:center;gap:10px;padding:12px 20px;border-bottom:1px solid rgba(255,255,255,.14);box-sizing:border-box}.sidebar a.active,.sidebar a:hover{background:var(--ops-accent-hover);text-decoration:none}.sidebar .nav-icon{width:24px;display:inline-flex;justify-content:center;flex:0 0 24px}.sidebar .logout{margin-top:auto;background:#c62828}.sidebar .logout:hover{background:#b71c1c!important}.sidebar-logo{display:block;max-width:170px;max-height:64px;object-fit:contain;margin:auto}
@@ -5049,7 +5342,7 @@ input,select,textarea{box-sizing:border-box;width:100%;padding:10px;border:1px s
 LEGACY_GENERIC_STYLE = """
 *[hidden]{display:none!important}
 #sidebar a.automatic-login-btn[hidden],#sidebar button.automatic-login-btn[hidden],#sidebar .logout-btn[hidden],#sidebar a.logout[hidden],.system-banner-action.automatic-login-btn[hidden]{display:none!important}
-body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:300; background-color:#FFF; height:100%; }
+body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; }
 #sidebar { width:220px; background-color:var(--ops-accent); color:#FFF; height:100vh; position:fixed; top:0; left:0; display:flex; flex-direction:column; box-shadow:2px 0 8px rgba(0,0,0,0.2); transition:transform 0.3s ease; z-index:1200; }
 @media (max-width:767px){ #sidebar{ transform:translateX(-100%); } #sidebar.open{ transform:translateX(0); } }
 #sidebar a,.logout-btn,.logout-btn-mobile,.admin-only,.desktop-app-settings-btn{ color:#FFF; padding:12px 20px; display:flex; align-items:center; gap:10px; border-bottom:1px solid rgba(255,255,255,0.1); text-decoration:none; transition:background 0.3s; font-size:0.9em; text-align:left; box-sizing:border-box; }
@@ -5491,14 +5784,14 @@ def builtin_endpoint_modules():
             "name": endpoints.SOUND_CARD_NAME,
             "description": endpoints.SOUND_CARD_DESCRIPTION,
             "developer": "Open Paging Server",
-            "input_type": "Output",
+            "input_type": "Input+Output",
             "version": endpoints.OPS_VERSION,
             "enabled": True,
             "loaded": True,
             "trusted": True,
             "can_load": True,
             "system_builtin": True,
-            "input_capable": False,
+            "input_capable": True,
             "output_capable": True,
             "web_load_error": sound_card_web_error,
             "has_settings_page": False,
@@ -5565,6 +5858,74 @@ def traceback_view(trace_id):
 
 
 @app.after_request
+def apply_page_cache_headers(response):
+    if response.mimetype != "text/html":
+        if request.endpoint == "static" and response.status_code in {200, 206, 304}:
+            response.headers["Cache-Control"] = "private, max-age=3600"
+        return response
+
+    response.headers["Cache-Control"] = "private, no-store"
+    response.vary.add("Cookie")
+    if (
+        response.status_code != 200
+        or "Content-Disposition" in response.headers
+        or response.is_streamed
+        or response.direct_passthrough
+    ):
+        return response
+
+    document = response.get_data()
+    head = re.search(rb"</head\s*>", document, re.IGNORECASE)
+    if not head:
+        return response
+
+    history_check = b"""<script>
+window.addEventListener("pagehide", (event) => {
+  if (event.persisted) document.documentElement.style.visibility = "hidden";
+});
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) window.location.reload();
+});
+</script>"""
+    response.set_data(document[:head.start()] + history_check + document[head.start():])
+    return response
+
+
+@app.after_request
+def apply_ui_font(response):
+    if response.mimetype != "text/html" or response.is_streamed or response.direct_passthrough:
+        return response
+    html = response.get_data(as_text=True)
+    root = re.search(r"<html\b[^>]*>", html, re.IGNORECASE)
+    if not root:
+        return response
+    if getattr(g, "ops_ui_font", "roboto") == "tahoma":
+        try:
+            policy = query_one("SELECT value FROM systemsettings WHERE parameter=%s", ("allow_user_ui_font",))
+        except pymysql.MySQLError:
+            policy = None
+        if policy and policy["value"] == "1":
+            html = html[:root.end() - 1] + ' data-ops-ui-font="tahoma"' + html[root.end() - 1:]
+    head_assets = '<link rel="stylesheet" href="/bundled-assets/ui-font.css">'
+    product_name = getattr(g, "offline_product_name", None)
+    if product_name:
+        head_assets += OFFLINE_REGISTRATION
+        branding = quote(str(product_name), safe="")
+        response.vary.add("Cookie")
+        accent = getattr(g, "offline_accent", accent_color_key(request.cookies.get(ACCENT_COLOR_COOKIE)))
+        for name, value in ((OFFLINE_PRODUCT_COOKIE, branding), (OFFLINE_ACCENT_COOKIE, accent)):
+            if request.cookies.get(name) != value:
+                response.set_cookie(name, value, max_age=365 * 24 * 60 * 60, secure=request.is_secure, samesite="Lax")
+    head = re.search(r"</head\s*>", html, re.IGNORECASE)
+    if head:
+        html = html[:head.start()] + head_assets + html[head.start():]
+    else:
+        html = html[:root.end()] + head_assets + html[root.end():]
+    response.set_data(html)
+    return response
+
+
+@app.after_request
 def apply_search_index_headers(response):
     if not ALLOW_SEARCH_INDEX and request.path != "/robots.txt":
         response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
@@ -5579,6 +5940,43 @@ def robots_txt():
     return response
 
 
+@app.route("/bundled-assets/offline-worker.js")
+def offline_worker():
+    return Response(
+        OFFLINE_WORKER,
+        mimetype="text/javascript",
+        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
+    )
+
+
+@app.route("/bundled-assets/offline-client.js")
+def offline_client():
+    return Response(OFFLINE_CLIENT, mimetype="text/javascript", headers={"Cache-Control": "no-cache"})
+
+
+@app.route("/bundled-assets/connection-check", methods=["HEAD"])
+def offline_connection_check():
+    return Response(status=204, headers={"Cache-Control": "no-store"})
+
+
+@app.route("/bundled-assets/email-logo/<mode>")
+def broadcast_email_logo(mode):
+    from srv.email_delivery import broadcast_logo_asset
+
+    if mode not in {"light", "dark"}:
+        abort(404)
+    data = settings()
+    if not truthy(data.get("use_logo_in_sidebar", "1")):
+        data = {}
+    source = broadcast_logo_asset(data, mode, asset_path, fetch_external=False)
+    if not source:
+        abort(404)
+    image, mime = source
+    return Response(image, mimetype=mime, headers={
+        "Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff",
+    })
+
+
 @app.route("/assets/<path:filename>")
 def bundled_asset(filename):
     safe_path = (WEB_STATIC_DIR / filename).resolve()
@@ -5587,16 +5985,27 @@ def bundled_asset(filename):
         abort(404)
     if not safe_path.is_file():
         abort(404)
-    if filename.endswith(".css") and session.get("user_id") not in (None, ""):
-        user = current_user() or {}
-        theme = str(user.get("theme") or "system").strip().lower()
-        if theme not in {"system", "light", "dark"}:
-            theme = "system"
-        response = Response(resolve_color_scheme_css(safe_path.read_text(encoding="utf-8"), theme), mimetype="text/css")
-        response.headers["Cache-Control"] = "private, no-store"
-        return response
-    response = send_from_directory(WEB_STATIC_DIR, filename)
-    response.headers["Cache-Control"] = "public, max-age=3600, stale-while-revalidate=86400"
+    if filename.endswith(".css"):
+        css = safe_path.read_text(encoding="utf-8")
+        if "prefers-color-scheme" in css.lower():
+            theme = request.args.get("theme")
+            if theme in {"system", "light", "dark"}:
+                response = Response(resolve_color_scheme_css(css, theme), mimetype="text/css")
+                response.headers["Cache-Control"] = "private, max-age=3600"
+                response.add_etag()
+                return response.make_conditional(request)
+
+            user = current_user() if session.get("user_id") not in (None, "") else None
+            theme = str((user or {}).get("theme") or "system").strip().lower()
+            if theme not in {"system", "light", "dark"}:
+                theme = "system"
+            response = Response(resolve_color_scheme_css(css, theme), mimetype="text/css")
+            response.headers["Cache-Control"] = "private, no-store"
+            response.vary.add("Cookie")
+            return response
+    response = send_from_directory(WEB_STATIC_DIR, filename, max_age=3600)
+    response.cache_control.public = False
+    response.cache_control.private = True
     return response
 
 
@@ -5612,7 +6021,19 @@ def index_root():
 
 @alias("/login", methods=["GET", "POST"])
 def login():
+    if "redirect" in request.args:
+        target = safe_login_redirect(request.args.get("redirect"))
+        if target:
+            session["login_return_path"] = target
     return dispatch_web_page("index")
+
+
+@alias("/register", methods=["GET", "POST"])
+@alias("/register/verify", methods=["GET", "POST"])
+def register():
+    from srv.web.registration import handle_request
+
+    return handle_request(verify=request.path.endswith("/verify"))
 
 
 @alias("/login/basic-captcha.svg")
@@ -5666,7 +6087,9 @@ def login_sso_start():
             finally:
                 OIDC_START_LOCK.release()
         auth = build_saml_auth(config)
-        return redirect(auth.login(return_to=request.url_root.rstrip("/") + "/", force_authn=True))
+        saved_path = session.get("login_return_path")
+        relay_path = NOTIFICATION_SETTINGS_PATH if not desktop_sso_request_id and saved_path == NOTIFICATION_SETTINGS_PATH else "/"
+        return redirect(auth.login(return_to=request.url_root.rstrip("/") + relay_path, force_authn=True))
     except Exception as exc:
         app.logger.exception("Unable to start %s SSO login", provider.upper())
         if provider == "oidc":
@@ -5776,6 +6199,9 @@ def login_saml_callback():
                 raise RuntimeError("The desktop login request expired. Start SSO again from the desktop app.")
             session.pop(DESKTOP_SSO_SESSION_KEY, None)
             return desktop_sso_finish_redirect(desktop_sso_request_id, ok=True)
+        preferences_relay = request.url_root.rstrip("/") + NOTIFICATION_SETTINGS_PATH
+        if not session.get("login_return_path") and request.values.get("RelayState") == preferences_relay:
+            session["login_return_path"] = NOTIFICATION_SETTINGS_PATH
         begin_web_login_session(user, "saml")
         return redirect(post_login_redirect_target(user, "saml"))
     except IdentityAccessDenied as exc:
@@ -5938,11 +6364,29 @@ def desktop_sso_start():
         return jsonify(error="Desktop client header required"), 400
     config = identity_provider_settings()
     provider = configured_identity_provider(config)
-    if provider not in REDIRECT_IDENTITY_PROVIDER_VALUES:
+    payload = request.get_json(silent=True)
+    passkey = isinstance(payload, dict) and payload.get("method") == "passkey"
+    if passkey:
+        from srv.web import passkeys
+
+        if not passkeys.AVAILABLE or not passkeys.local_passkey_login_allowed(config):
+            return jsonify(error="Passkey sign-in is unavailable."), 404
+        try:
+            _rp_id, origin = passkeys.webauthn_site()
+        except (passkeys.PasskeyError, ValueError):
+            return jsonify(error="Passkey sign-in requires HTTPS or localhost."), 400
+        limited = check_rate_limit("desktop-passkey-start", client_ip(), 12, 60)
+        if limited is not None:
+            return limited
+    elif provider not in REDIRECT_IDENTITY_PROVIDER_VALUES:
         return jsonify(error="SSO is not enabled."), 404
-    request_id, request_secret, expires_at = create_desktop_sso_request()
-    browser_url = request.url_root.rstrip("/") + "/desktop/sso/browser/" + request_id
-    return jsonify(
+    request_id, request_secret, expires_at = create_desktop_sso_request(passkey=passkey)
+    if passkey:
+        browser_url = origin + "/desktop/passkeys/browser/" + request_id
+        provider = "passkey"
+    else:
+        browser_url = request.url_root.rstrip("/") + "/desktop/sso/browser/" + request_id
+    response = jsonify(
         ok=True,
         provider=provider,
         request_id=request_id,
@@ -5951,7 +6395,49 @@ def desktop_sso_start():
         expires_in=DESKTOP_SSO_REQUEST_TTL_SECONDS,
         browser_url=browser_url,
         poll_path="/desktop/sso/poll",
+        **({"pairing_code": desktop_passkey_pairing_code(request_id)} if passkey else {}),
     )
+    response.cache_control.no_store = True
+    return response
+
+
+@alias("/desktop/passkeys/browser/<request_id>", methods=["GET", "POST"])
+def desktop_passkey_browser(request_id):
+    from srv.web import passkeys
+    from srv.web.account_email import account_page
+
+    data = settings()
+    if not passkeys.AVAILABLE or not passkeys.local_passkey_login_allowed(data):
+        abort(404)
+    if not desktop_sso_request_pending(request_id, passkey=True):
+        return desktop_sso_finish_redirect(request_id, ok=False, message="Start passkey sign-in again from the desktop app.")
+    try:
+        _rp_id, origin = passkeys.webauthn_site()
+    except (passkeys.PasskeyError, ValueError):
+        abort(400)
+    error = ""
+    if request.method == "POST":
+        if request.headers.get("Origin") != origin:
+            abort(403)
+        limited = check_rate_limit("desktop-passkey-pairing", request_id, 5, DESKTOP_SSO_REQUEST_TTL_SECONDS)
+        if limited is not None:
+            return limited
+        code = request.form.get("pairing_code", "").strip().upper()
+        if code.isascii() and hmac.compare_digest(code, desktop_passkey_pairing_code(request_id)):
+            session[DESKTOP_PASSKEY_SESSION_KEY] = request_id
+            return redirect("/login?desktop_passkey=1", code=303)
+        error = '<p class="error" role="alert">Enter the code shown in the desktop app.</p>'
+    return account_page(data, "Sign in to the desktop app", f"""
+        <p>Enter the code shown in your desktop app to continue with your passkey.</p>
+        {error}
+        <form method="post">
+            <div class="input-field">
+                <input id="desktop-pairing-code" name="pairing_code" maxlength="8" autocomplete="off" placeholder=" " required>
+                <label for="desktop-pairing-code">Code from the desktop app</label>
+            </div>
+            <button type="submit">Continue</button>
+        </form>
+    """)
 
 
 @alias("/desktop/sso/browser/<request_id>")
@@ -5995,24 +6481,34 @@ def desktop_sso_poll():
     if status != "complete":
         return jsonify(status=status or "unknown", error="The desktop login request is not ready."), 409
     user_id = record.get("user_id")
-    user = query_one("SELECT id, username, role, email, accountexpire, loginsleft, auth_provider FROM users WHERE id=%s LIMIT 1", (user_id,))
-    if not user:
+    user = query_one(
+        "SELECT id, username, role, email, email_verified, accountexpire, loginsleft, auth_provider, require_password_change "
+        "FROM users WHERE id=%s LIMIT 1", (user_id,),
+    )
+    if not user or user_account_is_expired(user) or not email_sign_in_allowed(user):
         return jsonify(error="Unauthorized"), 401
     if user_requires_password_change(user, record.get("auth_provider")):
         return jsonify(error="Password change required through the web interface."), 403
-    execute(
-        "UPDATE desktop_sso_requests SET status='consumed', consumed_at=NOW() WHERE request_id=%s AND status='complete'",
-        (request_id,),
-    )
-    auth_provider = str(record.get("auth_provider") or user.get("auth_provider") or "local")
-    session_id = register_login_session(
-        user,
-        auth_provider=auth_provider,
-        session_type="desktop",
-        ip_address=client_ip(),
-        user_agent=desktop_sso_poll_user_agent(),
-    )
-    return desktop_session_json(user, session_id=session_id, extra={"status": "complete"})
+    ensure_identity_access_schema()
+    with identity_transaction():
+        execute(
+            "UPDATE desktop_sso_requests SET status='consumed', consumed_at=NOW() "
+            "WHERE request_id=%s AND status='complete' AND expires_at > %s",
+            (request_id, db_datetime_value(datetime.now())),
+        )
+        if query_one("SELECT ROW_COUNT() AS updated")["updated"] != 1:
+            return jsonify(status="consumed", error="This desktop login request is no longer available."), 410
+        auth_provider = str(record.get("auth_provider") or user.get("auth_provider") or "local")
+        session_id = register_login_session(
+            user,
+            auth_provider=auth_provider,
+            session_type="desktop",
+            ip_address=client_ip(),
+            user_agent=desktop_sso_poll_user_agent(),
+        )
+    response = desktop_session_json(user, session_id=session_id, extra={"status": "complete"})
+    response.cache_control.no_store = True
+    return response
 
 
 @alias(DESKTOP_SSO_COMPLETE_ROUTE)
@@ -6076,10 +6572,10 @@ def desktop_sso_complete():
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>{h(title)} - {h(product_name)}</title>
     {favicon_html}
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet"/>
+    <link href="/assets/fontawesome/css/all.min.css" rel="stylesheet"/>
     <style>
       *, *::before, *::after {{ box-sizing: border-box; }}
-      body, html {{ margin: 0; padding: 0; font-family: "Tahoma", sans-serif; height: 100%; width: 100%; position: fixed; display: flex; align-items: center; justify-content: center; background: #e3f2fd; overflow-x: hidden; }}
+      body, html {{ margin: 0; padding: 0; font-family: var(--ops-ui-font, "Tahoma", sans-serif); height: 100%; width: 100%; position: fixed; display: flex; align-items: center; justify-content: center; background: #e3f2fd; overflow-x: hidden; }}
       @keyframes fadeInPage {{ from {{ opacity: 0; }} to {{ opacity: 1; }} }}
       .background-slideshow {{ position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 0; }}
       @media (max-width: 768px) {{ .background-slideshow {{ display: none; }} }}
@@ -6445,6 +6941,13 @@ def desktop_broadcast_audio(broadcast_id):
     audio_name = first_audio_name(broadcast)
     if not audio_name:
         abort(404)
+    from srv.plugin_audio import is_reference, resolve_clip
+
+    if is_reference(audio_name):
+        clip = resolve_clip(audio_name)
+        if not clip:
+            abort(404)
+        return send_file(clip, mimetype="audio/mpeg", conditional=True, max_age=0)
     return send_file(asset_path(audio_name), as_attachment=False, conditional=True)
 
 
@@ -6464,9 +6967,94 @@ def desktop_broadcast_icon(broadcast_id):
     return send_file(asset_path(icon_name), as_attachment=False, conditional=True)
 
 
+@alias("/desktop/broadcasts/<broadcast_id>/<media>")
+def desktop_broadcast_visual(broadcast_id, media):
+    if media not in {"image", "font"}:
+        abort(404)
+    user = require_desktop_client()
+    if not isinstance(user, dict):
+        return user
+    broadcast = fetch_active_broadcast(broadcast_id)
+    if not broadcast:
+        abort(404)
+    excluded = broadcast.get("exclude_targets") or []
+    if isinstance(excluded, str):
+        excluded = excluded.replace(",", " ").split()
+    user_id = user.get("id")
+    recipient = GUEST_MEMBER_TOKEN if user_id == GUEST_MEMBER_TOKEN else f"user/{user_id}"
+    if recipient in excluded or not user_in_broadcast(user_id, broadcast):
+        abort(403)
+    if media == "image":
+        result = read_message_image(str(broadcast.get("image") or "").strip(), asset_path)
+        if result is None:
+            abort(404)
+        data, mime = result
+    else:
+        from srv.web.font_support import sanitize_stored_font, system_fonts
+
+        record = system_fonts().get(str(broadcast.get("font") or "").strip())
+        if not record:
+            abort(404)
+        try:
+            data = sanitize_stored_font(record["path"], record["id"])
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+            abort(404)
+        mime = "font/otf" if data.startswith(b"OTTO") else "font/ttf"
+    return Response(data, mimetype=mime, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
 @alias("/dashboard")
 def dashboard():
     return dispatch_web_page("dashboard")
+
+
+@alias("/dashboard/layout", methods=["GET", "PUT"])
+def dashboard_layout():
+    user = current_user()
+    if not user:
+        return jsonify(error="Sign in to sync your dashboard."), 401
+    if not can_access_page(user, "dashboard"):
+        abort(403)
+    if request.method == "PUT":
+        token = request.headers.get("X-OPS-CSRF", "")
+        expected = session.get("dashboard_layout_csrf", "")
+        if not expected or not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+            abort(403)
+        request.max_content_length = 48 * 1024
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or not isinstance(payload.get("layout"), list):
+            return jsonify(error="Invalid dashboard layout."), 400
+        layout = payload["layout"]
+        if any(not isinstance(widget, dict) or not isinstance(widget.get("type"), str) for widget in layout):
+            return jsonify(error="Invalid dashboard widget."), 400
+        try:
+            stored = json.dumps(layout, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+        except (ValueError, RecursionError):
+            return jsonify(error="Invalid dashboard layout."), 400
+        sql = "UPDATE users SET dashboards=%s WHERE id=%s"
+        if payload.get("seed") is True:
+            sql += " AND dashboards IS NULL"
+        execute(sql, (stored, user["id"]))
+    row = query_one("SELECT dashboards FROM users WHERE id=%s", (user["id"],))
+    layout = json.loads(row["dashboards"]) if row and row["dashboards"] is not None else None
+    response = jsonify(layout=layout)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@alias("/dashboard/server-time")
+def dashboard_server_time():
+    user = require_user()
+    if not isinstance(user, dict):
+        return user
+    now = datetime.now().astimezone()
+    response = jsonify(
+        timestamp=now.timestamp() * 1000,
+        offset=now.utcoffset().total_seconds(),
+        date=locale_date_text(now),
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 def dashboard_authorized_user_id():
@@ -6476,6 +7064,55 @@ def dashboard_authorized_user_id():
     if desktop_guest_session_active() and guest_receiver_enabled():
         return GUEST_MEMBER_TOKEN, {"id": GUEST_MEMBER_TOKEN, "username": "Guest", "role": "guest"}
     return None, None
+
+
+@alias("/message-fonts/<font_id>")
+def message_font_file(font_id):
+    from io import BytesIO
+    from srv.web.font_support import font_record_by_id, sanitize_stored_font, system_fonts
+
+    preview = request.args.get("preview") == "1"
+    limit = max(1, int_env("MESSAGE_FONT_RATE_LIMIT_PER_MINUTE", 30))
+    if preview:
+        user = require_user()
+        if not isinstance(user, dict):
+            return user
+        if not (can_create_messages(user) or can_edit_messages(user) or can_send_messages(user)):
+            abort(403)
+        catalog_size = len({record["id"] for record in system_fonts().values()})
+        response = check_rate_limit("message-font-preview-user-minute", str(user["id"]), max(limit, 2 * catalog_size), 60)
+    else:
+        response = check_rate_limit("message-font-ip-minute", client_ip(), limit, 60)
+        user = current_user() if response is None else None
+    if response is not None:
+        return response
+    font_record = font_record_by_id(font_id)
+    if not font_record:
+        abort(404)
+    authorized = preview or is_admin_user(user)
+    if not authorized:
+        user_id, _dashboard_user = dashboard_authorized_user_id()
+        if user_id is None and guest_receiver_enabled():
+            user_id = GUEST_MEMBER_TOKEN
+        if user_id is not None:
+            matching_font_names = {name for name, item in system_fonts().items() if item.get("id") == font_id}
+            authorized = any(
+                str(record.get("font") or "").strip() in matching_font_names
+                and user_in_broadcast(user_id, record)
+                for record in list_active_broadcasts(limit=500)
+            )
+    if not authorized:
+        abort(403)
+    try:
+        data = sanitize_stored_font(font_record["path"], font_id)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+        abort(404)
+    mimetype = "font/otf" if data.startswith(b"OTTO") else "font/ttf"
+    response = send_file(BytesIO(data), mimetype=mimetype, conditional=True)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Vary"] = "Cookie"
+    return response
 
 
 @alias("/dashboard/ws-session", methods=["GET"])
@@ -6513,6 +7150,23 @@ def dashboard_broadcast_icon():
     return send_file(asset_path(icon_name), as_attachment=False, conditional=True)
 
 
+@alias("/dashboard/broadcast-image")
+def dashboard_broadcast_image():
+    user_id, _user = dashboard_authorized_user_id()
+    if user_id is None:
+        abort(403)
+    broadcast = fetch_active_broadcast(request.args.get("bid") or "")
+    if not broadcast:
+        abort(404)
+    if not user_in_broadcast(user_id, broadcast):
+        abort(403)
+    image = read_message_image(str(broadcast.get("image") or "").strip(), asset_path)
+    if image is None:
+        abort(404)
+    data, mime = image
+    return Response(data, mimetype=mime, headers={"Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff"})
+
+
 @alias("/dashboard/broadcast-audio")
 def dashboard_broadcast_audio():
     user_id, _user = dashboard_authorized_user_id()
@@ -6531,6 +7185,13 @@ def dashboard_broadcast_audio():
     audio_name = first_audio_name(broadcast)
     if not audio_name:
         abort(404)
+    from srv.plugin_audio import is_reference, resolve_clip
+
+    if is_reference(audio_name):
+        clip = resolve_clip(audio_name)
+        if not clip:
+            abort(404)
+        return send_file(clip, mimetype="audio/mpeg", conditional=True, max_age=0)
     return send_file(asset_path(audio_name), as_attachment=False, conditional=True)
 
 
@@ -6632,7 +7293,17 @@ def create_broadcast(message_id, groups, sender, overrides=None):
 
 @alias("/messages/send", methods=["GET", "POST"])
 def messages_send():
+    if "review" in request.form or ("review" in request.args and "msgid" not in request.args):
+        return dispatch_web_page("messages/review")
     return dispatch_web_page("messages/send")
+
+
+@alias("/messages/send-review", methods=["GET", "POST"])
+def messages_send_review():
+    if request.method == "GET":
+        query = urlencode(list(request.args.items(multi=True)))
+        return redirect("/messages/send" + (f"?{query}" if query else ""))
+    return dispatch_web_page("messages/review")
 
 
 @alias("/messages/send-status", methods=["GET"])
@@ -6752,7 +7423,50 @@ def manage_groups():
 
 @alias("/admin/manage-broadcasts", methods=["GET", "POST"])
 def manage_broadcasts():
-    return dispatch_web_page("admin/manage-broadcasts")
+    if request.method == "GET":
+        return redirect("/broadcasts/?tab=manage" + ("&fragment=1" if request.args.get("fragment") == "1" else ""))
+    return dispatch_web_page("broadcasts/index")
+
+
+@alias("/broadcasts", methods=["GET", "POST"])
+@app.route("/broadcasts/", methods=["GET", "POST"])
+def broadcasts_page():
+    return dispatch_web_page("broadcasts/index")
+
+
+@alias("/broadcasts/<bid>/engagement", methods=["GET", "POST"])
+def received_broadcast_engagement(bid):
+    from srv.web.pages.broadcast_engagement import recipient
+    return recipient(bid)
+
+
+@alias("/desktop/broadcasts/<bid>/engagement", methods=["GET", "POST"])
+def desktop_broadcast_engagement(bid):
+    from srv.web.pages.broadcast_engagement import recipient
+    return recipient(bid, desktop=True)
+
+
+@alias("/broadcasts/<bid>/collected-data")
+def collected_broadcast_data(bid):
+    from srv.web.pages.broadcast_engagement import collected
+    return collected(bid)
+
+
+@alias("/broadcasts/response-notifications")
+def broadcast_response_notifications():
+    from srv.web.pages.broadcast_engagement import notifications
+    return notifications()
+
+
+@alias("/broadcasts/message-history")
+def broadcast_message_history():
+    query = urlencode(list(request.args.items(multi=True)))
+    return redirect("/broadcasts/history" + (f"?{query}" if query else ""))
+
+
+@alias("/broadcasts/history")
+def broadcast_history():
+    return dispatch_web_page("broadcasts/message-history")
 
 
 @alias("/admin/manage-users", methods=["GET", "POST"])
@@ -6792,7 +7506,7 @@ def ldap_expired_password_page():
                 error = "The directory could not update your password."
             else:
                 session.pop("ldap_password_pending", None)
-                return redirect("/login")
+                return redirect(login_page_url(session.get("login_return_path")))
 
     form = f"""
         <form method="post">
@@ -6820,6 +7534,13 @@ def ldap_expired_password_page():
 @alias("/user/settings", methods=["GET", "POST"])
 def user_settings():
     return dispatch_web_page("user/settings")
+
+
+@alias("/user/settings/passkeys", methods=["POST"])
+def user_passkeys():
+    from srv.web.passkeys import enrollment_request
+
+    return enrollment_request()
 
 
 def endpoint_ipc(command):
@@ -6916,12 +7637,38 @@ def endpoint_module_settings_configure():
     return dispatch_web_page("admin/endpoint-module-settings-configure")
 
 
-SETTINGS_TABS = "<div class='tabs'><a href='/admin/settings/general'>General</a><a href='/admin/settings/login'>Login</a><a href='/admin/settings/identity'>Identity</a><a href='/admin/settings/sip'>SIP</a><a href='/admin/settings/branding'>Branding</a><a href='/admin/settings/advanced'>Advanced</a><a href='/admin/settings/about'>About</a></div>"
+SETTINGS_TABS = "<div class='tabs'><a href='/admin/settings/general'>General</a><a href='/admin/settings/login'>Login</a><a href='/admin/settings/identity'>Identity</a><a href='/admin/settings/sip'>SIP</a><a href='/admin/settings/branding'>Branding</a><a href='/admin/settings/fonts'>Fonts</a><a href='/admin/settings/advanced'>Advanced</a><a href='/admin/settings/about'>About</a></div>"
 
 
 @alias("/admin/settings/general", methods=["GET", "POST"])
 def settings_general():
     return dispatch_web_page("admin/settings/general")
+
+
+@alias("/admin/settings/features", methods=["GET", "POST"])
+def admin_settings_features():
+    return dispatch_web_page("admin/settings/features")
+
+
+@alias("/admin/plugins/<plugin_id>/<slug>", endpoint="admin_plugin_page", methods=["GET", "POST"])
+@alias("/plugins/<plugin_id>/<slug>", endpoint="plugin_page", methods=["GET", "POST"])
+def admin_plugin_page(plugin_id, slug):
+    from srv.web.plugin_views import handle_plugin_page
+
+    return handle_plugin_page(plugin_id, slug)
+
+
+@alias("/wake-up-calls/", methods=["GET", "POST"])
+def wakeup_calls():
+    return dispatch_web_page("wake-up-calls")
+
+
+@alias("/call-recordings/")
+@alias("/call-recordings/<recording_id>.wav")
+def call_recordings(recording_id=None):
+    from srv.web.pages.call_recordings import handle_request
+
+    return handle_request(recording_id)
 
 
 @alias("/admin/settings/polices", methods=["GET", "POST"])
@@ -6969,6 +7716,32 @@ def settings_login():
     return dispatch_web_page("admin/settings/login")
 
 
+@alias("/admin/settings/email", methods=["GET", "POST"])
+def settings_email():
+    return dispatch_web_page("admin/settings/email")
+
+
+@alias("/account/email/send-verification", methods=["POST"])
+def account_email_send_verification():
+    from srv.web.account_email import send_verification
+
+    return send_verification()
+
+
+@alias("/account/email/required")
+def account_email_required():
+    from srv.web.account_email import verification_required
+
+    return verification_required()
+
+
+@alias("/account/email/<purpose>", methods=["GET", "POST"])
+def account_email_action(purpose):
+    from srv.web.account_email import account_email
+
+    return account_email(purpose)
+
+
 @alias("/admin/settings/branding", methods=["GET", "POST"])
 def settings_branding():
     return dispatch_web_page("admin/settings/branding")
@@ -7012,6 +7785,11 @@ def settings_certificates():
             app.logger.exception("Unhandled certificate settings request failure")
             return jsonify(status="error", message=str(exc) or "The certificate request failed."), 500
         raise
+
+
+@alias("/admin/settings/fonts", methods=["GET", "POST"])
+def settings_fonts():
+    return dispatch_web_page("admin/settings/fonts")
 
 
 def read_version():

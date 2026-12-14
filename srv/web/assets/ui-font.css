@@ -1,0 +1,31 @@
+@font-face {
+    font-family: Roboto;
+    src: url("roboto/Roboto.ttf") format("truetype");
+    font-style: normal;
+    font-weight: 100 900;
+    font-display: swap;
+}
+
+@font-face {
+    font-family: Roboto;
+    src: url("roboto/Roboto-Italic.ttf") format("truetype");
+    font-style: italic;
+    font-weight: 100 900;
+    font-display: swap;
+}
+
+:root {
+    --ops-ui-font: Roboto, Arial, sans-serif;
+}
+
+:root[data-ops-ui-font="tahoma"] {
+    --ops-ui-font: Tahoma, Arial, sans-serif;
+}
+
+:where(body) {
+    font-family: var(--ops-ui-font);
+}
+
+:where(button, input, select, textarea) {
+    font-family: inherit;
+}

@@ -52,6 +52,18 @@ def generate_tone(frequency, duration):
             phase += step
         yield bytes(payload)
 
+
+def generate_supervision_beeps(frequency, *, disconnect=False):
+    samples = 640 if disconnect else 224
+    burst = bytes(
+        linear2ulaw(int(6000 * math.sin(math.tau * frequency * i / 8000)))
+        for i in range(samples)
+    )
+    audio = burst + b"\xff" * 1000 + burst if disconnect else burst
+    for offset in range(0, len(audio), 160):
+        yield audio[offset:offset + 160].ljust(160, b"\xff")
+
+
 def generate_wav(filepath):
     script_dir = os.path.dirname(os.path.abspath(__file__))
     full_path = os.path.normpath(os.path.join(script_dir, filepath) if not os.path.isabs(filepath) else filepath)
@@ -117,6 +129,7 @@ class EchoRTPSession:
         self.ssrc = 0x12345678
         self.dtmf_event_flag = False
         self.last_dtmf_time = 0.0
+        self.answer_beeps = ()
 
     def start(self):
         import threading
@@ -208,7 +221,7 @@ class EchoRTPSession:
         return False
 
     def _play_intro(self):
-        gen = generate_wav("./audio/echotest.wav")
+        gen = chain_generators(self.answer_beeps, generate_wav("./audio/echotest.wav"))
         next_time = time.time()
         for chunk in gen:
             if self.stopped:

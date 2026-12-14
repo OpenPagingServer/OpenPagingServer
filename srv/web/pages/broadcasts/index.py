@@ -8,13 +8,32 @@ from active_broadcast_store import (
     mark_active_broadcast_delivery,
     request_active_broadcast_stop,
 )
+from urllib.parse import quote
+
 from group_features import fetch_group_rows, record_is_bell, record_is_immediate, record_is_livepage, selected_group_ids
 from srv.web.app import *
+from srv.web.pages.dashboard import (
+    DASHBOARD_STYLE, MARKDOWN_STYLESHEET, broadcast_cards,
+    broadcast_cards_response, broadcast_cards_script,
+)
 
 
 BROADCASTS_STYLE = r"""
 .header-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap;}
+.broadcast-management-actions{justify-content:flex-end;}
 .page-header h1{margin:0;font-weight:400;color:#202124;}
+.broadcast-tabs{display:flex;gap:4px;overflow-x:auto;border-bottom:1px solid #8885;margin-bottom:18px;}
+.broadcast-tabs a{flex:0 0 auto;padding:10px 14px;border-bottom:2px solid transparent;color:inherit;text-decoration:none;white-space:nowrap;}
+.broadcast-tabs a:hover{background:#8881;}
+.broadcast-tabs a[aria-current=page]{border-bottom-color:var(--ops-accent);font-weight:600;}
+#content:has(.broadcast-received-empty){display:flex;flex-direction:column;}
+.broadcast-received:has(.broadcast-received-empty){flex:1;display:flex;flex-direction:column;}
+.broadcast-received #dash-messages:has(.broadcast-received-empty){flex:1;display:grid;place-items:center;text-align:center;padding:24px 16px;}
+.broadcast-received-empty{color:#202124;}
+.broadcast-received-empty i{font-size:clamp(3.5rem,9vw,5rem);}
+.broadcast-received-empty h1{margin:12px 0 0;}
+.broadcast-management-hint{margin:0 0 12px;text-align:left;}
+@media(prefers-color-scheme:dark){.broadcast-received-empty{color:#FFF;}}
 .dropdown{position:relative;display:inline-block;}
 .dropbtn{background:none;border:none;font-size:1.2em;cursor:pointer;color:#777;padding:5px 10px;}
 .dropbtn:hover,.dropbtn:focus{background:transparent;color:#555;}
@@ -24,6 +43,7 @@ BROADCASTS_STYLE = r"""
 .menu-action:hover{background:#F1F3F4;}
 .broadcast-table{border:1px solid #E0E0E0;border-radius:12px;background:#FFF;overflow:hidden;}
 .broadcast-head,.broadcast-row{display:grid;grid-template-columns:minmax(240px,1.8fr) minmax(90px,.55fr) minmax(160px,1fr) minmax(110px,.75fr) minmax(145px,.85fr) auto;gap:12px;align-items:start;padding:10px 14px;}
+.broadcast-table.sent :is(.broadcast-head,.broadcast-row){grid-template-columns:minmax(220px,1.8fr) minmax(80px,.55fr) minmax(140px,1fr) minmax(135px,.85fr) auto;}
 .broadcast-head{background:#F8F9FA;color:#5F6368;font-size:0.78em;font-weight:600;letter-spacing:.03em;text-transform:uppercase;}
 .broadcast-row{border-top:1px solid #ECEFF1;}
 .broadcast-row.emergency{box-shadow:inset 4px 0 0 #C62828;}
@@ -43,7 +63,7 @@ BROADCASTS_STYLE = r"""
 .empty-state strong{display:block;margin-bottom:6px;color:#202124;font-weight:500;}
 @media(max-width:1100px){
   .broadcast-head{display:none;}
-  .broadcast-row{grid-template-columns:1fr;gap:10px;}
+  .broadcast-row,.broadcast-table.sent .broadcast-row{grid-template-columns:1fr;gap:10px;}
   .broadcast-cell[data-label]::before,.broadcast-actions[data-label]::before{
     content:attr(data-label);
     display:block;
@@ -179,7 +199,7 @@ def kind_label(record):
         return "Bell"
     type_value = str((record or {}).get("type") or "").strip()
     mapping = {
-        "Page": "Message Page",
+        "Page": "Page",
         "AudioMessage": "Audio Message",
         "TextMessage": "Visual Message",
         "Text+AudioMessage": "Audio + Visual Message",
@@ -216,14 +236,14 @@ def sender_label(record):
 
 def groups_label(record, group_rows):
     if str((record or {}).get("groups") or "").strip() == "0":
-        return ", ".join(row.get("name") or row.get("id") or "" for row in group_rows if row.get("name") or row.get("id")) or "All groups"
+        return ", ".join(row.get("name") or row.get("id") or "" for row in group_rows if row.get("name") or row.get("id")) or "All recipients"
     wanted = [part.strip() for part in str((record or {}).get("groups") or "").split(".") if part.strip()]
     by_id = {str(row.get("id") or ""): row for row in group_rows}
     labels = []
     for group_id in wanted:
         row = by_id.get(group_id)
         labels.append((row or {}).get("name") or group_id)
-    return ", ".join(labels) if labels else "No groups"
+    return ", ".join(labels) if labels else "No recipients"
 
 
 def can_stop_record(record):
@@ -270,37 +290,53 @@ def expirable_visible_broadcast_ids():
     return related
 
 
-def record_visible_to_user(user, record, cursor):
-    if not is_visible_record(record):
-        return False
-    allowed_groups = accessible_group_ids_for_user(user)
+def broadcast_matches_scope(record, cursor, allowed_groups, allowed_templates):
     if allowed_groups is not None:
-        record_group_ids = {str(group_id or "").strip() for group_id in selected_group_ids((record or {}).get("groups"), cursor=cursor) if str(group_id or "").strip()}
-        if not (record_group_ids & allowed_groups):
+        group_ids = selected_group_ids(record.get("groups"), cursor=cursor)
+        if not any(str(group_id).strip() in allowed_groups for group_id in group_ids):
             return False
-    template_id = str((record or {}).get("template_id") or "").strip()
-    if template_id and not user_can_access_message(user, template_id):
-        return False
-    return True
+    template_id = str(record.get("template_id") or "").strip()
+    return not template_id or allowed_templates is None or template_id in allowed_templates
 
 
 def visible_records_for_user(user, cursor):
     snapshots, _by_parent = snapshots_with_children()
-    visible = [record for record in snapshots if record_visible_to_user(user, record, cursor)]
+    allowed_groups = accessible_group_ids_for_user(user)
+    allowed_templates = accessible_message_ids_for_user(user)
+    visible = [
+        record for record in snapshots
+        if is_visible_record(record) and broadcast_matches_scope(record, cursor, allowed_groups, allowed_templates)
+    ]
     visible.sort(key=lambda item: parse_record_datetime(item.get("issued")) or datetime.min, reverse=True)
     visible.sort(key=broadcast_sort_rank)
     return visible
 
 
-def render_broadcast_list(user):
+def sent_broadcast_records(user):
+    ensure_message_vendor_schema()
+    owned = query_all(
+        "SELECT * FROM broadcasts WHERE sender_user_id=%s ORDER BY issued DESC LIMIT 500",
+        (user["id"],),
+    )
+    active = {str(record["id"]): record for record in list_active_broadcasts(limit=1000)
+              if str(record.get("sender_user_id") or "") == str(user["id"])}
+    return [dict(active.get(str(record["id"]), record), sender_can_expire=str(record["id"]) in active)
+            for record in owned]
+
+
+def render_broadcast_list(user, *, sent=False):
     conn = db()
     try:
         with conn.cursor() as cur:
             group_rows = fetch_group_rows(cur)
-            visible = visible_records_for_user(user, cur)
+            visible = sent_broadcast_records(user) if sent else visible_records_for_user(user, cur)
     finally:
         conn.close()
     group_rows = filter_group_rows_for_user(user, group_rows)
+    sender_head = "" if sent else "<div>Sender</div>"
+    table_class = "broadcast-table sent" if sent else "broadcast-table"
+    allow_stop = not sent or settings().get("allow_senders_stop_broadcasts") == "1"
+    empty_label = "No sent broadcasts." if sent else "No active broadcasts."
     manual_expirable_count = sum(1 for record in visible if can_expire_record(record))
     has_non_manual_visible = any(not can_expire_record(record) for record in visible)
     table_meta = (
@@ -308,39 +344,39 @@ def render_broadcast_list(user):
         f'data-expire-all-has-non-manual="{"1" if has_non_manual_visible else "0"}"'
     )
     if not visible:
-        return f"""<div class="broadcast-table" {table_meta}>
+        return f"""<div class="{table_class}" {table_meta}>
 <div class="broadcast-head">
     <div>Broadcast</div>
     <div>Type</div>
-    <div>Groups</div>
-    <div>Sender</div>
+    <div>Recipients</div>
+    {sender_head}
     <div>Started</div>
     <div>Actions</div>
 </div>
 <div class="empty-state">
-    <strong>No active broadcasts.</strong>
+    <strong>{empty_label}</strong>
 </div></div>"""
     rows = [
-        f"""<div class="broadcast-table" {table_meta}>
+        f"""<div class="{table_class}" {table_meta}>
 <div class="broadcast-head">
     <div>Broadcast</div>
     <div>Type</div>
-    <div>Groups</div>
-    <div>Sender</div>
+    <div>Recipients</div>
+    {sender_head}
     <div>Started</div>
     <div>Actions</div>
 </div>"""
     ]
     for record in visible:
         title = title_label(record)
-        can_expire = can_expire_record(record)
+        can_expire = record["sender_can_expire"] if sent else can_expire_record(record)
         row_classes = ["broadcast-row"]
         if record_is_livepage(record):
             row_classes.append("live")
         if str(record.get("priority") or "").strip().lower() == "emergency":
             row_classes.append("emergency")
         action_buttons = []
-        if can_stop_record(record):
+        if allow_stop and (not sent or record["sender_can_expire"]) and can_stop_record(record):
             action_buttons.append(
                 f'<button type="button" class="btn-danger" onclick="performBroadcastAction(\'stop\', \'{h(record.get("id"))}\')"><i class="fa-solid fa-stop"></i> Stop</button>'
             )
@@ -348,9 +384,18 @@ def render_broadcast_list(user):
             action_buttons.append(
                 f'<button type="button" class="btn-secondary" onclick="performBroadcastAction(\'expire\', \'{h(record.get("id"))}\')"><i class="fa-solid fa-clock-rotate-left"></i> Expire</button>'
             )
+        report_url = "/broadcasts/" + quote(str(record["id"]), safe="") + "/collected-data"
+        action_buttons.append(
+            f'<a class="ops-engage-button" href="{h(report_url)}"><i class="fa-solid fa-chart-pie" aria-hidden="true"></i> Collected data</a>'
+        )
+        sender_cell = "" if sent else f'<div class="broadcast-cell" data-label="Sender">{h(sender_label(record))}</div>'
         short_message = str(record.get("shortmessage") or "").strip()
         subtitle_parts = []
         state_text = delivery_state_label(record)
+        if sent and not record["sender_can_expire"]:
+            state_text = {"failed": "Failed", "cancelled": "Cancelled", "stopped": "Stopped"}.get(
+                str(record.get("delivery") or "").lower(), "Expired"
+            )
         priority_text = priority_badge(record)
         if state_text and not record_is_livepage(record):
             subtitle_parts.append(state_text)
@@ -366,8 +411,8 @@ def render_broadcast_list(user):
         {f'<div class="broadcast-subtitle">{h(subtitle)}</div>' if subtitle else ''}
     </div>
     <div class="broadcast-cell muted" data-label="Type">{h(kind_label(record))}</div>
-    <div class="broadcast-cell" data-label="Groups">{h(groups_label(record, group_rows))}</div>
-    <div class="broadcast-cell" data-label="Sender">{h(sender_label(record))}</div>
+    <div class="broadcast-cell" data-label="Recipients">{h(groups_label(record, group_rows))}</div>
+    {sender_cell}
     <div class="broadcast-cell muted" data-label="Started">{h(record.get("issued") or "")}</div>
     <div class="broadcast-actions" data-label="Actions">
         {''.join(action_buttons)}
@@ -396,27 +441,66 @@ def update_history_delivery(broadcast_ids, status):
         execute("UPDATE broadcasts SET delivery=%s WHERE id=%s", (status, broadcast_id))
 
 
+def broadcasts_header(active, can_manage, can_send=False):
+    tabs = [("received", "/broadcasts/", "Received broadcasts")]
+    if can_send:
+        tabs.append(("sent", "/broadcasts/?tab=sent", "Sent Broadcasts"))
+    if can_manage:
+        tabs.extend([
+            ("manage", "/broadcasts/?tab=manage", "Manage Active Broadcasts"),
+            ("history", "/broadcasts/history", "Broadcast History"),
+        ])
+    links = []
+    for key, href, label in tabs:
+        current = ' aria-current="page"' if key == active else ""
+        links.append(f'<a href="{h(href)}"{current}>{h(label)}</a>')
+    return (
+        '<div class="page-header header-actions"><h1>Broadcasts</h1></div>'
+        f'<nav class="broadcast-tabs" aria-label="Broadcasts">{"".join(links)}</nav>'
+    )
+
+
 def handle_request():
     user = require_user()
     if not isinstance(user, dict):
         return user
-    if not (is_admin_user(user) or can_manage_broadcasts(user)):
-        abort(403)
+    can_manage = is_admin_user(user) or can_manage_broadcasts(user)
     ctx = legacy_user_context(user)
+    can_send = can_send_messages(user)
+    tab = request.args.get("tab", "received")
+    sent = tab == "sent"
     if request.method == "POST":
+        if sent and can_send:
+            expected = session.get("sent_broadcasts_csrf") or ""
+            if not expected or not secrets.compare_digest(expected, request.headers.get("X-OPS-CSRF", "")):
+                abort(403)
+        elif sent or not can_manage:
+            abort(403)
         action = str(request.form.get("action") or "").strip().lower()
         broadcast_id = str(request.form.get("broadcast_id") or "").strip()
         if not action:
             return jsonify(ok=False, error="Missing action."), 400
-        conn = db()
-        try:
-            with conn.cursor() as cur:
-                visible_lookup = {
-                    str(record.get("id") or "").strip(): record
-                    for record in visible_records_for_user(user, cur)
-                }
-        finally:
-            conn.close()
+        if sent:
+            record = fetch_active_broadcast(broadcast_id)
+            if not record or str(record.get("sender_user_id") or "") != str(user["id"]):
+                abort(404)
+            if action not in {"stop", "expire"}:
+                return jsonify(ok=False, error="Unknown action."), 400
+            if action == "stop" and settings().get("allow_senders_stop_broadcasts") != "1":
+                abort(403)
+            if action == "stop" and not can_stop_record(record):
+                return jsonify(ok=False, error="This broadcast is no longer playing."), 409
+            visible_lookup = {broadcast_id: record}
+        else:
+            conn = db()
+            try:
+                with conn.cursor() as cur:
+                    visible_lookup = {
+                        str(record.get("id") or "").strip(): record
+                        for record in visible_records_for_user(user, cur)
+                    }
+            finally:
+                conn.close()
         if action == "expire_all":
             visible = list(visible_lookup.values())
             if not visible:
@@ -450,7 +534,7 @@ def handle_request():
                     mark_active_broadcast_delivery(token, "stopped")
             return jsonify(ok=True)
         if action == "expire":
-            if not record or not can_expire_record(record):
+            if not record or (not sent and not can_expire_record(record)):
                 return jsonify(ok=False, error="This broadcast cannot be expired right now."), 400
             for token in related_ids:
                 mark_active_broadcast_delivery(token, "expired")
@@ -459,19 +543,49 @@ def handle_request():
         return jsonify(ok=False, error="Unknown action."), 400
 
     if request.args.get("fragment") == "1":
-        return Response(render_broadcast_list(user), mimetype="text/html")
+        if not (can_send if sent else can_manage):
+            abort(403)
+        return Response(render_broadcast_list(user, sent=sent), mimetype="text/html")
 
-    content = f"""<div class="page-header header-actions">
-    <h1>Manage Broadcasts</h1>
+    if tab not in ("sent", "manage"):
+        empty_html = (
+            '<div class="broadcast-received-empty"><i class="fa-solid fa-check" aria-hidden="true"></i>'
+            '<h1>You have no broadcasts</h1></div>'
+        )
+        cards, digest = broadcast_cards(user.get("id"), empty_html=empty_html, received=True)
+        if request.args.get("poll") == "1":
+            return broadcast_cards_response(cards, digest)
+        management_hint = (
+            '<p class="broadcast-management-hint"><em>To view and manage all active broadcasts for all recipients, go to '
+            '<a href="/broadcasts/?tab=manage">Manage Active Broadcasts</a>.</em></p>'
+            if can_manage else ""
+        )
+        content = broadcasts_header("received", can_manage, can_send) + f"""
+<section class="broadcast-received" aria-label="Received broadcasts">
+    {management_hint}
+    <div id="dash-messages">{cards}</div>
+</section>"""
+        return legacy_page(
+            "Broadcasts", ctx, "broadcasts", BROADCASTS_STYLE + DASHBOARD_STYLE, content,
+            broadcast_cards_script(digest, "/broadcasts/"), MARKDOWN_STYLESHEET,
+        )
+
+    if not (can_send if sent else can_manage):
+        abort(403)
+    title = "Sent Broadcasts" if sent else "Manage Active Broadcasts"
+    csrf = session.setdefault("sent_broadcasts_csrf", secrets.token_urlsafe(32)) if sent else ""
+    menu = """<div class="header-actions broadcast-management-actions">
     <div class="dropdown">
         <button type="button" class="dropbtn" onclick="event.stopPropagation(); toggleBroadcastMenu(this);" aria-label="Broadcast actions"><i class="fa-solid fa-ellipsis-vertical"></i></button>
         <div class="dropdown-content">
             <button type="button" class="menu-action" onclick="performBroadcastAction('expire_all')"><i class="fa-solid fa-clock-rotate-left"></i> Expire All</button>
         </div>
     </div>
-</div>
-<div id="broadcastListRoot">{render_broadcast_list(user)}</div>"""
-    script = r"""
+</div>""" if not sent else ""
+    content = broadcasts_header(tab, can_manage, can_send) + f"""<section aria-label="{title}">
+{menu}<div id="broadcastListRoot">{render_broadcast_list(user, sent=sent)}</div></section>"""
+    management_path = "/broadcasts/?tab=" + tab
+    script = f"const broadcastManagementPath = {json.dumps(management_path)}; const broadcastManagementCsrf = {json.dumps(csrf)};" + r"""
 function toggleBroadcastMenu(button) {
   document.querySelectorAll('.dropdown-content.open').forEach(function(menu) {
     if (menu !== button.nextElementSibling) menu.classList.remove('open');
@@ -488,7 +602,7 @@ document.addEventListener('click', function(event) {
 });
 async function refreshBroadcasts() {
   try {
-    const response = await fetch('/admin/manage-broadcasts?fragment=1', { headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+    const response = await fetch(broadcastManagementPath + '&fragment=1', { headers: { 'X-Requested-With': 'XMLHttpRequest' } });
     if (!response.ok) throw new Error('Request failed');
     document.getElementById('broadcastListRoot').innerHTML = await response.text();
   } catch (_error) {}
@@ -509,9 +623,9 @@ async function performBroadcastAction(action, broadcastId) {
     }
     const params = new URLSearchParams({ action: action });
     if (broadcastId) params.set('broadcast_id', broadcastId);
-    const response = await fetch('/admin/manage-broadcasts', {
+    const response = await fetch(broadcastManagementPath, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest', 'X-OPS-CSRF': broadcastManagementCsrf },
       body: params
     });
     const payload = await response.json();
@@ -524,7 +638,8 @@ async function performBroadcastAction(action, broadcastId) {
     alert('Action failed.');
   }
 }
-refreshBroadcasts();
 setInterval(refreshBroadcasts, 2000);
 """
-    return legacy_page("Manage Broadcasts", ctx, "broadcasts", BROADCASTS_STYLE, content, script)
+    return legacy_page(
+        title, ctx, "broadcasts", BROADCASTS_STYLE, content, script,
+    )

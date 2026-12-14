@@ -7,4 +7,6 @@ def handle_request():
     if session_id:
         revoke_user_session_record(session_id, user_id)
     session.clear()
-    return redirect("/index")
+    response = redirect("/index")
+    response.headers["Clear-Site-Data"] = '"cache"'
+    return response

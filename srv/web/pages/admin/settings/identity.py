@@ -1,4 +1,6 @@
 from srv.web.app import *
+from srv import plugins
+from srv.web import registration, registration_settings, user_permission_controls as permission_controls
 from srv.web.chrome_verified_access import SERVICE_ACCOUNT_FILE, store_service_account
 from srv.web.kerberos_desktop_auth import KEYTAB_FILE, store_keytab, validate_keytab, write_krb5_config
 from srv.web.pages.admin.settings.common import settings_page
@@ -102,13 +104,6 @@ IDENTITY_WIZARD = """
     </div>
 </dialog>
 """
-
-
-LDAP_ROLE_MAPPING_PERMISSION_SECTIONS = [
-    ("Features", ["paging", "messages", "history", "bells", "assets"]),
-    ("Message Administration", ["messages-add", "messages-edit", "messages-delete"]),
-    ("Management", ["asset-edit", "groups-manage", "broadcasts-manage"]),
-]
 
 
 def _select_option_html(current, value, label):
@@ -240,7 +235,7 @@ def _normalize_ldap_connection_settings(form, existing, enabled=True):
     return cleaned, errors
 
 
-def _normalize_identity_settings(form, existing):
+def _normalize_identity_settings(form, existing, *, save_registration=False):
     existing_identity = identity_provider_settings(existing)
     group_rows = _group_option_rows()
     message_rows = _message_option_rows()
@@ -318,6 +313,15 @@ def _normalize_identity_settings(form, existing):
     ldap_settings, ldap_errors = _normalize_ldap_connection_settings(form, existing_identity, cleaned["ldap_enabled"] == "1")
     cleaned.update(ldap_settings)
     errors.extend(ldap_errors)
+    if save_registration:
+        try:
+            cleaned[registration.SETTING] = registration_settings.normalize(form, {**existing, **cleaned}, {
+                "groups": valid_group_ids,
+                "messages": valid_message_ids,
+                "bell_schedules": valid_schedule_ids,
+            })
+        except ValueError as exc:
+            errors.append(str(exc))
     if provider == "oidc":
         if OAuth is None:
             errors.append("OIDC Python library not installed in running environment")
@@ -602,7 +606,10 @@ def handle_request():
                 {**LDAP_SETTING_DEFAULTS, **SSO_SETTING_DEFAULTS, **OIDC_SETTING_DEFAULTS, **SAML_SETTING_DEFAULTS, **DESKTOP_AUTO_LOGIN_DEFAULTS},
                 reset=True,
             )
-        cleaned, errors = _normalize_identity_settings(request.form, data)
+        save_registration = "registration_settings_csrf" in request.form and request.args.get("setup") != "wizard"
+        if save_registration and not registration_settings.csrf_valid(request.form):
+            return jsonify(status="error", message="Reload Identity Settings and try again."), 403
+        cleaned, errors = _normalize_identity_settings(request.form, data, save_registration=save_registration)
         if "chromeos_settings_csrf" in request.form and request.args.get("setup") != "wizard":
             if not chromeos_settings_csrf_valid():
                 return jsonify(status="error", message="Reload Identity Settings and try again."), 403
@@ -702,10 +709,16 @@ def handle_request():
         for row in bell_schedule_rows
         if str(row.get("id") or "").strip()
     ]
-    role_mapping_permission_sections = [
-        {"title": title, "values": values}
-        for title, values in LDAP_ROLE_MAPPING_PERMISSION_SECTIONS
-    ]
+    unavailable_permissions = permission_controls.unavailable_permissions(data)
+    builtin_permissions = permission_controls.builtin_blocks(
+        data_attribute="data-role-mapping-permission", hidden=unavailable_permissions,
+    )
+    plugin_packages = plugins.user_permission_packages()
+    plugin_permissions = "".join(
+        permission_controls.permission_block(package.name, permission_controls.plugin_choices(package),
+                                             data_attribute="data-role-mapping-plugin-permission")
+        for package in plugin_packages
+    )
     default_user_permission_values = permission_selected_values(DEFAULT_USER_PAGE_PERMISSIONS.get("user", set()), USER_PERMISSION_LABELS)
 
     protocol_choices = [("oidc", "OpenID Connect (OIDC)"), ("saml", "SAML")]
@@ -724,8 +737,10 @@ def handle_request():
     )
     body = f"""
     <style>
+        {permission_controls.STYLE}
         #identitySettingsForm [hidden] {{ display:none !important; }}
         #identitySettingsForm .switch input:focus-visible + .slider {{ outline:2px solid var(--ops-accent); outline-offset:4px; }}
+        .info-label.identity-switch-label {{ font: inherit; }}
         .identity-wizard-choices {{ display:grid; gap:10px; border:0; margin:0; padding:0; }}
         .identity-wizard-choices legend {{ margin-bottom:8px; font-weight:500; }}
         #identityWizardError {{ color:var(--ops-error, #c62828); margin-top:12px; }}
@@ -997,40 +1012,6 @@ def handle_request():
             flex-direction: column;
             gap: 12px;
         }}
-        .ldap-role-permission-stack {{
-            display: flex;
-            flex-direction: column;
-            gap: 12px;
-        }}
-        .ldap-role-permission-block {{
-            border: 1px solid #D8DEE6;
-            border-radius: 12px;
-            background: #F8F9FA;
-            padding: 12px;
-        }}
-        .ldap-role-permission-title {{
-            font-size: 0.82em;
-            font-weight: 600;
-            letter-spacing: .04em;
-            text-transform: uppercase;
-            color: #5F6368;
-            margin-bottom: 10px;
-        }}
-        .ldap-role-permission-grid {{
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-            gap: 10px;
-        }}
-        .ldap-role-permission-choice {{
-            display: flex;
-            align-items: flex-start;
-            gap: 12px;
-            padding: 10px 12px;
-            border: 1px solid #DADCE0;
-            border-radius: 10px;
-            background: #FFF;
-            color: #3C4043;
-        }}
         .ldap-role-scope-panel {{
             display: grid;
             gap: 12px;
@@ -1094,7 +1075,7 @@ def handle_request():
             .settings-section-divider {{
                 border-bottom-color: #333;
             }}
-            .ldap-role-mapping-card, .ldap-role-permission-block, .ldap-role-scope-box {{
+            .ldap-role-mapping-card, .ldap-role-scope-box {{
                 border-color: #333;
                 background: #1B1D20;
             }}
@@ -1121,10 +1102,10 @@ def handle_request():
                 border-color: #333;
                 background: #1B1D20;
             }}
-            .ldap-role-user-permissions summary, .ldap-role-user-permissions summary i, .ldap-role-permission-title, .ldap-settings-header {{
+            .ldap-role-user-permissions summary, .ldap-role-user-permissions summary i, .ldap-settings-header {{
                 color: #E0E0E0;
             }}
-            .ldap-role-permission-choice, .ldap-role-scope-choice {{
+            .ldap-role-scope-choice {{
                 border-color: #3C4043;
                 background: #202124;
                 color: #E0E0E0;
@@ -1151,7 +1132,7 @@ def handle_request():
                     <h4 id="ldapSettingsTitle">User federation</h4>
                     <p>Sync users from a central source</p>
                     <div class="info-row">
-                        <label class="info-label" id="ldapEnableLabel" for="ldapEnabled">Synchronization with LDAP</label>
+                        <label class="info-label identity-switch-label" id="ldapEnableLabel" for="ldapEnabled">Synchronization with LDAP</label>
                         <label class="switch"><input type="checkbox" role="switch" name="ldap_enabled" id="ldapEnabled"{" disabled" if ldap_locked else ""} aria-labelledby="ldapEnableLabel"{" checked" if identity_data.get("ldap_enabled") == "1" else ""}><span class="slider"></span></label>
                     </div>
                     {'<input type="hidden" name="ldap_enabled" value="1"><p>Disabling LDAP syncing is prohibited by the server configuration.</p>' if ldap_locked else ""}
@@ -1297,11 +1278,11 @@ def handle_request():
                 <div class="settings-section-divider">
                     <div id="ssoIdentityOptions" style="display:none; margin-top:12px; margin-bottom:16px;">
                         <div class="info-row" style="border-bottom:none;">
-                            <span class="info-label">Redirect login page to provider automatically</span>
+                            <label class="info-label identity-switch-label" for="identityRedirectAuto">Redirect login page to provider automatically</label>
                             <span><label class="switch"><input type="checkbox" name="identity_redirect_auto" id="identityRedirectAuto"{" checked" if identity_data.get("identity_redirect_auto") == "1" else ""}><span class="slider"></span></label></span>
                         </div>
                         <div class="info-row" style="border-bottom:none;">
-                            <span class="info-label">Always allow local login</span>
+                            <label class="info-label identity-switch-label" for="identityAllowLocalLogin">Always allow local login</label>
                             <span><label class="switch"><input type="checkbox" name="identity_allow_local_login" id="identityAllowLocalLogin"{" checked" if identity_data.get("identity_allow_local_login") == "1" else ""}><span class="slider"></span></label></span>
                         </div>
                     </div>
@@ -1375,6 +1356,7 @@ def handle_request():
                     </div>
                 </div>
                 </section>
+                {registration_settings.panel(data, unavailable_permissions, plugin_packages) if not wizard else ""}
                 {desktop_auto_login_section(data) if not wizard else ""}
                 <div class="identity-actions">
                     {wizard_buttons}
@@ -1502,13 +1484,22 @@ document.addEventListener('DOMContentLoaded', function() {
     const ldapRoleMappingsList = document.getElementById('ldapRoleMappingsList');
     const ldapAddRoleMappingBtn = document.getElementById('ldapAddRoleMappingBtn');
     const saveIdentityBtn = document.getElementById('saveIdentityBtn');
-    const roleMappingPermissionSections = __OPS_ROLE_MAPPING_PERMISSION_SECTIONS__;
-    const roleMappingPermissionLabels = __OPS_ROLE_MAPPING_PERMISSION_LABELS__;
+    const roleMappingBuiltinPermissions = __OPS_ROLE_MAPPING_BUILTIN_PERMISSIONS__;
+    const roleMappingPluginPermissions = __OPS_ROLE_MAPPING_PLUGIN_PERMISSIONS__;
+    const roleMappingBellsEnabled = __OPS_BELLS_ENABLED__;
     const roleMappingGroupOptions = __OPS_ROLE_MAPPING_GROUP_OPTIONS__;
     const roleMappingMessageOptions = __OPS_ROLE_MAPPING_MESSAGE_OPTIONS__;
     const roleMappingBellScheduleOptions = __OPS_ROLE_MAPPING_BELL_SCHEDULE_OPTIONS__;
     const roleMappingDefaultPermissions = __OPS_ROLE_MAPPING_DEFAULT_PERMISSIONS__;
+    const roleMappingRoles = __OPS_ROLE_MAPPING_ROLES__;
     const initialLdapRoleMappings = __OPS_LDAP_ROLE_MAPPINGS__;
+    if (typeof initRegistrationSettings === 'function') {
+        initRegistrationSettings({
+            groups: roleMappingGroupOptions,
+            messages: roleMappingMessageOptions,
+            bell_schedules: roleMappingBellScheduleOptions,
+        }, recipientGroupDropdown, bindRecipientGroupDropdown, roleMappingScopeChoices);
+    }
 
     const ldapTemplates = {
         generic: {
@@ -1583,6 +1574,7 @@ document.addEventListener('DOMContentLoaded', function() {
             recipient_groups: uniqueTokenList(source.recipient_groups),
             role: role,
             userperm: normalizePermissionSelection(source.userperm, role, source),
+            plugin_permissions: ['user', 'receiver'].includes(role) ? uniqueTokenList(source.plugin_permissions) : [],
             restrict_groups: source.restrict_groups === '1' || source.restrict_groups === 1 || source.restrict_groups === true ? '1' : '0',
             allowed_groups: uniqueTokenList(source.allowed_groups),
             restrict_messages: source.restrict_messages === '1' || source.restrict_messages === 1 || source.restrict_messages === true ? '1' : '0',
@@ -1611,28 +1603,27 @@ document.addEventListener('DOMContentLoaded', function() {
         return withoutFallback;
     }
 
-    function roleMappingPermissionChoices(mapping, values) {
-        const selected = new Set(mapping.userperm && mapping.userperm.length ? mapping.userperm : roleMappingDefaultPermissions);
-        return values.map(function(value) {
-            const label = roleMappingPermissionLabels[value] || value;
-            const checked = selected.has(value) ? ' checked' : '';
-            return '<label class="ldap-role-permission-choice md-checkbox-container">' +
-                '<input type="checkbox" data-role-mapping-permission="' + escapeHtml(value) + '"' + checked + '>' +
-                '<span class="md-checkmark"></span>' +
-                '<span class="md-checkbox-text">' + escapeHtml(label) + '</span>' +
-                '</label>';
-        }).join('');
+    function selectedPermissionBlocks(markup, selected) {
+        const template = document.createElement('template');
+        template.innerHTML = markup;
+        const checked = new Set(selected);
+        for (const input of template.content.querySelectorAll('input[type="checkbox"]')) {
+            input.toggleAttribute('checked', checked.has(input.value));
+        }
+        return template.innerHTML;
     }
 
-    function roleMappingScopeChoices(values, selectedValues, dataAttribute) {
+    function roleMappingScopeChoices(values, selectedValues, dataAttribute, name) {
         const selected = new Set(selectedValues || []);
         if (!values.length) {
             return '<div class="ldap-role-empty">None yet.</div>';
         }
         return values.map(function(row) {
             const checked = selected.has(row.id) ? ' checked' : '';
+            const value = escapeHtml(row.id);
             return '<label class="ldap-role-scope-choice md-checkbox-container">' +
-                '<input type="checkbox" ' + dataAttribute + '="' + escapeHtml(row.id) + '"' + checked + '>' +
+                '<input type="checkbox" ' + dataAttribute + '="' + value + '" value="' + value + '"' +
+                (name ? ' name="' + escapeHtml(name) + '"' : '') + checked + '>' +
                 '<span class="md-checkmark"></span>' +
                 '<span class="md-checkbox-text">' + escapeHtml(row.label || row.id) + '</span>' +
                 '</label>';
@@ -1647,17 +1638,12 @@ document.addEventListener('DOMContentLoaded', function() {
         if (!selected.length) {
             return 'Add to recipient groups';
         }
-        const labelsById = {};
-        values.forEach(function(row) {
-            const id = String((row || {}).id || '').trim();
-            if (!id) return;
-            labelsById[id] = String((row || {}).label || id).trim() || id;
-        });
+        const labelsById = new Map(values.map(row => [row.id, row.label || row.id]));
         const labels = selected
             .map(function(id) {
                 const key = String(id || '').trim();
                 if (!key) return '';
-                return labelsById[key] || key;
+                return labelsById.get(key) || key;
             })
             .filter(Boolean);
         if (!labels.length) {
@@ -1666,11 +1652,11 @@ document.addEventListener('DOMContentLoaded', function() {
         return labels.join(', ');
     }
 
-    function roleMappingRecipientDropdown(values, selectedValues) {
+    function recipientGroupDropdown(values, selectedValues, name) {
         const summaryText = roleMappingRecipientSummary(values, selectedValues);
-        const recipientChoices = roleMappingScopeChoices(values, selectedValues, 'data-role-mapping-recipient-group-id');
+        const recipientChoices = roleMappingScopeChoices(values, selectedValues, 'data-role-mapping-recipient-group-id', name);
         return '<div class="ldap-role-mapping-recipient-dropdown" data-role-mapping-recipient-dropdown="1">' +
-            '<button type="button" class="ldap-role-mapping-recipient-trigger" data-role-mapping-recipient-trigger="1">' +
+            '<button type="button" class="ldap-role-mapping-recipient-trigger" data-role-mapping-recipient-trigger="1" aria-expanded="false">' +
                 '<span class="summary" data-role-mapping-recipient-summary="1">' + escapeHtml(summaryText) + '</span>' +
                 '<i class="fa-solid fa-chevron-down caret"></i>' +
             '</button>' +
@@ -1680,21 +1666,59 @@ document.addEventListener('DOMContentLoaded', function() {
         '</div>';
     }
 
+    function bindRecipientGroupDropdown(dropdown, values, onChange) {
+        dropdown.addEventListener('change', () => {
+            const selected = Array.from(dropdown.querySelectorAll('input:checked'), input => input.value);
+            dropdown.querySelector('[data-role-mapping-recipient-summary]').textContent =
+                roleMappingRecipientSummary(values, selected);
+            if (onChange) onChange(selected);
+        });
+    }
+
+    function setRecipientDropdownOpen(dropdown, open) {
+        dropdown.classList.toggle('open', open);
+        dropdown.querySelector('[data-role-mapping-recipient-trigger]').setAttribute('aria-expanded', String(open));
+    }
+
+    document.addEventListener('click', event => {
+        const trigger = event.target.closest('[data-role-mapping-recipient-trigger]');
+        const dropdown = event.target.closest('[data-role-mapping-recipient-dropdown]');
+        if (dropdown && !trigger) return;
+        const open = dropdown && !dropdown.classList.contains('open');
+        for (const current of document.querySelectorAll('[data-role-mapping-recipient-dropdown].open')) {
+            setRecipientDropdownOpen(current, false);
+        }
+        if (open) setRecipientDropdownOpen(dropdown, true);
+    });
+
+    document.addEventListener('keydown', event => {
+        if (event.key !== 'Escape') return;
+        const dropdown = event.target.closest('[data-role-mapping-recipient-dropdown].open');
+        if (!dropdown) return;
+        setRecipientDropdownOpen(dropdown, false);
+        dropdown.querySelector('[data-role-mapping-recipient-trigger]').focus();
+    });
+
     function roleMappingUserPanel(mapping) {
-        if (mapping.role !== 'user') return '';
-        const permissionBlocks = roleMappingPermissionSections.map(function(section) {
-            return '<div class="ldap-role-permission-block">' +
-                '<div class="ldap-role-permission-title">' + escapeHtml(section.title) + '</div>' +
-                '<div class="ldap-role-permission-grid">' + roleMappingPermissionChoices(mapping, section.values || []) + '</div>' +
-                '</div>';
-        }).join('');
+        if (!['user', 'receiver'].includes(mapping.role)) return '';
+        const builtin = mapping.role === 'user'
+            ? selectedPermissionBlocks(roleMappingBuiltinPermissions, mapping.userperm.length ? mapping.userperm : roleMappingDefaultPermissions)
+            : '';
+        const permissionBlocks = builtin + selectedPermissionBlocks(roleMappingPluginPermissions, mapping.plugin_permissions);
+        if (!permissionBlocks) return '';
+        if (mapping.role === 'receiver') {
+            return '<details class="ldap-role-user-permissions">' +
+                '<summary><span>User Permissions</span><i class="fa-solid fa-chevron-down"></i></summary>' +
+                '<div class="ldap-role-user-permissions-body"><div class="permission-stack">' +
+                permissionBlocks + '</div></div></details>';
+        }
         const groupListStyle = mapping.restrict_groups === '1' ? '' : ' style="display:none;"';
         const messageListStyle = mapping.restrict_messages === '1' ? '' : ' style="display:none;"';
         const bellScheduleListStyle = mapping.restrict_bell_schedules === '1' ? '' : ' style="display:none;"';
         return '<details class="ldap-role-user-permissions">' +
             '<summary><span>User Permissions</span><i class="fa-solid fa-chevron-down"></i></summary>' +
             '<div class="ldap-role-user-permissions-body">' +
-                '<div class="ldap-role-permission-stack">' + permissionBlocks + '</div>' +
+                '<div class="permission-stack">' + permissionBlocks + '</div>' +
                 '<div class="ldap-role-scope-panel">' +
                     '<div class="ldap-role-scope-box">' +
                         '<div class="ldap-role-scope-toggle">' +
@@ -1710,13 +1734,13 @@ document.addEventListener('DOMContentLoaded', function() {
                         '</div>' +
                         '<div class="ldap-role-scope-list"' + messageListStyle + '>' + roleMappingScopeChoices(roleMappingMessageOptions, mapping.allowed_messages, 'data-role-mapping-message-id') + '</div>' +
                     '</div>' +
-                    '<div class="ldap-role-scope-box">' +
+                    (roleMappingBellsEnabled ? '<div class="ldap-role-scope-box">' +
                         '<div class="ldap-role-scope-toggle">' +
                             '<span>Restrict Bell Schedules</span>' +
                             '<span><label class="switch"><input type="checkbox" data-role-mapping-restrict-bell-schedules="1"' + (mapping.restrict_bell_schedules === '1' ? ' checked' : '') + '><span class="slider"></span></label></span>' +
                         '</div>' +
                         '<div class="ldap-role-scope-list"' + bellScheduleListStyle + '>' + roleMappingScopeChoices(roleMappingBellScheduleOptions, mapping.allowed_bell_schedules, 'data-role-mapping-bell-schedule-id') + '</div>' +
-                    '</div>' +
+                    '</div>' : '') +
                 '</div>' +
             '</div>' +
             '</details>';
@@ -1766,15 +1790,10 @@ document.addEventListener('DOMContentLoaded', function() {
             if (!listElement) return;
             mappings = currentRoleMappings();
             listElement.innerHTML = mappings.map(function(mapping, index) {
-                const roleOptions = [
-                    ['none', 'None'],
-                    ['admin', 'Administrator'],
-                    ['user', 'User'],
-                    ['receiver', 'Receiver']
-                ].map(function(option) {
-                    return '<option value="' + option[0] + '"' + (mapping.role === option[0] ? ' selected' : '') + '>' + option[1] + '</option>';
+                const roleOptions = roleMappingRoles.map(function([value, label]) {
+                    return '<option value="' + escapeHtml(value) + '"' + (mapping.role === value ? ' selected' : '') + '>' + escapeHtml(label) + '</option>';
                 }).join('');
-                const recipientDropdown = roleMappingRecipientDropdown(roleMappingGroupOptions, mapping.recipient_groups);
+                const recipientDropdown = recipientGroupDropdown(roleMappingGroupOptions, mapping.recipient_groups);
                 const matchFields = mapping.fallback === '1'
                     ? '<div class="ldap-role-mapping-field ldap-role-mapping-field-fallback">' +
                         '<div class="ldap-role-mapping-fallback-text">Other/Unmatched</div>' +
@@ -1815,12 +1834,6 @@ document.addEventListener('DOMContentLoaded', function() {
 
         function bindEvents() {
             if (!listElement) return;
-            function closeRecipientDropdowns(exceptElement) {
-                Array.from(listElement.querySelectorAll('[data-role-mapping-recipient-dropdown="1"]')).forEach(function(dropdown) {
-                    if (exceptElement && dropdown === exceptElement) return;
-                    dropdown.classList.remove('open');
-                });
-            }
             Array.from(listElement.querySelectorAll('[data-role-mapping-index]')).forEach(function(card) {
                 const index = parseInt(card.getAttribute('data-role-mapping-index') || '-1', 10);
                 if (index < 0 || !mappings[index]) return;
@@ -1829,7 +1842,6 @@ document.addEventListener('DOMContentLoaded', function() {
                 const roleSelect = card.querySelector('[data-role-mapping-role]');
                 const removeButton = card.querySelector('[data-role-mapping-remove]');
                 const recipientDropdown = card.querySelector('[data-role-mapping-recipient-dropdown="1"]');
-                const recipientTrigger = card.querySelector('[data-role-mapping-recipient-trigger="1"]');
                 const restrictGroupsToggle = card.querySelector('[data-role-mapping-restrict-groups]');
                 const restrictMessagesToggle = card.querySelector('[data-role-mapping-restrict-messages]');
                 const restrictBellSchedulesToggle = card.querySelector('[data-role-mapping-restrict-bell-schedules]');
@@ -1872,27 +1884,25 @@ document.addEventListener('DOMContentLoaded', function() {
                         render();
                     });
                 }
-                if (recipientTrigger && recipientDropdown) {
-                    recipientTrigger.addEventListener('click', function(event) {
-                        event.preventDefault();
-                        const willOpen = !recipientDropdown.classList.contains('open');
-                        closeRecipientDropdowns(recipientDropdown);
-                        if (willOpen) recipientDropdown.classList.add('open');
-                    });
-                }
-                Array.from(card.querySelectorAll('[data-role-mapping-recipient-group-id]')).forEach(function(input) {
-                    input.addEventListener('change', function() {
-                        mappings[index].recipient_groups = collectCheckedValues(card, '[data-role-mapping-recipient-group-id]', 'data-role-mapping-recipient-group-id');
-                        const summary = card.querySelector('[data-role-mapping-recipient-summary]');
-                        if (summary) {
-                            summary.innerText = roleMappingRecipientSummary(roleMappingGroupOptions, mappings[index].recipient_groups);
-                        }
+                if (recipientDropdown) {
+                    bindRecipientGroupDropdown(recipientDropdown, roleMappingGroupOptions, selected => {
+                        mappings[index].recipient_groups = selected;
                         syncInput();
                     });
-                });
+                }
                 Array.from(card.querySelectorAll('[data-role-mapping-permission]')).forEach(function(input) {
                     input.addEventListener('change', function() {
                         mappings[index].userperm = collectCheckedValues(card, '[data-role-mapping-permission]', 'data-role-mapping-permission');
+                        syncInput();
+                    });
+                });
+                card.querySelectorAll('[data-role-mapping-plugin-permission]').forEach(function(input) {
+                    input.addEventListener('change', function() {
+                        const value = input.dataset.roleMappingPluginPermission;
+                        const selected = new Set(mappings[index].plugin_permissions);
+                        if (input.checked) selected.add(value);
+                        else selected.delete(value);
+                        mappings[index].plugin_permissions = Array.from(selected);
                         syncInput();
                     });
                 });
@@ -1936,15 +1946,6 @@ document.addEventListener('DOMContentLoaded', function() {
                     });
                 });
             });
-            if (!window.__opsRoleMappingRecipientDropdownBound) {
-                document.addEventListener('click', function(event) {
-                    if (event.target && event.target.closest && event.target.closest('[data-role-mapping-recipient-dropdown="1"]')) return;
-                    Array.from(document.querySelectorAll('[data-role-mapping-recipient-dropdown="1"]')).forEach(function(dropdown) {
-                        dropdown.classList.remove('open');
-                    });
-                });
-                window.__opsRoleMappingRecipientDropdownBound = true;
-            }
         }
 
         if (addButton) {
@@ -2338,11 +2339,15 @@ document.addEventListener('DOMContentLoaded', function() {
 });
 """
     script = script.replace("__LDAP_STATUS_TEMPLATES__", json.dumps(LDAP_STATUS_TEMPLATES))
-    script = script.replace("__OPS_ROLE_MAPPING_PERMISSION_SECTIONS__", json.dumps(role_mapping_permission_sections).replace("<", r"\u003c"))
-    script = script.replace("__OPS_ROLE_MAPPING_PERMISSION_LABELS__", json.dumps(dict(USER_PERMISSION_LABELS)).replace("<", r"\u003c"))
+    script = script.replace("__OPS_ROLE_MAPPING_BUILTIN_PERMISSIONS__", json.dumps(builtin_permissions).replace("<", r"\u003c"))
+    script = script.replace("__OPS_ROLE_MAPPING_PLUGIN_PERMISSIONS__",
+                            json.dumps(permission_controls.plugin_permission_section(plugin_permissions)).replace("<", r"\u003c"))
+    script = script.replace("__OPS_BELLS_ENABLED__", json.dumps("bells" not in unavailable_permissions))
     script = script.replace("__OPS_ROLE_MAPPING_GROUP_OPTIONS__", json.dumps(role_mapping_group_options).replace("<", r"\u003c"))
     script = script.replace("__OPS_ROLE_MAPPING_MESSAGE_OPTIONS__", json.dumps(role_mapping_message_options).replace("<", r"\u003c"))
     script = script.replace("__OPS_ROLE_MAPPING_BELL_SCHEDULE_OPTIONS__", json.dumps(role_mapping_bell_schedule_options).replace("<", r"\u003c"))
     script = script.replace("__OPS_ROLE_MAPPING_DEFAULT_PERMISSIONS__", json.dumps(default_user_permission_values).replace("<", r"\u003c"))
+    script = script.replace("__OPS_ROLE_MAPPING_ROLES__", json.dumps([("none", "None"), *permission_controls.ACCOUNT_ROLES]))
     script = script.replace("__OPS_LDAP_ROLE_MAPPINGS__", json.dumps(role_mapping_state).replace("<", r"\u003c"))
-    return settings_page("Identity Settings", ctx, "identity", body, script)
+    return settings_page("Identity Settings", ctx, "identity", body,
+                         script if wizard else script + registration_settings.SCRIPT)

@@ -21,7 +21,7 @@ def _login_background_options(selected):
         suffix = candidate.suffix.lower()
         raw_url = "/assets/?raw=" + urlencode({"": name})[1:] if supported else ""
         if supported:
-            preview = f'<img src="{h(raw_url)}" alt="{h(name)}">'
+            preview = media_preview_html(f'<img src="{h(raw_url)}" alt="{h(name)}">', picker=True)
             meta = f"{suffix.lstrip('.').upper()} image"
             status = "Selectable"
         elif suffix in {".wav", ".mp3", ".ogg"}:
@@ -38,7 +38,7 @@ def _login_background_options(selected):
             status = "Unsupported format"
         classes = "message-icon-asset-card" + (" selected" if supported and name.lower() == selected.lower() else "") + ("" if supported else " unsupported")
         options.append(
-            f'''<button type="button" class="{classes}" data-name="{h(name)}" data-url="{h(raw_url)}" data-supported="{'1' if supported else '0'}" onclick="chooseLoginBackground(this)">
+            f'''<button type="button" class="{classes}" data-name="{h(name)}" data-url="{h(raw_url)}" data-supported="{'1' if supported else '0'}" onclick="{REVEAL_PICKER_PREVIEW}chooseLoginBackground(this)">
                 <div class="message-icon-asset-preview">{preview}</div>
                 <div class="message-icon-asset-info">
                     <div class="message-icon-asset-name" title="{h(name)}">{h(name)}</div>
@@ -73,6 +73,7 @@ def handle_request():
                 return jsonify(status="error", message=str(exc)), 400
             abort(400, str(exc))
         save_setting("product_name", request.form.get("product_name", "Open Paging Server"), "Name of this server.")
+        save_setting("organization_name", request.form.get("organization_name", "").strip()[:255], "")
         save_setting("use_logo_in_sidebar", "1" if request.form.get("use_logo_in_sidebar") else "0", "Use a logo in the sidebar, if disabled the product name will show")
         save_setting("sidebar_logo_light", request.form.get("sidebar_logo_light", "/assets/OPENPAGINGSERVER-768x576-LIGHTMODE.png").strip(), "Light mode logo for the sidebar")
         save_setting("sidebar_logo_dark", request.form.get("sidebar_logo_dark", "/assets/OPENPAGINGSERVER-768x576-DARKMODE.png").strip(), "Dark mode logo for the sidebar")
@@ -87,6 +88,10 @@ def handle_request():
     except ValueError:
         selected_background = ""
     selected_background_url = "/assets/?raw=" + urlencode({"": selected_background})[1:] if selected_background else ""
+    selected_background_preview = (
+        media_preview_html(f'<img src="{h(selected_background_url)}" alt="">')
+        if selected_background else '<i class="fa-solid fa-image"></i>'
+    )
     background_options = _login_background_options(selected_background)
     body = f"""
     <style>
@@ -143,6 +148,10 @@ def handle_request():
                     <input type="text" name="product_name" value="{h(data.get("product_name") or "Open Paging Server")}">
                 </div>
                 <div style="margin-bottom:16px;">
+                    <h4><label for="organizationName">Organization Name</label></h4>
+                    <input type="text" id="organizationName" name="organization_name" maxlength="255" value="{h(data.get('organization_name', ''))}">
+                </div>
+                <div style="margin-bottom:16px;">
                     <h4>Sidebar Logo</h4>
                     <p>When enabled, the sidebar uses the configured logo paths instead of the product name.</p>
                     <label class="md-checkbox-container" style="margin-bottom:12px;">
@@ -167,7 +176,7 @@ def handle_request():
                     <input type="hidden" name="login_background_image" id="loginBackgroundValue" value="{h(selected_background)}">
                     <div class="message-icon-selection">
                         <div class="message-icon-summary">
-                            <div class="message-icon-preview" id="loginBackgroundPreview">{f'<img src="{h(selected_background_url)}" alt="">' if selected_background else '<i class="fa-solid fa-image"></i>'}</div>
+                            <div class="message-icon-preview" id="loginBackgroundPreview">{selected_background_preview}</div>
                             <div class="message-icon-text">
                                 <div class="message-icon-name" id="loginBackgroundName">{h(selected_background or "No background selected")}</div>
                                 <div class="message-icon-meta" id="loginBackgroundMeta">{h((Path(selected_background).suffix.lstrip('.').upper() + " image") if selected_background else "")}</div>

@@ -3,7 +3,7 @@ from zoneinfo import available_timezones
 from srv.web.app import *
 
 BELL_STYLE = r"""
-body,html{margin:0;padding:0;font-family:"Tahoma",sans-serif;font-weight:300;background:#FFF;height:100%;}
+body,html{margin:0;padding:0;font-family:var(--ops-ui-font, "Tahoma",sans-serif);font-weight:300;background:#FFF;height:100%;}
 #sidebar{width:220px;background:var(--ops-accent);color:#FFF;height:100vh;position:fixed;top:0;left:0;display:flex;flex-direction:column;box-shadow:2px 0 8px rgba(0,0,0,.2);transition:transform .3s ease;z-index:1200;}
 @media(max-width:767px){#sidebar{transform:translateX(-100%);}#sidebar.open{transform:translateX(0);}}
 #sidebar h2{text-align:center;padding:20px 0;margin:0;font-weight:500;background:var(--ops-accent-hover);font-size:1.2em;color:#FFF;}

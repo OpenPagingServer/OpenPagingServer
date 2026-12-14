@@ -26,6 +26,8 @@ GROUP_FEATURE_COLUMNS = (
     "monitor_categories",
     "page_pre_tone",
     "page_post_tone",
+    "record_pages",
+    "record_linein",
     "suspend_bells_on_emergency",
     "hidden_from_users",
     "show_hidden_to_admins",
@@ -142,6 +144,10 @@ def ensure_group_feature_schema():
                 statements.append("ALTER TABLE `groups` ADD COLUMN page_pre_tone TEXT DEFAULT NULL")
             if "page_post_tone" not in columns:
                 statements.append("ALTER TABLE `groups` ADD COLUMN page_post_tone TEXT DEFAULT NULL")
+            if "record_pages" not in columns:
+                statements.append("ALTER TABLE `groups` ADD COLUMN record_pages TINYINT(1) NOT NULL DEFAULT 0")
+            if "record_linein" not in columns:
+                statements.append("ALTER TABLE `groups` ADD COLUMN record_linein TINYINT(1) NOT NULL DEFAULT 0")
             if "suspend_bells_on_emergency" not in columns:
                 statements.append(
                     "ALTER TABLE `groups` ADD COLUMN suspend_bells_on_emergency TINYINT(1) NOT NULL DEFAULT 0"
@@ -176,6 +182,8 @@ def _normalize_group_row(row, columns=None):
         "monitor_categories": parse_monitor_categories(source.get("monitor_categories") or "") if "monitor_categories" in available else [],
         "page_pre_tone": str(source.get("page_pre_tone") or "").strip() if "page_pre_tone" in available else "",
         "page_post_tone": str(source.get("page_post_tone") or "").strip() if "page_post_tone" in available else "",
+        "record_pages": truthy(source.get("record_pages")),
+        "record_linein": truthy(source.get("record_linein")),
         "suspend_bells_on_emergency": truthy(source.get("suspend_bells_on_emergency")) if "suspend_bells_on_emergency" in available else False,
         "hidden_from_users": truthy(source.get("hidden_from_users")) if "hidden_from_users" in available else False,
         "show_hidden_to_admins": truthy(source.get("show_hidden_to_admins")) if "show_hidden_to_admins" in available else False,

@@ -1,7 +1,7 @@
 from srv.web.app import *
 
 MESSAGES_STYLE = r"""
-body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:300; background-color:#FFF; height:100%; }
+body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; }
 #sidebar { width:220px; background-color:var(--ops-accent); color:#FFF; height:100vh; position:fixed; top:0; left:0; display:flex; flex-direction:column; box-shadow:2px 0 8px rgba(0,0,0,0.2); transition:transform 0.3s ease; z-index:1200; }
 @media (max-width:767px){ #sidebar{ transform:translateX(-100%); } #sidebar.open{ transform:translateX(0); } }
 #sidebar h2 { text-align:center; padding:20px 0; margin:0; font-weight:500; background-color:var(--ops-accent-hover); font-size:1.2em; color:#FFF; }
@@ -128,10 +128,14 @@ def handle_request():
                 ):
                     if user_can_access_asset(user, icon_path.name):
                         icon_url = "/assets/?raw=" + urlencode({"": icon_path.name})[1:]
-                    else:
+                    elif not low_data_mode_enabled():
                         icon_url = asset_inline_image_data_url(icon_path)
+                    else:
+                        icon_url = ""
                     if icon_url:
-                        icon_html = f'<div class="message-icon"><img src="{h(icon_url)}" alt=""></div>'
+                        icon_html = media_preview_html(
+                            f'<div class="message-icon"><img src="{h(icon_url)}" alt=""></div>'
+                        )
             admin_menu = ""
             if can_edit or can_delete:
                 edit_href = "javascript:openDemoModePopup('messages')" if demo else f"/messages/edit?msgid={mid}"

@@ -4,7 +4,7 @@ import os
 import time
 from pathlib import Path
 
-from srv import developer_log_message
+from srv import write_daemon_debug_log
 
 import pymysql
 from dotenv import load_dotenv
@@ -19,7 +19,6 @@ DB_PASS = os.getenv("DB_PASS")
 DB_NAME = os.getenv("DB_NAME")
 INTERVAL = float(os.getenv("MESSAGED_INTERVAL", "10"))
 DEBUG = os.getenv("DEBUG", "").strip().lower() == "true"
-LOG_FILE = BASE_DIR / "messaged_debug.log"
 
 
 def db():
@@ -32,15 +31,8 @@ def db():
 
 
 def log(message):
-    message = developer_log_message(message)
-    if not DEBUG:
-        return
-    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        with open(LOG_FILE, "a", encoding="utf-8") as handle:
-            handle.write(f"[{timestamp}] {message}\n")
-    except Exception:
-        pass
+    if DEBUG:
+        write_daemon_debug_log("messaged_debug.log", time.strftime("%Y-%m-%d %H:%M:%S"), message)
 
 
 def expire_broadcasts():

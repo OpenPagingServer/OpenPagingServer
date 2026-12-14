@@ -86,6 +86,10 @@ def get_dual_tone_frame(seq, frequencies, volume=16000):
     return bytes(frame)
 
 
+RECORDING_TONE_INTERVAL = 30
+RECORDING_TONE_FRAMES = tuple(get_dual_tone_frame(index, (477,), volume=5000) for index in range(10))
+
+
 def get_cadence_frame(seq, frequencies, tone_seconds, silence_seconds, volume=16000):
     time_sec = (seq * 160) / 8000.0
     if (time_sec % (tone_seconds + silence_seconds)) >= tone_seconds:
@@ -125,8 +129,11 @@ class SipLivePageSession(livepaged.LivePageSession):
         self.rtp_packets_sent = 0
         self.rtp_send_errors = 0
         self.rtp_keepalive_payload = None
+        self.next_recording_tone = None
+        self.recording_tone_frame = len(RECORDING_TONE_FRAMES)
         self.setup_failed = False
         self._preflight_done = False
+        self.answer_beeps = ()
         self.codec_name = "PCMU"
         self.codec_info = {"payload_type": 0, "samples_per_frame": 160}
         self.codec_encoder = None
@@ -432,6 +439,18 @@ class SipLivePageSession(livepaged.LivePageSession):
             if payload:
                 self.forward_live_payload(payload)
 
+    def outbound_keepalive_payload(self, now, default):
+        if self.live_recorder is None or not self.play_recording_tone or self.next_recording_tone is None:
+            return default
+        if now >= self.next_recording_tone:
+            self.recording_tone_frame = 0
+            self.next_recording_tone = now + RECORDING_TONE_INTERVAL
+        if self.recording_tone_frame == len(RECORDING_TONE_FRAMES):
+            return default
+        frame = RECORDING_TONE_FRAMES[self.recording_tone_frame]
+        self.recording_tone_frame += 1
+        return frame
+
     def run(self):
         live_audio_started = False
         try:
@@ -442,7 +461,14 @@ class SipLivePageSession(livepaged.LivePageSession):
                 self.setup_failed = True
                 self.play_progress_tone(tone="reorder", duration=4.0)
                 return
-            threading.Thread(target=self.enable_livepage_tracking, daemon=True).start()
+            next_send = time.monotonic()
+            for frame in self.answer_beeps:
+                if self.stop_event.is_set():
+                    return
+                self.send_rtp(frame)
+                next_send += 0.02
+                self.stop_event.wait(max(0, next_send - time.monotonic()))
+            self.start_livepage_tracking()
             self.play_pre_tones_with_silence()
             if self.end_requested.is_set():
                 page_debug(f"run_end_during_pretone stream={self.stream_id}")
@@ -456,6 +482,9 @@ class SipLivePageSession(livepaged.LivePageSession):
                 self.send_rtp(BEEP_FRAME, poll_source=False)
                 next_send += 0.02
                 self.forward_rtp_payloads_until(next_send)
+            self.page_audio_started_at = time.monotonic()
+            if self.live_recorder is not None and self.play_recording_tone:
+                self.next_recording_tone = self.page_audio_started_at + 0.5
             self.rtp_keepalive_payload = SILENCE_FRAME
             live_audio_started = True
             self.next_pcm_forward_time = None

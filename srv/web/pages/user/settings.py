@@ -1,4 +1,76 @@
 from srv.web.app import *
+from srv.web.account_email import settings_panel as email_settings_panel
+from srv.web import passkeys
+from srv.web.passkey_views import PASSKEY_DIALOG_STYLE, passkey_script, render_passkey_list
+from srv import notification_preferences as notifications
+from srv.email_delivery import broadcast_email_enabled, queue_account_security_email
+
+
+NOTIFICATION_ROWS = (
+    ("account", "Account notifications", "user"),
+    ("low", "Low-priority broadcasts", "circle-down"),
+    ("normal", "Normal-priority broadcasts", "bell"),
+    ("high", "High-priority broadcasts", "circle-up"),
+    ("emergency", "Emergency broadcasts", "triangle-exclamation"),
+)
+NOTIFICATION_CHANNELS = (
+    ("desktop", "Desktop", "desktop"), ("mobile", "Mobile", "mobile-screen"), ("email", "Email", "envelope"),
+)
+
+
+def saved_notification_preferences(user_id):
+    row = query_one("SELECT notification_preferences FROM users WHERE id=%s LIMIT 1", (user_id,)) or {}
+    return notifications.preferences(row.get("notification_preferences"))
+
+
+def notification_csrf_token():
+    session_id = session.get("web_session_id")
+    if not session_id:
+        abort(403)
+    return hmac.new(
+        app.secret_key.encode(), f"user-settings:notifications:{session_id}".encode(), hashlib.sha256,
+    ).hexdigest()
+
+
+def notification_panel(user_id, email_enabled):
+    prefs = saved_notification_preferences(user_id)
+    csrf = notification_csrf_token()
+    headers = "".join(
+        f'<th scope="col"><i class="fa-solid fa-{icon}" aria-hidden="true"></i> {label}</th>'
+        for _, label, icon in NOTIFICATION_CHANNELS
+    )
+    rows = []
+    for key, label, icon in NOTIFICATION_ROWS:
+        cells = []
+        for channel, channel_label, _ in NOTIFICATION_CHANNELS:
+            unavailable = channel == "email" and not email_enabled
+            checked = " checked" if not unavailable and prefs[key][channel] else ""
+            disabled = " disabled" if unavailable or notifications.forced(key, channel) else ""
+            cells.append(f'<td><input type="checkbox" name="{key}_{channel}" aria-label="{label} via {channel_label}"{checked}{disabled}></td>')
+        rows.append(f'<tr><th scope="row"><i class="fa-solid fa-{icon}" aria-hidden="true"></i> {label}</th>{"".join(cells)}</tr>')
+    return f"""
+    <style>
+    .notification-grid-wrap {{overflow-x:auto;margin-bottom:16px}}
+    .notification-grid {{border-collapse:collapse;width:100%;font-size:.9rem}}
+    .notification-grid th,.notification-grid td {{padding:10px 6px;border-bottom:1px solid #8884;text-align:center}}
+    .notification-grid th[scope=row] {{text-align:left}}
+    .notification-grid th i {{color:var(--ops-accent)}}
+    .notification-grid input {{accent-color:var(--ops-accent);width:1.15rem;height:1.15rem}}
+    .notification-grid input:disabled {{opacity:.6;accent-color:#888}}
+    @media(max-width:520px){{.notification-grid th i{{display:block;margin-bottom:3px}}}}
+    </style>
+    <section class="card">
+      <h2>Notifications</h2>
+      <form method="post" action="/user/settings?tab=notifications">
+        <input type="hidden" name="action" value="save_notifications">
+        <input type="hidden" name="csrf" value="{h(csrf)}">
+        <div class="notification-grid-wrap"><table class="notification-grid">
+          <thead><tr><th scope="col">Notification</th>{headers}</tr></thead>
+          <tbody>{"".join(rows)}</tbody>
+        </table></div>
+        <button class="btn-primary" type="submit">Save</button>
+      </form>
+    </section>"""
 
 
 def session_agent_label(row):
@@ -19,7 +91,7 @@ def session_agent_label(row):
 
 
 USER_SETTINGS_STYLE = r"""
-body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:300; background-color:#FFF; height:100%; }
+body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; }
 #sidebar { width:220px; background-color:var(--ops-accent); color:#FFF; height:100vh; position:fixed; top:0; left:0; display:flex; flex-direction:column; box-shadow:2px 0 8px rgba(0,0,0,0.2); transition:transform 0.3s ease; z-index:1200; }
 @media (max-width:767px){ #sidebar{ transform:translateX(-100%); } #sidebar.open{ transform:translateX(0); } }
 #sidebar h2 { text-align:center; padding:20px 0; margin:0; font-weight:500; background-color:var(--ops-accent-hover); font-size:1.2em; color:#FFF; }
@@ -99,6 +171,40 @@ body, html { margin:0; padding:0; font-family:"Tahoma",sans-serif; font-weight:3
 .general-row { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; }
 .general-row h2 { margin-bottom:6px; }
 .general-row p { margin:0; color:#666; }
+.security-section + .security-section { border-top:1px solid var(--ops-border, #8885); margin-top:18px; padding-top:18px; }
+.security-section h3 { margin:0 0 6px; font-size:1em; }
+.security-section button[hidden] { display:none; }
+#passkey-password-dialog {
+    color-scheme:dark; background:#202124; color:#fff; border-radius:28px; padding:24px;
+    background:color-mix(in srgb, #202124 92%, var(--ops-accent, #c8654c));
+}
+#passkey-password-title {
+    margin:0 0 18px; color:#fff; font-size:20px; font-weight:500; line-height:1.4;
+}
+#passkey-password {
+    box-sizing:border-box; width:100%; min-height:52px; padding:12px 16px;
+    border:0; border-bottom:1px solid #aaa; border-radius:4px 4px 0 0;
+    background:#303134; color:#fff; font:inherit;
+}
+#passkey-password:focus {
+    outline:none; border-bottom-color:#fff; box-shadow:inset 0 -1px #fff;
+}
+#passkey-password-dialog .token-actions button {
+    min-height:40px; padding:0 20px; border:0; border-radius:999px;
+    font:inherit; font-weight:500; cursor:pointer;
+}
+#passkey-password-dialog .btn-secondary { background:transparent; color:#fff; }
+#passkey-password-dialog .btn-secondary:hover { background:#ffffff14; }
+#passkey-password-dialog .btn-primary { color:var(--ops-on-accent, #fff); }
+#passkey-password-dialog .btn-primary:hover { background:var(--ops-accent-hover, var(--ops-accent)); }
+#passkey-password-dialog button:focus-visible { outline:2px solid #fff; outline-offset:2px; }
+#passkey-password-dialog button:disabled { opacity:.45; cursor:default; }
+.low-data-switch { flex:none; }
+.low-data-preference { flex-wrap:nowrap; padding-right:4px; }
+.low-data-preference p { margin-top:4px; }
+.low-data-switch input:checked + .slider { background-color:rgba(200,101,76,.28); }
+.low-data-switch input:checked + .slider:before { background-color:#C8654C; }
+.low-data-switch input:focus-visible + .slider { outline:2px solid #C8654C; outline-offset:4px; }
 .session-table { border:1px solid #E0E0E0; border-radius:12px; background:#FFF; overflow:hidden; }
 .session-head,.session-row { display:grid; grid-template-columns:minmax(120px,.8fr) minmax(120px,.85fr) minmax(130px,.8fr) minmax(260px,2fr) auto; gap:12px; align-items:start; padding:10px 14px; }
 .session-head { background:#F8F9FA; color:#5F6368; font-size:0.78em; font-weight:600; letter-spacing:.03em; text-transform:uppercase; }
@@ -171,6 +277,59 @@ def format_datetime(value):
     return str(value)
 
 
+def passkeys_section(user, can_add):
+    listing = render_passkey_list(
+        user["id"], format_datetime,
+        delete_url="/user/settings/passkeys" if can_add else "",
+        return_url="/user/settings?tab=general#passkeys",
+    )
+    add_control = ""
+    add_form = ""
+    if can_add:
+        add_control = (
+            '<button type="button" class="btn-primary" id="add-passkey" aria-haspopup="dialog" '
+            'aria-controls="passkey-password-dialog" hidden><i class="fa-solid fa-plus" aria-hidden="true"></i> Add Passkey</button>'
+        )
+        add_form = """
+        <p id="passkey-browser-unavailable" class="muted" hidden>Passkeys are not supported on this client</p>
+        <dialog id="passkey-password-dialog" class="token-modal passkey-dialog" role="dialog" aria-modal="true" aria-labelledby="passkey-password-title">
+            <h3 id="passkey-password-title">To continue, please confirm your password</h3>
+            <form action="/user/settings/passkeys" method="post">
+                <input id="passkey-password" name="password" type="password" autocomplete="current-password"
+                       aria-label="Current password" required autofocus>
+                <div class="token-actions">
+                    <button class="btn-secondary" type="button">Cancel</button>
+                    <button class="btn-primary" type="submit">Continue</button>
+                </div>
+                <div class="error" role="status"></div>
+            </form>
+        </dialog>
+        <dialog id="add-passkey-dialog" class="token-modal passkey-dialog" role="dialog" aria-modal="true" aria-labelledby="add-passkey-title">
+            <h3 id="add-passkey-title">Add a passkey</h3>
+            <form action="/user/settings/passkeys" method="post">
+                <div class="field">
+                    <label for="passkey-label">Passkey name (optional)</label>
+                    <input id="passkey-label" name="label" maxlength="80" placeholder="Passkey" autofocus>
+                </div>
+                <div class="token-actions">
+                    <button class="btn-secondary" type="button">Cancel</button>
+                    <button class="btn-primary" type="submit">Create Passkey</button>
+                </div>
+                <div class="error" role="status"></div>
+            </form>
+        </dialog>"""
+    return f"""
+    <section class="security-section" id="passkeys" aria-labelledby="passkeys-heading">
+        <div class="general-row">
+            <h3 id="passkeys-heading">Passkeys</h3>
+            {add_control}
+        </div>
+        {listing}
+        {add_form}
+        {passkey_script() if can_add else ""}
+    </section>"""
+
+
 def valid_datetime_local_string(value):
     if value == "":
         return True
@@ -233,7 +392,9 @@ def handle_request():
     requested_tab = str(request.args.get("tab") or "").strip()
     history_limit = session_history_limit_value(request.args.get("limit"))
     open_password_modal = str(request.args.get("open") or "").strip().lower() == "password" or forced_password_change
-    active_tab = requested_tab if requested_tab in {"general", "api-keys", "sessions"} else "general"
+    active_tab = requested_tab if requested_tab in {"general", "api-keys", "sessions", "notifications"} else "general"
+    if active_tab == "notifications" and forced_password_change:
+        active_tab = "general"
     if active_tab == "api-keys" and not api_enabled:
         active_tab = "general"
     stored_flash = session.pop("user_settings_flash", "")
@@ -243,6 +404,30 @@ def handle_request():
 
     if request.method == "POST":
         action = str(request.form.get("action") or "").strip()
+        if action == "save_notifications":
+            supplied_token = request.form.get("csrf", "")
+            if forced_password_change or not hmac.compare_digest(
+                notification_csrf_token().encode(), supplied_token.encode(),
+            ):
+                abort(403)
+            values = {row: {channel: f"{row}_{channel}" in request.form for channel in notifications.CHANNELS}
+                      for row in notifications.ROWS}
+            if not broadcast_email_enabled(ctx["settings"]):
+                saved = saved_notification_preferences(user["id"])
+                for row in notifications.ROWS:
+                    values[row]["email"] = saved[row]["email"]
+            execute("UPDATE users SET notification_preferences=%s WHERE id=%s",
+                    (json.dumps(notifications.preferences(values)), user["id"]))
+            session["user_settings_flash"] = "Notification preferences updated."
+            return redirect("/user/settings?tab=notifications", code=303)
+        if action == "save_low_data_mode":
+            response = redirect("/user/settings", code=303)
+            cookie_options = {"secure": request.is_secure, "httponly": True, "samesite": "Lax"}
+            if request.form.get("low_data_mode") == "1":
+                response.set_cookie(LOW_DATA_COOKIE, "1", max_age=400 * 86400, **cookie_options)
+            else:
+                response.delete_cookie(LOW_DATA_COOKIE, **cookie_options)
+            return response
         active_tab = str(request.form.get("tab") or active_tab).strip()
         if active_tab not in {"general", "api-keys", "sessions"}:
             active_tab = "general"
@@ -255,16 +440,25 @@ def handle_request():
         if action == "save_style":
             theme = str(request.form.get("theme") or "system").strip().lower()
             accent_color = str(request.form.get("accent_color") or "orange").strip().lower()
-            custom_css_allowed = str(ctx["settings"].get("allow_user_custom_css", "1")) == "1"
+            custom_css_allowed = str(ctx["settings"].get("allow_user_custom_css", "0")) == "1"
             custom_css = str(request.form.get("CSS") or "")
+            font_allowed = ctx["settings"].get("allow_user_ui_font") == "1"
+            ui_font = request.form.get("ui_font", user.get("ui_font") or "roboto")
             valid_accents = set(ACCENT_COLORS)
             if theme not in {"system", "light", "dark"} or accent_color not in valid_accents:
                 error_html = '<div class="error">Select a valid theme and accent color.</div>'
+            elif font_allowed and ui_font not in {"roboto", "tahoma"}:
+                error_html = '<div class="error">Select a valid UI font.</div>'
             else:
+                assignments = ["theme=%s", "accent_color=%s"]
+                values = [theme, accent_color]
                 if custom_css_allowed:
-                    execute("UPDATE users SET theme=%s, accent_color=%s, `CSS`=%s WHERE id=%s", (theme, accent_color, custom_css, user.get("id")))
-                else:
-                    execute("UPDATE users SET theme=%s, accent_color=%s WHERE id=%s", (theme, accent_color, user.get("id")))
+                    assignments.append("`CSS`=%s")
+                    values.append(custom_css)
+                if font_allowed:
+                    assignments.append("ui_font=%s")
+                    values.append(ui_font)
+                execute(f"UPDATE users SET {', '.join(assignments)} WHERE id=%s", (*values, user.get("id")))
                 remember_accent_cookie(accent_color)
                 session["user_settings_flash"] = "Style updated."
                 return redirect("/user/settings?tab=general")
@@ -286,7 +480,7 @@ def handle_request():
                     error_html = '<div class="error">The directory could not update your password.</div>'
                     open_password_modal = True
                 else:
-                    return redirect("/user/settings")
+                    return redirect((take_login_redirect() if forced_password_change else "") or "/user/settings")
             elif synced_user:
                 error_html = '<div class="error">To change your password, go through your Single Sign-On provider. Contact your system administrator for more information.</div>'
                 active_tab = "general"
@@ -308,9 +502,18 @@ def handle_request():
                     open_password_modal = True
                 else:
                     password_hash, salt = hash_password_value(new_password)
-                    execute("UPDATE users SET password=%s, salt=%s, require_password_change=0 WHERE id=%s", (password_hash, salt, user.get("id")))
+                    execute(
+                        "UPDATE users SET password=%s, salt=%s, password_changed_at=NOW(), require_password_change=0 WHERE id=%s",
+                        (password_hash, salt, user["id"]),
+                    )
+                    queue_account_security_email(user, "password_changed")
+                    return_path = take_login_redirect() if forced_password_change else ""
+                    if return_path:
+                        session["user_settings_flash"] = "Password updated."
+                        return redirect(return_path)
                     flash = '<div class="flash success">Password updated.</div>'
                     active_tab = "general"
+                    open_password_modal = False
         elif action == "create_api_token" and api_enabled:
             active_tab = "api-keys"
             token_label = str(request.form.get("api_token_label") or "").strip()[:API_TOKEN_LABEL_LENGTH]
@@ -359,38 +562,24 @@ def handle_request():
                 flash = '<div class="flash success">Session ended.</div>'
 
     tabs = ['<a class="subtab-link' + (" active" if active_tab == "general" else "") + '" href="/user/settings?tab=general">General</a>']
+    if not forced_password_change:
+        tabs.append('<a class="subtab-link' + (" active" if active_tab == "notifications" else "") + '" href="/user/settings?tab=notifications">Notifications</a>')
     tabs.append('<a class="subtab-link' + (" active" if active_tab == "sessions" else "") + '" href="/user/settings?tab=sessions">Sessions</a>')
     if api_enabled:
         tabs.append('<a class="subtab-link' + (" active" if active_tab == "api-keys" else "") + '" href="/user/settings?tab=api-keys">API Keys</a>')
     tabs_html = '<div class="subtabs">' + "".join(tabs) + "</div>"
     demo_form_attr = ' onsubmit="openDemoModePopup(\'user-settings\'); return false;"' if demo_mode_enabled() else ""
 
+    password_modal = ""
     if synced_user and not ldap_writable:
         password_body = (
             f'<a class="btn-primary" href="{h(synced_password_change_url)}" target="_blank" rel="noopener noreferrer"><i class="fa-solid fa-arrow-up-right-from-square"></i> Change Password</a>'
             if synced_password_change_url
             else '<p class="muted">To change your password, go through your Single Sign-On provider. Contact your system administrator for more information.</p>'
         )
-        general_panel = f"""
-    <div class="card">
-        <div class="general-row">
-            <div>
-                <h2>Password</h2>
-            </div>
-            {password_body}
-        </div>
-    </div>"""
-        open_password_modal = False
     else:
-        general_panel = f"""
-    <div class="card">
-        <div class="general-row">
-            <div>
-                <h2>Password</h2>
-            </div>
-            <button class="btn-primary" type="button" onclick="openPasswordModal()"><i class="fa-solid fa-key"></i> Change Password</button>
-        </div>
-    </div>
+        password_body = '<button class="btn-primary" type="button" onclick="openPasswordModal()"><i class="fa-solid fa-key" aria-hidden="true"></i> Change Password</button>'
+        password_modal = f"""
     <div id="passwordModal" class="token-modal-backdrop{' active' if open_password_modal else ''}">
         <div class="token-modal">
             <h3>Change Password</h3>
@@ -417,12 +606,38 @@ def handle_request():
         </div>
     </div>"""
 
+    general_panel = ""
+    if active_tab == "general":
+        password_record = query_one("SELECT password_changed_at FROM users WHERE id=%s", (user["id"],)) or {}
+        changed_at = password_record.get("password_changed_at")
+        passkeys_html = ""
+        if passkeys.AVAILABLE and passkeys.local_account(user) and not forced_password_change:
+            passkeys_html = passkeys_section(user, not demo_mode_enabled())
+        general_panel = f"""
+    <div class="card">
+        <h2>Security</h2>
+        <section class="security-section" aria-labelledby="password-heading">
+            <div class="general-row">
+                <div>
+                    <h3 id="password-heading">Password</h3>
+                    <p>Last password change · {h(format_datetime(changed_at) if changed_at else "Unknown")}</p>
+                </div>
+                {password_body}
+            </div>
+        </section>
+        {passkeys_html}
+    </div>
+    {password_modal}"""
+
+    if active_tab == "general" and not forced_password_change:
+        general_panel += email_settings_panel(user, ctx["settings"])
+
     theme_value = str(user.get("theme") or "system").strip().lower()
     if theme_value not in {"system", "light", "dark"}:
         theme_value = "system"
     accent_value = str(user.get("accent_color") or "orange").strip().lower()
     custom_css = str(user.get("CSS") or "")
-    custom_css_allowed = str(ctx["settings"].get("allow_user_custom_css", "1")) == "1"
+    custom_css_allowed = str(ctx["settings"].get("allow_user_custom_css", "0")) == "1"
     accent_choices = (
         ("orange", "Open Paging Orange (Default)", "#C8654C"),
         ("generated-purple", "Generated Purple", "#BB86FC"),
@@ -456,6 +671,17 @@ def handle_request():
                     <textarea id="custom_css" name="CSS"{' disabled' if custom_css_disabled else ''}>{h(custom_css)}</textarea>
                 </div>
             </details>"""
+    font_field = ""
+    if ctx["settings"].get("allow_user_ui_font") == "1":
+        tahoma = user.get("ui_font") == "tahoma"
+        font_field = f"""
+            <div class="field">
+                <label for="ui_font">UI font</label>
+                <select id="ui_font" name="ui_font">
+                    <option value="roboto"{" selected" if not tahoma else ""}>Roboto</option>
+                    <option value="tahoma"{" selected" if tahoma else ""}>Tahoma</option>
+                </select>
+            </div>"""
     general_panel += f"""
     <div class="card">
         <h2>Style</h2>
@@ -466,6 +692,7 @@ def handle_request():
                 <label for="theme">Theme</label>
                 <select id="theme" name="theme">{theme_options}</select>
             </div>
+            {font_field}
             <div class="field">
                 <label for="accent_color_button">Accent Color</label>
                 <input id="accent_color" name="accent_color" type="hidden" value="{h(accent_value)}">
@@ -481,6 +708,22 @@ def handle_request():
             <div class="form-actions">
                 <button class="btn-primary" id="styleSaveButton" type="submit"><i class="fa-solid fa-save"></i> Save</button>
             </div>
+        </form>
+    </div>"""
+
+    general_panel += f"""
+    <div class="card">
+        <h2>Preferences</h2>
+        <form class="general-row low-data-preference" method="POST" action="/user/settings">
+            <input type="hidden" name="action" value="save_low_data_mode">
+            <div>
+                <label id="low-data-label" for="low-data-mode">Low-data mode</label>
+                <p id="low-data-description">When enabled, media will not be automatically downloaded to save bandwidth. This setting only applies per device. Audio from broadcasts will still automatically play if your device supports it.</p>
+            </div>
+            <label class="switch low-data-switch">
+                <input type="checkbox" role="switch" id="low-data-mode" name="low_data_mode" value="1" aria-labelledby="low-data-label" aria-describedby="low-data-description" onchange="this.form.submit()"{' checked' if low_data_mode_enabled() else ''}>
+                <span class="slider"></span>
+            </label>
         </form>
     </div>"""
 
@@ -822,7 +1065,8 @@ document.addEventListener('click', function(event) {
 {flash}{error_html}
 {tabs_html}
 {general_panel if active_tab == "general" else ""}
+{notification_panel(user["id"], broadcast_email_enabled(ctx["settings"])) if active_tab == "notifications" else ""}
 {api_panel if active_tab == "api-keys" and api_enabled else ""}
 {sessions_panel if active_tab == "sessions" else ""}
 {script}"""
-    return legacy_page("User Settings", ctx, "user-settings", USER_SETTINGS_STYLE, content)
+    return legacy_page("User Settings", ctx, "user-settings", USER_SETTINGS_STYLE + PASSKEY_DIALOG_STYLE, content)
