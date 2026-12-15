@@ -53,6 +53,10 @@ FRAME_SCRIPT = r"""
   window.addEventListener('message', function(event) {
     if (event.origin !== window.location.origin) return;
     if (!event.data) return;
+    if (event.data.type === 'ops-endpoint-saved' && frame && event.source === frame.contentWindow) {
+      window.location.replace('/admin/manage-endpoints');
+      return;
+    }
     if (event.data.type === 'ops-frame-height-lock') {
       heightLocked = true;
       return;

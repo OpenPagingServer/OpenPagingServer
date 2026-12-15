@@ -5167,6 +5167,19 @@ document.querySelectorAll('.server-host').forEach(input => {{
 </script>"""
 
 
+def sip_outbound_trunk_saved(page, user):
+    return page("Endpoint Saved", """
+<script>
+if (window.parent === window) {
+  window.location.replace('/admin/manage-endpoints');
+} else {
+  window.parent.postMessage({type: 'ops-endpoint-saved'}, window.location.origin);
+}
+</script>
+<p>Endpoint saved. <a href="/admin/manage-endpoints" target="_top">Return to Manage Endpoints</a>.</p>
+""", "endpoints", user)
+
+
 def sip_runtime_refresh():
     try:
         import sip.index as sip_index
@@ -5302,8 +5315,7 @@ class BuiltinSipTrunksWeb:
                             values["outbound_nat"],
                         ),
                     )
-                    sip_runtime_refresh()
-                    return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+                    return sip_outbound_trunk_saved(page, user)
             elif form_type == "number":
                 values = sip_number_form_values()
                 values["name"] = request.form.get("name", "").strip()
@@ -5517,8 +5529,7 @@ class BuiltinSipTrunksWeb:
                                 row_id,
                             ),
                         )
-                        sip_runtime_refresh()
-                        return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+                        return sip_outbound_trunk_saved(page, user)
                     row.update(values)
                 else:
                     name = request.form.get("name", "").strip()
