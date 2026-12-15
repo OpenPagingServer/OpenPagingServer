@@ -6,7 +6,7 @@ from endpoints import sip_trunk_output_choices
 from sip import wakeup
 from srv.web.app import (
     abort, can_schedule_wakeup_calls, db, demo_mode_enabled, h, legacy_page,
-    legacy_user_context, query_all, redirect, request, require_user, session,
+    legacy_user_context, locale_datetime_text, query_all, redirect, request, require_user, session,
     wakeup_feature_available,
 )
 from srv.web.pages.broadcasts.index import BROADCASTS_STYLE
@@ -95,7 +95,7 @@ def handle_request():
         </form>"""
         table_rows.append(f"""
         <div class="broadcast-row" role="row">
-          <div class="broadcast-cell" role="cell" data-label="Date/Time">{h(local.strftime("%Y-%m-%d %H:%M %Z"))}</div>
+          <div class="broadcast-cell" role="cell" data-label="Date/Time">{h(locale_datetime_text(local, seconds=False))} {h(local.tzname())}</div>
           <div class="broadcast-cell" role="cell" data-label="Destination">{h(row["destination"])} · {h(trunk_name)}</div>
           <div class="broadcast-cell" role="cell">{delete}</div>
         </div>""")

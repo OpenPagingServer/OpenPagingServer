@@ -293,10 +293,7 @@ function formatDashTimestamps(root) {
     var iso = raw.replace(' ', 'T');
     var date = new Date(iso);
     if (isNaN(date.getTime())) return;
-    el.textContent = date.toLocaleString(undefined, {
-      year: 'numeric', month: 'short', day: 'numeric',
-      hour: 'numeric', minute: '2-digit'
-    });
+    el.textContent = OpsRegionalTime.dateTime(date, {seconds: false});
   });
 }
 var dashHash = window.__DASH_HASH__;

@@ -1,6 +1,7 @@
 from srv.broadcast_engagement import form_value
 from srv.web.app import *
 from srv.web.font_support import normalize_message_font
+from srv.web.pages.messages.recipients import recipient_groups
 from srv.web.pages.messages.form_common import (
     MARKDOWN_ASSETS,
     long_message_editor_html,
@@ -16,6 +17,8 @@ from srv.web.pages.messages.form_common import (
     message_variable_field_html,
     message_variable_guide_html,
     message_multiline_text,
+    public_message_fields_html,
+    public_message_from_form,
     message_font_field_html,
     vendor_specific_editor_html,
     vendor_specific_from_form,
@@ -71,6 +74,8 @@ def handle_request():
                     updates["shortmessage"] = shortmessage
                 if "longmessage" in columns:
                     updates["longmessage"] = longmessage
+                if "public_message" in columns:
+                    updates["public_message"] = public_message_from_form(request.form)
                 if "color" in columns:
                     color = request.form.get("color", "").strip().lstrip("#").upper()
                     if color and not re.fullmatch(r"[A-F0-9]{6}", color):
@@ -131,6 +136,7 @@ def handle_request():
     "Short Message",
     f'<input type="text" name="shortmessage" id="shortmessage" class="form-control" value="{h(row.get("shortmessage"))}">',
     "Enter the short text message. Usually shown on previews and on wall-mounted devices. This should be brief. You can use variables.",
+    without_divider=True,
 )}
 {message_variable_field_html(
     "longmessage",
@@ -138,6 +144,7 @@ def handle_request():
     long_message_editor_html(row.get("longmessage")),
     'Enter the long text message. Usually shown on apps, and in a "more details" section. This should contain as much information as a user would need to know about the situation or incident associated with the message.',
 )}
+{public_message_fields_html(row.get("public_message"), form=request.form if request.method == "POST" else None)}
 {message_icon_field_html(row.get("icon") or "")}
 {message_image_field_html(row.get("image") or "")}
 {message_font_field_html(row.get("font") or "")}
@@ -196,5 +203,5 @@ def handle_request():
             </div>
         </form>
     </div>
-{message_variable_guide_html() if (show_visual or show_audio) else ""}"""
+{message_variable_guide_html(recipient_groups=recipient_groups(user)) if (show_visual or show_audio) else ""}"""
     return legacy_page("Edit Message", ctx, "messages", MESSAGE_FORM_STYLE, content, MESSAGE_FORM_SCRIPT, MARKDOWN_ASSETS)

@@ -149,7 +149,7 @@ function mount(source) {
     const createState = () => EditorState.create({doc: parser.parse(source.value), plugins: editorPlugins()});
     const view = new EditorView(editor, {
         state: createState(),
-        attributes: {role: "textbox", "aria-label": "Long Message", "aria-multiline": "true"},
+        attributes: {role: "textbox", "aria-label": source.labels?.[0]?.textContent.trim() || "Long Message", "aria-multiline": "true"},
         dispatchTransaction(transaction) {
             view.updateState(view.state.apply(transaction));
             if (transaction.docChanged) {

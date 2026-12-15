@@ -102,6 +102,7 @@
 .plugin-close { width: 40px; height: 40px; padding: 0; border: none; flex: none; font-size: 1.4rem; }
 .plugin-permission.md-checkbox-container { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: .85rem; align-items: center; padding: .65rem 0; color: var(--plugin-text); }
 .plugin-permission small { display: block; margin-top: .25rem; color: var(--plugin-muted); }
+.plugin-permission .plugin-permission-risk { color: var(--plugin-error); }
 .plugin-permission-icon { color: var(--plugin-muted); text-align: center; width: 1.25rem; }
 .plugin-permission input:focus-visible + .md-checkmark { outline: 2px solid var(--plugin-primary); outline-offset: 3px; }
 .plugin-permission input:disabled + .md-checkmark { opacity: .6; }

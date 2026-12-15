@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlsplit
 from xml.sax.saxutils import escape
 
 from broadcasts import image_web_url, message_markdown_tokens, read_message_image
-from srv.web.app import ASSET_DIR, WEB_STATIC_DIR, asset_path, truthy
+from srv.web.app import ASSET_DIR, WEB_STATIC_DIR, asset_path, locale_datetime_text, truthy
 
 
 def report_logo(settings):
@@ -65,7 +65,8 @@ def report_time(value):
             value = datetime.fromisoformat(str(value or ""))
         except ValueError:
             return ""
-    return value.astimezone().strftime("%b %d, %Y at %I:%M:%S %p %Z")
+    local = value.astimezone()
+    return f"{locale_datetime_text(local)} {local:%Z}"
 
 
 def fontconfig_faces():

@@ -605,10 +605,9 @@ def create_ssl_context(certificates, certificate_loader=None):
 
     def load_contexts(records):
         loaded = []
-        now = time.time()
         for record in records or []:
             validity = certificate_validity(record)
-            if validity is None or validity[0] > now:
+            if validity is None:
                 continue
             valid_from, expires_at = validity
             certfile = str(record.get("certificate_path") or "").strip()
@@ -651,14 +650,16 @@ def create_ssl_context(certificates, certificate_loader=None):
             return context_state["contexts"]
 
     def context_for_hostname(hostname):
+        contexts = current_contexts()
         now = time.time()
         expired_context = None
-        for names, candidate, _, expires_at in current_contexts():
-            if any(hostname_matches(name, hostname) for name in names):
-                if now < expires_at:
-                    return candidate
-                if expired_context is None:
-                    expired_context = candidate
+        for names, candidate, valid_from, expires_at in contexts:
+            if now < valid_from or not any(hostname_matches(name, hostname) for name in names):
+                continue
+            if now < expires_at:
+                return candidate
+            if expired_context is None:
+                expired_context = candidate
         return expired_context
 
     def select_context(sock, server_name, _initial_context):
@@ -1063,12 +1064,25 @@ def build_servers(settings):
     return servers
 
 
+def start_ntp_worker(connect):
+    try:
+        from ntpd import server as ntp_server
+
+        return ntp_server.start(connect)
+    except Exception as exc:
+        print_developer_log(f"Could not start the optional NTP worker: {exc}", flush=True)
+        return None
+
+
 def main():
     integrity = IntegrityGuard(BASE_DIR)
     settings = read_web_settings()
     specs = build_servers(settings)
     if not specs:
         print_developer_log("webd disabled because both web and API listeners are off", flush=True)
+        ntp_thread = start_ntp_worker(db)
+        if ntp_thread is not None:
+            ntp_thread.join()
         return 0
 
     from clientd import ensure_clientd_ipc_started
@@ -1096,6 +1110,7 @@ def main():
                 thread.start()
                 running.append((server, thread))
             if not failed:
+                start_ntp_worker(db)
                 for _server, thread in running:
                     thread.join()
                 return 0

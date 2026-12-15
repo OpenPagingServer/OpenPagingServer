@@ -1,3 +1,5 @@
+from datetime import time as clock_time
+
 from srv.web.app import *
 from srv.web.pages.bells.bell_helpers import bells_demo_return, bells_page, days_summary, schedule_or_404, schedule_settings_card
 import re
@@ -103,7 +105,12 @@ def render_bells_ui(scope_schedule_id, post_path, hidden_fields, demo=False, act
         else:
             for idx, event in enumerate(list_events):
                 eid = int(event["id"])
-                time_str = h(str(event["fire_time"]))
+                fire_time = str(event["fire_time"])
+                try:
+                    fire_time = locale_time_text(clock_time.fromisoformat(fire_time.zfill(8)))
+                except ValueError:
+                    pass
+                time_str = h(fire_time)
                 audio_str = h(event.get("audio") or "")
                 days_str = h(event.get("days_of_week") or "")
                 border = 'border-bottom: 1px solid var(--border, rgba(128,128,128,0.2));' if idx < len(list_events) - 1 else ''

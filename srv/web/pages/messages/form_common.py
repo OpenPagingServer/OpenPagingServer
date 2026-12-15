@@ -10,6 +10,7 @@ from broadcasts import (
     raster_image_metadata,
     message_expiration_state,
     parse_vendor_specific,
+    public_message_values,
     safe_module_key,
     serialize_message_expiration,
     serialize_vendor_specific,
@@ -41,11 +42,11 @@ MARKDOWN_STYLESHEET = '<link rel="stylesheet" href="/assets/message-markdown.css
 MARKDOWN_ASSETS = MARKDOWN_STYLESHEET + '\n<script defer src="/assets/message-markdown.js"></script>'
 
 
-def long_message_editor_html(value, *, maxlength=None):
+def long_message_editor_html(value, *, maxlength=None, field_id="longmessage"):
     markdown = escape("" if value is None else str(value))
     length_limit = f' maxlength="{maxlength}"' if type(maxlength) is int and maxlength > 0 else ""
     return (
-        '<textarea name="longmessage" id="longmessage" data-markdown-editor '
+        f'<textarea name="{h(field_id)}" id="{h(field_id)}" data-markdown-editor '
         f'class="form-control textarea-long" rows="7" wrap="soft"{length_limit}>\n{markdown}</textarea>'
     )
 
@@ -80,6 +81,9 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 .btn-primary:disabled,.btn-primary:disabled:hover { background:#DADCE0; color:#5F6368; cursor:not-allowed; }
 .form-group { margin-bottom: 18px; padding-bottom: 12px; border-bottom: 1px solid #F0F0F0; }
 .form-group:last-child { border-bottom: none; margin-bottom: 0; padding-bottom: 0; }
+.form-group.message-no-divider { border-bottom: 0; padding-bottom: 0; }
+.public-message-fields { padding-top: 12px; }
+.message-recipient-names { display: grid; gap: 12px; max-height: 250px; overflow-y: auto; margin-top: 10px; }
 .form-group label.main-label { display: block; margin-bottom: 4px; font-weight: 500; font-size: 1.1em; }
 .form-control { width: 100%; padding: 10px; border: 1px solid #DDD; border-radius: 4px; box-sizing: border-box; background: #FFF; color: #000; font-family: inherit; }
 #shortmessage { font-family: var(--message-preview-font, inherit); }
@@ -994,12 +998,17 @@ const variableWizardTitles = {
     'date+time': 'Date + Time',
     'time': 'Time',
     'sender': 'Sender',
-    'api': 'API'
+    'api': 'API',
+    'recipients': 'Recipients'
 };
+const publicMessageToggle = document.getElementById('usePublicMessage');
+publicMessageToggle?.addEventListener('change', () => {
+    document.getElementById('publicMessageFields').hidden = !publicMessageToggle.checked;
+});
 function openVariableGuide(fieldId) {
     activeVariableFieldId = fieldId || '';
     const statusChoice = document.getElementById('messageVariableStatusChoice');
-    if (statusChoice) statusChoice.style.display = (activeVariableFieldId === 'shortmessage') ? 'none' : '';
+    if (statusChoice) statusChoice.style.display = (['shortmessage', 'public_shortmessage'].includes(activeVariableFieldId)) ? 'none' : '';
     const modal = document.getElementById('messageVariableModal');
     const backdrop = document.getElementById('messageVariableBackdrop');
     if (modal) modal.classList.add('open');
@@ -1093,6 +1102,16 @@ function insertVariableWithOption(baseKey, optionValue) {
         return;
     }
     insertVariableSnippet('${' + key + ':' + option + '}');
+}
+function insertRecipientsVariable() {
+    const options = new URLSearchParams();
+    if (document.getElementById('messageRecipientsAnd').checked) options.set('and', '1');
+    if (document.getElementById('messageRecipientsExcludeWidgets').checked) options.set('exclude_web_widgets', '1');
+    document.querySelectorAll('#messageRecipientNames [data-recipient-group]').forEach((input) => {
+        const label = input.value.trim();
+        if (label) options.set('group.' + input.dataset.recipientGroup, label);
+    });
+    insertVariableWithOption('recipients', options.toString());
 }
 function insertApiVariable() {
     const url = variableFieldValue('messageVariableApiUrl');
@@ -1338,14 +1357,15 @@ def message_font_field_html(selected=""):
 '''
 
 
-def message_variable_field_html(field_id, label, control_html, help_text=""):
+def message_variable_field_html(field_id, label, control_html, help_text="", *, without_divider=False):
     help_html = f'<p class="help-text">{help_text}</p>' if help_text else ""
     wrap_class = "message-variable-wrap"
-    if field_id == "shortmessage":
+    if field_id in {"shortmessage", "public_shortmessage"}:
         wrap_class += " message-variable-wrap-short"
-    elif field_id == "longmessage":
+    elif field_id in {"longmessage", "public_longmessage"}:
         wrap_class += " message-variable-wrap-long"
-    return f"""            <div class="form-group">
+    group_class = "form-group message-no-divider" if without_divider else "form-group"
+    return f"""            <div class="{group_class}">
                 <label class="main-label" for="{h(field_id)}">{h(label)}</label>
                 {help_html}
                 <div class="{wrap_class}">
@@ -1354,6 +1374,45 @@ def message_variable_field_html(field_id, label, control_html, help_text=""):
                 </div>
             </div>
 """
+
+
+def public_message_form_fields(form):
+    if "use_public_message" not in form:
+        return None
+    return {
+        "shortmessage": form.get("public_shortmessage", ""),
+        "longmessage": message_multiline_text(form.get("public_longmessage", "")),
+    }
+
+
+def public_message_from_form(form):
+    fields = public_message_form_fields(form)
+    return json.dumps(fields) if fields is not None else None
+
+
+def public_message_fields_html(saved=None, *, form=None):
+    fields = public_message_values(saved) if form is None else public_message_form_fields(form)
+    checked = " checked" if fields is not None else ""
+    hidden = "" if fields is not None else " hidden"
+    values = fields or {}
+    short_field = (
+        '<input type="text" id="public_shortmessage" name="public_shortmessage" class="form-control" '
+        f'value="{h(values.get("shortmessage", ""))}">'
+    )
+    short_html = message_variable_field_html("public_shortmessage", "Public Short Message", short_field, without_divider=True)
+    long_html = message_variable_field_html(
+        "public_longmessage", "Public Long Message", long_message_editor_html(values.get("longmessage"), field_id="public_longmessage"),
+    )
+    return f"""<section class="form-group">
+<label class="md-checkbox-container">
+    <input type="checkbox" name="use_public_message" id="usePublicMessage" value="1"
+           aria-controls="publicMessageFields" aria-describedby="publicMessageDescription"{checked}>
+    <span class="md-checkmark" aria-hidden="true"></span>
+    <span>Use a separate message for public endpoints</span>
+</label>
+<p class="help-text" id="publicMessageDescription">Use a separate message for web widgets. For example, the main message may say to take action, while the public messages simply states the current incident.</p>
+<div class="public-message-fields" id="publicMessageFields"{hidden}>{short_html}{long_html}</div>
+</section>"""
 
 
 def material_radio_group_html(name, options, selected="", onchange="", required=False):
@@ -1372,7 +1431,17 @@ def material_radio_group_html(name, options, selected="", onchange="", required=
     return '<div class="md-radio-group">\n' + "\n".join(rows) + "\n                </div>"
 
 
-def message_variable_guide_html(extra_choices_html=""):
+def message_variable_guide_html(extra_choices_html="", *, recipient_groups=()):
+    recipient_names = "".join(
+        f'<label class="message-variable-row"><span>{h(group.get("name") or group["id"])}</span>'
+        f'<input type="text" class="form-control" data-recipient-group="{h(group["id"])}"></label>'
+        for group in recipient_groups
+    )
+    recipient_name_options = (
+        f'<details><summary>Use different names for recipient groups</summary>'
+        f'<div class="message-recipient-names" id="messageRecipientNames">{recipient_names}</div></details>'
+        if recipient_names else ""
+    )
     return f"""
     <div id="messageVariableBackdrop" class="message-variable-modal-backdrop" onclick="closeVariableGuide()"></div>
     <div id="messageVariableModal" class="message-variable-modal" role="dialog" aria-modal="true" aria-labelledby="messageVariableTitle">
@@ -1389,6 +1458,7 @@ def message_variable_guide_html(extra_choices_html=""):
                 <button type="button" class="message-variable-choice" onclick="openVariableWizard('date+time')">Date + Time</button>
                 <button type="button" class="message-variable-choice" onclick="openVariableWizard('time')">Time</button>
                 <button type="button" class="message-variable-choice" onclick="openVariableWizard('sender')">Sender</button>
+                <button type="button" class="message-variable-choice" onclick="openVariableWizard('recipients')">Recipients</button>
                 <button type="button" class="message-variable-choice" onclick="openVariableWizard('api')">API</button>
                 <button type="button" class="message-variable-choice" onclick="openVariableWizard('productname')">Product Name</button>
                 {extra_choices_html}
@@ -1513,6 +1583,23 @@ def message_variable_guide_html(extra_choices_html=""):
                             <span class="message-variable-preview">${{sender:[USERNAME]}}</span>
                         </button>
                     </div>
+                </div>
+            </div>
+
+            <div class="message-variable-wizard" data-variable-key="recipients">
+                {recipient_name_options}
+                <label class="md-checkbox-container">
+                    <input type="checkbox" id="messageRecipientsExcludeWidgets">
+                    <span class="md-checkmark" aria-hidden="true"></span>
+                    <span>Exclude groups that only contain Web Widgets</span>
+                </label>
+                <label class="md-checkbox-container">
+                    <input type="checkbox" id="messageRecipientsAnd">
+                    <span class="md-checkmark" aria-hidden="true"></span>
+                    <span>Add “and” before the last recipient</span>
+                </label>
+                <div class="message-variable-actions">
+                    <button type="button" class="message-variable-primary" onclick="insertRecipientsVariable()">Insert Variable</button>
                 </div>
             </div>
 

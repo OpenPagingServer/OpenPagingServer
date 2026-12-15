@@ -28,6 +28,7 @@ STATUS_PAGE = """
 <html lang="en" data-status-accent="{accent}">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="5">
 <title>{title}</title>
 <style>
 @font-face{font-family:Roboto;src:url(data:font/woff2;base64,{font}) format("woff2");font-weight:100 900;font-display:swap}
@@ -52,7 +53,7 @@ details{margin-top:1.5rem}
 """.replace("{font}", STATUS_FONT).replace("{accents}", STATUS_ACCENTS)
 ERROR_PAGE = STATUS_PAGE.replace("{content}", """\
 <h1>System integrity compromised</h1>
-<p>A modification to this application's code has been made while running. This may have been the result of a manual system update or unauthorized access. Changing system code while running can cause errors or introduce security issues. Contact your system administrator for help. The service will need to be restarted in order to continue using it.</p>
+<p>The server's code changed while the server was running. This may have been the result of a manual system update or unauthorized access. Changing system code while running can cause errors or introduce security issues. Contact your system administrator for help. The service will need to be restarted in order to continue using it.</p>
 <a class="status-button" href="">Try again</a>
 {advanced}""")
 ADVANCED_OPTIONS = """

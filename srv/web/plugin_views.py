@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from functools import lru_cache
 from zoneinfo import available_timezones
 
-from flask import abort, current_app, redirect, request, session, url_for
+from flask import abort, current_app, redirect, request, send_file, session, url_for
 
 from srv import plugins
 from srv.web.app import (
@@ -22,6 +22,7 @@ PLUGIN_STYLE = '<link rel="stylesheet" href="/assets/plugins.css">'
 PERMISSION_ICONS = {
     "local_network": "network-wired", "internet": "globe", "sip": "phone",
     "broadcast_view": "eye", "broadcast_manage": "tower-broadcast",
+    "assets": "folder", "usb": "usb", "sound_card": "volume-high", "code_patches": "code",
     "filesystem": "folder-open", "sql": "database", "shell": "terminal",
 }
 PLUGIN_TRUST_NOTICE = (
@@ -66,11 +67,23 @@ def management_action():
             raise ValueError("Select an .opsplugin file.")
         plugins.upload(upload.stream.read(plugins.MAX_PACKAGE + 1))
         return
-    if operation not in {"enable", "disable"}:
+    if operation not in {"enable", "disable", "download_patch"}:
         abort(400)
     package, state = plugins.load(request.form.get("plugin_id", ""))
     if not package or request.form.get("plugin_digest") != package.digest:
         raise ValueError("The plugin package changed. Review its permissions before continuing.")
+    if operation == "download_patch":
+        import io
+
+        grants = plugins.active_grants(package, state) or set()
+        plugins.require(grants, "code_patches")
+        name = request.form.get("patch_name", "")
+        if name not in package.patches:
+            abort(404)
+        response = send_file(io.BytesIO(package.patches[name]), mimetype="application/octet-stream",
+                             as_attachment=True, download_name=name)
+        response.cache_control.no_store = True
+        return response
     grants = None
     if operation == "enable":
         grants = set(request.form.getlist("plugin_permission")) | plugins.required_permissions(package)
@@ -78,7 +91,8 @@ def management_action():
 
 
 def icon(name):
-    return f'<i class="fa-solid fa-{name}" aria-hidden="true"></i>'
+    style = "fa-brands" if name == "usb" else "fa-solid"
+    return f'<i class="{style} fa-{name}" aria-hidden="true"></i>'
 
 
 def png_icon(data, size=None):
@@ -89,22 +103,37 @@ def png_icon(data, size=None):
 
 def permissions_html(package, active):
     required = plugins.required_permissions(package)
-    selected = {key for key in package.permissions if not plugins.PERMISSIONS[key][2]} if active is None else active
+    selected = active if active is not None else {
+        key for key in package.permissions if not plugins.dangerous_permission(package, key)
+    }
     rows = []
-    for key, (label, _, dangerous) in plugins.PERMISSIONS.items():
+    for key, (label, _requirable, _dangerous) in plugins.PERMISSIONS.items():
         if key not in package.permissions:
             continue
         mandatory = key in required
         checked = mandatory or key in selected
         attrs = (" checked" if checked else "") + (" disabled" if mandatory else "")
-        warning = f' data-plugin-warning="{h(plugins.DANGEROUS_WARNING)}"' if dangerous else ""
+        dangerous = plugins.dangerous_permission(package, key)
+        warning_text = plugins.DANGEROUS_WARNING
+        if key == "code_patches":
+            warning_text += "\n\n" + plugins.CODE_PATCH_WARNING
+        warning = f' data-plugin-warning="{h(warning_text)}"' if dangerous else ""
         confirmation = ""
         if dangerous:
             disabled = "" if checked else " disabled"
             confirmation = (f'<input type="hidden" name="plugin_confirmed" value="{key}"'
                             f' data-confirmation="{key}"{disabled}>')
-        detail = "Required" if mandatory else ""
-        detail_html = f"<small>{detail}</small>" if detail else ""
+        details = ["Required"] if mandatory else []
+        if key == "usb":
+            if package.usb_all:
+                details.append("All USB devices")
+            else:
+                details.append(", ".join(f"{vendor:04x}:{product:04x}" for vendor, product in sorted(package.usb_devices)))
+        if key == "code_patches" and package.patches:
+            details.append(", ".join(package.patches))
+        detail_html = "".join(f"<small>{h(detail)}</small>" for detail in details)
+        if key == "code_patches":
+            detail_html += f'<small class="plugin-permission-risk">{h(plugins.CODE_PATCH_WARNING)}</small>'
         rows.append(f"""
         <label class="plugin-permission md-checkbox-container">
             <input type="checkbox" name="plugin_permission" value="{key}"{attrs}{warning}>
@@ -143,6 +172,13 @@ def management_html(error=""):
                 f'{icon("arrow-up-right-from-square")}{h(title)}</a>' for slug, title in package.pages.items()
                 if slug not in package.unlisted_pages
             ) + "</div>"
+            if "code_patches" in active and package.patches:
+                buttons = "".join(
+                    f'<button class="plugin-button" name="patch_name" value="{h(name)}">'
+                    f'{icon("download")} {h(name)}</button>' for name in package.patches
+                )
+                links += (f'<form class="plugin-pages" method="post">{fields}'
+                          f'<input type="hidden" name="plugin_operation" value="download_patch">{buttons}</form>')
             disable = f'<form method="post">{fields}<button class="plugin-button plugin-disable" name="plugin_operation" value="disable">{icon("toggle-on")} Disable</button></form>'
         sip_notice = ""
         if active and "sip" in active and plugins.SIP_CONTROL_GRANT not in active:

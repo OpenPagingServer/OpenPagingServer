@@ -2305,7 +2305,7 @@ document.addEventListener('DOMContentLoaded', function() {
             const mode = sync.source === 'manual' ? 'manually' : 'automatically';
             if (sync.state === 'complete' && sync.finished_at) {
                 const users = sync.count === 1 ? 'user' : 'users';
-                const finished = new Date(sync.finished_at).toLocaleString();
+                const finished = OpsRegionalTime.dateTime(new Date(sync.finished_at));
                 syncActivity.textContent = `Last synced ${sync.count} ${users} ${mode} at ${finished}.`;
             } else {
                 syncActivity.textContent = sync.message || 'LDAP sync is running ' + mode + '…';

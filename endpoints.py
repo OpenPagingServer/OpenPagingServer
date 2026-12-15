@@ -65,6 +65,7 @@ from group_features import (
     regular_group_targets,
 )
 from srv import developer_log_message, developer_mode_enabled, developer_short_message
+from srv import web_widget
 from srv.bell_feature import read_bells_enabled
 from sip import wakeup
 from broadcasts import filter_message_markdown
@@ -954,7 +955,7 @@ def discover_endpoint_modules(extract_if_trusted=False):
     if not developer_mode_enabled() or not DEVELOPER_MODULE_DIR.is_dir():
         return modules
 
-    reserved = {"siptrunks", MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE}
+    reserved = {"siptrunks", MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE, web_widget.MODULE}
     reserved.update(name.casefold() for name, info in modules.items() if info.get("trusted"))
     for folder in sorted(DEVELOPER_MODULE_DIR.iterdir()):
         name = folder.name
@@ -12092,8 +12093,7 @@ class SoundCardStandbyOutput:
         self.key = self.row_id
         self.lock = threading.Lock()
         self.playback = SoundCardPlayback(row, INTERNAL_STREAMING_CODEC_PCM)
-        self.standby = StandbyEngine(sound_card_output_standby_row(row))
-        self.standby.start()
+        self.standby = build_standby_engine(sound_card_output_standby_row(row))
         self.sources = {}
         self.active_broadcasts = {}
         self.active_check_at = 0.0
@@ -12145,14 +12145,30 @@ class SoundCardStandbyOutput:
         if source is not None:
             source.close()
 
-    def receive_audio(self, stream_id, chunk):
-        pcm = coerce_endpoint_pcm_audio(chunk)
-        if not pcm:
-            return
+    def finish_source(self, stream_id):
         with self.lock:
             source = self.sources.get(stream_id)
         if source is not None:
+            source.close()
+
+    def receive_audio(self, stream_id, chunk, codec):
+        with self.lock:
+            source = self.sources.get(stream_id)
+        if source is not None:
+            pcm = chunk if internal_streaming_uses_pcm(codec) else b"".join(
+                ulaw_to_endpoint_pcm(chunk[offset:offset + ULAW_FRAME_BYTES].ljust(ULAW_FRAME_BYTES, b"\xff"))
+                for offset in range(0, len(chunk), ULAW_FRAME_BYTES)
+            )
             source.receive_audio(pcm)
+
+    def queue_plugin_audio(self, pcm):
+        source = MulticastRTPSource(instant_ready=True)
+        source.partial_frame.extend(pcm)
+        source.close()
+        with self.lock:
+            if self.stop_event.is_set() or sum(str(key).startswith("plugin:") for key in self.sources) >= 16:
+                raise ValueError("The sound card output is busy.")
+            self.sources[f"plugin:{uuid.uuid4().hex}"] = source
 
     def register_broadcast(self, broadcast_id, priority, klass, metadata):
         broadcast_id = str(broadcast_id or "").strip()
@@ -12213,9 +12229,13 @@ class SoundCardStandbyOutput:
         best_audio = None
         best_any = None
         with self.lock:
-            sources = list(self.sources.values())
-        for source in sources:
-            frame, _finished = source.next_frame()
+            sources = list(self.sources.items())
+        for stream_id, source in sources:
+            frame, finished = source.next_frame()
+            if finished:
+                with self.lock:
+                    if self.sources.get(stream_id) is source:
+                        del self.sources[stream_id]
             if frame is not None:
                 message_frames.append(frame)
                 order = MESSAGE_PRIORITY_ORDER.get(source.priority, 1)
@@ -12256,8 +12276,10 @@ class SoundCardStandbyOutput:
                     break
                 if has_sources:
                     self.last_active = time.monotonic()
-                elif standby is None and time.monotonic() - self.last_active >= MULTICAST_RTP_IDLE_SECONDS:
-                    break
+                elif time.monotonic() - self.last_active >= MULTICAST_RTP_IDLE_SECONDS:
+                    with self.lock:
+                        if self.standby is None and not self.sources:
+                            self.stop_event.set()
                 next_send += MULTICAST_RTP_FRAME_MS / 1000.0
                 delay = next_send - time.monotonic()
                 if delay > 0:
@@ -12266,6 +12288,7 @@ class SoundCardStandbyOutput:
                     next_send = time.monotonic()
         finally:
             with self.lock:
+                self.stop_event.set()
                 standby = self.standby
                 self.standby = None
             self.playback.close()
@@ -12304,56 +12327,36 @@ class BuiltinSoundCardModule:
         self.input_manager.start()
         self.output_manager.start()
 
-    def ensure_output_channel(self, row, force_linein_broadcast=False):
-        row_id = str((row or {}).get("id") or "")
-        config_row = sound_card_output_standby_row(row)
-        if standby_config_key(config_row) is None and not force_linein_broadcast:
-            return None
+    def ensure_output_channel(self, row):
+        row_id = str(row["id"])
         with self.lock:
             channel = self.output_channels.get(row_id)
-        if channel is not None and not channel.stop_event.is_set():
+            if channel is not None:
+                return None if channel.stop_event.is_set() else channel
+            try:
+                channel = SoundCardStandbyOutput(row, self._remove_output_channel)
+            except Exception as exc:
+                log(f"sound card output start failed endpoint={row_id}: {exc}")
+                return None
+            self.output_channels[row_id] = channel
             return channel
-        try:
-            channel = SoundCardStandbyOutput(row, self._remove_output_channel)
-        except Exception as exc:
-            log(f"sound card standby start failed endpoint={row_id}: {exc}")
-            return None
-        with self.lock:
-            existing = self.output_channels.get(row_id)
-            if existing is None or existing.stop_event.is_set():
-                self.output_channels[row_id] = channel
-                return channel
-        channel.stop()
-        return existing
 
     def _manage_outputs(self):
         while not self.output_manager_stop.is_set():
             try:
                 rows = [row for row in sound_card_rows() if str(row.get("direction") or "output") == "output"] if sound_system_is_enabled() else []
-                wanted = {}
-                for row in rows:
-                    config_row = sound_card_output_standby_row(row)
-                    if standby_config_key(config_row) is not None:
-                        wanted[str(row.get("id"))] = (row, config_row)
+                wanted = {str(row["id"]): row for row in rows}
                 with self.lock:
                     current = dict(self.output_channels)
-                for row_id, (row, config_row) in wanted.items():
+                for row_id, row in wanted.items():
+                    config_row = sound_card_output_standby_row(row)
                     channel = current.get(row_id)
-                    if channel is None or channel.stop_event.is_set():
-                        try:
-                            channel = SoundCardStandbyOutput(row, self._remove_output_channel)
-                        except Exception as exc:
-                            log(f"sound card standby start failed endpoint={row_id}: {exc}")
-                            continue
-                        with self.lock:
-                            self.output_channels[row_id] = channel
-                    else:
+                    if channel is None and standby_config_key(config_row) is not None:
+                        channel = self.ensure_output_channel(row)
+                    if channel is not None and not channel.stop_event.is_set():
                         channel.update_config(config_row)
                 for row_id, channel in current.items():
                     if row_id not in wanted:
-                        with self.lock:
-                            if self.output_channels.get(row_id) is channel:
-                                self.output_channels.pop(row_id, None)
                         channel.stop()
             except Exception as exc:
                 log(f"sound card output standby manager error: {exc}")
@@ -12732,11 +12735,8 @@ class BuiltinSoundCardModule:
         for worker in workers:
             worker["stop"].set()
         for entries in streams:
-            for entry in entries:
-                if isinstance(entry, tuple):
-                    entry[0].detach_source(entry[1])
-                else:
-                    entry.close()
+            for channel, stream_id, _codec in entries:
+                channel.detach_source(stream_id)
         for channel in output_channels:
             channel.stop()
 
@@ -12748,35 +12748,26 @@ class BuiltinSoundCardModule:
             return
         rows = sound_card_rows_for_targets(sub_targets, exact=exact_targets)
         codec = (metadata or {}).get("internal_streaming_codec") or configured_internal_streaming_codec()
-        linein_broadcast = multicast_broadcast_is_linein(action, metadata, msg_id)
         outputs = []
         failed = False
         for row in rows:
-            with self.lock:
-                channel = self.output_channels.get(str(row.get("id") or ""))
-            if channel is None and linein_broadcast:
-                channel = self.ensure_output_channel(row, force_linein_broadcast=True)
+            channel = self.ensure_output_channel(row)
             if channel is not None:
                 priority = multicast_priority_value(metadata or {})
                 klass = multicast_broadcast_class(action, metadata or {}, msg_id)
                 source = channel.attach_source(stream_id, priority, klass, linein_gain="0")
                 if source is not None:
                     channel.register_broadcast(msg_id, priority, klass, metadata or {})
-                    outputs.append((channel, stream_id, source))
+                    outputs.append((channel, stream_id, codec))
                     continue
-            try:
-                outputs.append(SoundCardPlayback(row, codec, linein_gain="0"))
-            except Exception as exc:
-                failed = True
-                log(f"sound card unavailable endpoint={row.get('id')} stream={stream_id}: {exc}")
+            failed = True
+            log(f"sound card unavailable endpoint={row.get('id')} stream={stream_id}")
         with self.lock:
             old = self.streams.pop(stream_id, [])
             self.streams[stream_id] = outputs
-        for entry in old:
-            if isinstance(entry, tuple):
-                entry[0].detach_source(entry[1])
-            else:
-                entry.close()
+        for channel, source_id, _codec in old:
+            if not any(replacement[0] is channel for replacement in outputs):
+                channel.detach_source(source_id)
         if outputs:
             mark_ready(SOUND_CARD_MODULE, stream_id)
         else:
@@ -12787,20 +12778,14 @@ class BuiltinSoundCardModule:
     def receive_audio(self, chunk, stream_id):
         with self.lock:
             outputs = list(self.streams.get(stream_id, []))
-        for entry in outputs:
-            if isinstance(entry, tuple):
-                entry[0].receive_audio(entry[1], chunk)
-            else:
-                entry.write(chunk)
+        for channel, source_id, codec in outputs:
+            channel.receive_audio(source_id, chunk, codec)
 
     def end_stream(self, stream_id):
         with self.lock:
             outputs = self.streams.pop(stream_id, [])
-        for entry in outputs:
-            if isinstance(entry, tuple):
-                entry[0].detach_source(entry[1])
-            else:
-                entry.close()
+        for channel, source_id, _codec in outputs:
+            channel.finish_source(source_id)
 
     def shutdown(self):
         self.input_worker_stop.set()
@@ -12835,6 +12820,11 @@ def ensure_builtin_modules_loaded():
     with loaded_modules_lock:
         loaded_modules[SOUND_CARD_MODULE] = sound_card_runtime
         module_load_errors.pop(SOUND_CARD_MODULE, None)
+        if web_widget.MODULE not in loaded_modules:
+            loaded_modules[web_widget.MODULE] = web_widget.WebWidgetOutput(
+                get_db_connection, get_dict_db_connection, fetch_broadcast, mark_ready, mark_failed,
+            )
+        module_load_errors.pop(web_widget.MODULE, None)
 
 
 def load_endpoint_web_module(module, missing_ok=False):
@@ -12848,6 +12838,8 @@ def load_endpoint_web_module(module, missing_ok=False):
         return BuiltinServiceMonitorWeb()
     if module == SOUND_CARD_MODULE:
         return BuiltinSoundCardWeb()
+    if module == web_widget.MODULE:
+        return web_widget.WebWidgetEditor(get_db_connection, sip_query_all, sip_execute, sip_form_frame)
     if not safe_module_name(module):
         if missing_ok:
             return None
@@ -12876,7 +12868,7 @@ def load_endpoint_web_module(module, missing_ok=False):
 def endpoint_module_web_root(module):
     if module == "siptrunks":
         return None
-    if module == HTTP_REQUEST_MODULE:
+    if module in {HTTP_REQUEST_MODULE, web_widget.MODULE}:
         return None
     package = discover_endpoint_modules(extract_if_trusted=True).get(module)
     if not endpoint_module_can_load(package):
@@ -13113,15 +13105,18 @@ def fetch_broadcast(broadcast_id):
 
 
 class BroadcastRecordingWriter:
-    def __init__(self, broadcast_id):
+    def __init__(self, broadcast_id, internal_codec):
+        audio_format = internal_stream_audio_metadata(internal_codec)
+        self.sample_rate = audio_format["audio_sample_rate"]
+        self.uses_pcm = internal_streaming_uses_pcm(internal_codec)
         self.broadcast_id = str(broadcast_id or "").strip() or uuid.uuid4().hex
         self.runtime_dir = RUNTIME_DIR / "broadcast-recordings"
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.path = self.runtime_dir / f"broadcast-{self.broadcast_id}.wav"
         self.wave_file = wave.open(str(self.path), "wb")
-        self.wave_file.setnchannels(1)
+        self.wave_file.setnchannels(audio_format["audio_channels"])
         self.wave_file.setsampwidth(2)
-        self.wave_file.setframerate(8000)
+        self.wave_file.setframerate(self.sample_rate)
         self.closed = False
 
     def write_frame(self, frame):
@@ -13130,9 +13125,9 @@ class BroadcastRecordingWriter:
         payload = bytes(frame or b"")
         if not payload:
             return
-        self.wave_file.writeframesraw(
-            b"".join(map(ULAW_TO_PCM16LE_TABLE.__getitem__, payload))
-        )
+        if not self.uses_pcm:
+            payload = b"".join(map(ULAW_TO_PCM16LE_TABLE.__getitem__, payload))
+        self.wave_file.writeframesraw(payload)
 
     def close(self):
         if self.closed:
@@ -13223,6 +13218,7 @@ def hydrate_active_record_from_history(record):
                 "name",
                 "shortmessage",
                 "longmessage",
+                "public_message",
                 "icon",
                 "color",
                 "vendor_specific",
@@ -13337,7 +13333,7 @@ def module_info_type(module_name):
         return "Input+Output"
     if module_name == MULTICAST_RTP_MODULE:
         return "Input+Output"
-    if module_name == HTTP_REQUEST_MODULE:
+    if module_name in {HTTP_REQUEST_MODULE, web_widget.MODULE}:
         return "Output"
     if module_name == SERVICE_MONITOR_MODULE:
         return "Input"
@@ -13395,6 +13391,13 @@ def output_module_names():
             continue
         if module_name == SOUND_CARD_MODULE and sound_card_endpoint_count() <= 0:
             continue
+        if module_name == web_widget.MODULE:
+            try:
+                if mod.count() <= 0:
+                    continue
+            except Exception as exc:
+                log(f"web widget endpoint count error: {exc}")
+                continue
         if module_is_output_capable(module_name, mod):
             names.append(module_name)
     return names
@@ -13903,7 +13906,7 @@ def input_module_send_message(module_name, message_id, group_id, sender_id=None,
             template = fetch_template(cur, message_id)
             if not template:
                 raise ValueError("message was not found")
-            overrides = {}
+            overrides = {"source_module": module_name}
             priority_value = validate_message_priority(priority)
             if priority_value:
                 overrides["priority"] = priority_value
@@ -13943,7 +13946,7 @@ def input_module_send_custom_message(module_name, group_id, values):
     ensure_message_vendor_schema()
     from broadcasts import create_custom_broadcast, expire_any_message_rule_broadcasts, expire_message_rule_broadcasts
 
-    values = dict(values or {})
+    values = {**(values or {}), "source_module": module_name}
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -14064,7 +14067,7 @@ def sync_modules():
     with loaded_modules_lock:
         loaded_names = list(loaded_modules.keys())
     for module_dir in loaded_names:
-        if module_dir in {"siptrunks", MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE, SOUND_CARD_MODULE}:
+        if module_dir in {"siptrunks", MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE, SOUND_CARD_MODULE, web_widget.MODULE}:
             continue
         if module_dir not in enabled:
             try:
@@ -14179,7 +14182,7 @@ def dispatch_to_module(module_name, action, stream_id, msg_id, sub_targets, meta
         mark_failed(module_name, stream_id)
 
 
-def dispatch(action, stream_id, msg_id, targets, metadata=None):
+def dispatch(action, stream_id, msg_id, targets, metadata=None, *, public_message=None):
     target_map = normalize_targets(targets)
     if not target_map:
         log(f"dispatch no_targets action={action} stream={stream_id} msg={msg_id}")
@@ -14188,9 +14191,12 @@ def dispatch(action, stream_id, msg_id, targets, metadata=None):
     log(f"dispatch action={action} stream={stream_id} msg={msg_id} target_map={target_map}")
     page_debug(f"dispatch_start action={action} stream={stream_id} msg={msg_id} target_map={target_map}")
     for module_name, sub_targets in target_map.items():
+        module_metadata = metadata
+        if module_name == web_widget.MODULE and public_message:
+            module_metadata = {**(metadata or {}), "public_message": public_message}
         threading.Thread(
             target=dispatch_to_module,
-            args=(module_name, action, stream_id, msg_id, tuple(sub_targets), metadata),
+            args=(module_name, action, stream_id, msg_id, tuple(sub_targets), module_metadata),
             daemon=True,
         ).start()
     return target_map
@@ -14283,6 +14289,57 @@ def decode_ipc_json_token(token):
     if not text:
         raise ValueError("IPC payload is empty")
     return json.loads(text)
+
+
+def plugin_sound_request(command):
+    from srv.plugin_sound import MAX_FRAMES
+
+    if not sound_system_is_enabled() or sound_card_runtime is None:
+        raise ValueError("The built-in sound card system is disabled.")
+    operation = command.get("op")
+    if operation == "sound.list":
+        return [{"id": str(row["id"]), "name": row["device_name"], "direction": row.get("direction") or "output"}
+                for row in sound_card_rows()]
+    if operation not in {"sound.record", "sound.play"}:
+        raise ValueError("Unknown sound card operation.")
+    endpoint_id = command.get("id")
+    if not isinstance(endpoint_id, str) or not re.fullmatch(r"[0-9]{1,10}", endpoint_id):
+        raise ValueError("Select a configured sound card endpoint ID.")
+    row = sound_card_row(endpoint_id)
+    direction = "input" if operation == "sound.record" else "output"
+    if not row or (row.get("direction") or "output") != direction:
+        raise ValueError(f"Select a configured sound card {direction}.")
+    if operation == "sound.play":
+        encoded = command.get("base64")
+        if not isinstance(encoded, str):
+            raise ValueError("Sound card audio must be base64 PCM.")
+        pcm = base64.b64decode(encoded, validate=True)
+        frames, partial = divmod(len(pcm), ENDPOINT_PCM_FRAME_BYTES)
+        if partial or not 1 <= frames <= MAX_FRAMES:
+            raise ValueError(f"Provide between 1 and {MAX_FRAMES} complete PCM frames.")
+        channel = sound_card_runtime.ensure_output_channel(row)
+        if channel is None:
+            raise ValueError("The sound card output is unavailable.")
+        channel.queue_plugin_audio(pcm)
+        return {"frames": frames}
+
+    frames = command.get("frames")
+    if type(frames) is not int or not 1 <= frames <= MAX_FRAMES:
+        raise ValueError(f"Record between 1 and {MAX_FRAMES} PCM frames.")
+    capture = sound_card_input_capture_acquire(sound_card_input_config(row).get("device_id"))
+    try:
+        with sound_card_input_frame_lock:
+            sequence = sound_card_input_frames.get(capture.frame_key, {}).get("sequence", 0)
+        deadline = time.monotonic() + 2
+        pcm = bytearray()
+        for _ in range(frames):
+            sequence, frame, _timestamp = capture.read_frame(sequence, timeout=max(0, deadline - time.monotonic()))
+            if frame is None:
+                raise ValueError("The sound card input did not deliver audio in time.")
+            pcm.extend(frame)
+        return {"base64": base64.b64encode(pcm).decode("ascii"), "frames": frames}
+    finally:
+        sound_card_input_capture_release(capture)
 
 
 def start_ipc_server():
@@ -14524,7 +14581,8 @@ def deliver_broadcast(stream_id, broadcast_id):
     if not broadcast:
         log(f"handle_broadcast missing broadcast={broadcast_id}")
         return "failed"
-    if record_is_bell(broadcast) and not read_bells_enabled(get_db_connection):
+    is_bell = record_is_bell(broadcast)
+    if is_bell and not read_bells_enabled(get_db_connection):
         return "dropped"
     broadcast, should_drop, recipients_changed = apply_broadcast_recipient_policy(broadcast)
     if recipients_changed:
@@ -14559,13 +14617,19 @@ def deliver_broadcast(stream_id, broadcast_id):
         log(f"handle_broadcast no_targets stream={stream_id} broadcast={broadcast_id} groups={broadcast.get('groups')}")
         return "failed"
     audio_files = broadcast.get("audio") or ""
-    from srv.web.font_support import system_fonts
     selected_font = str(broadcast.get("font") or "").strip()
-    font_record = system_fonts().get(selected_font)
+    font_record = None
+    if selected_font:
+        from srv.web.font_support import system_fonts
+
+        font_record = system_fonts().get(selected_font)
     metadata = {
         "broadcast_id": broadcast_id,
         "groups": str(broadcast.get("groups") or ""),
         "type": msg_type,
+        "name": broadcast.get("name") or "",
+        "icon": broadcast.get("icon") or "",
+        "source_module": broadcast.get("source_module") or ("bell" if is_bell else broadcast.get("runtime_kind")) or "",
         "sender": broadcast.get("sender") or "",
         "priority": broadcast.get("priority") or "",
         "template_id": broadcast.get("template_id") or "",
@@ -14595,20 +14659,22 @@ def deliver_broadcast(stream_id, broadcast_id):
             endpoint_state = None
             if target_map:
                 endpoint_state = create_stream_state(stream_id, target_map)
-                dispatch("prepare_audio", stream_id, broadcast_id, targets, metadata)
+                dispatch("prepare_audio", stream_id, broadcast_id, targets, metadata,
+                         public_message=broadcast.get("public_message"))
             desktop_sock = None
             desktop_result = {}
-            try:
-                desktop_sock, desktop_result = start_desktop_broadcast_stream(
-                    broadcast_id,
-                    codec=internal_codec if use_pcm else "mulaw",
-                    sample_rate=ENDPOINT_PCM_SAMPLE_RATE if use_pcm else 8000,
-                    broadcast=broadcast,
-                )
-            except Exception as exc:
-                desktop_sock = None
-                desktop_result = {}
-                log(f"desktop broadcast start error broadcast={broadcast_id}: {exc}")
+            if desktop_targeted or not (is_bell and broadcast.get("explicit_targets")):
+                try:
+                    desktop_sock, desktop_result = start_desktop_broadcast_stream(
+                        broadcast_id,
+                        codec=internal_codec if use_pcm else "mulaw",
+                        sample_rate=ENDPOINT_PCM_SAMPLE_RATE if use_pcm else 8000,
+                        broadcast=broadcast,
+                    )
+                except Exception as exc:
+                    desktop_sock = None
+                    desktop_result = {}
+                    log(f"desktop broadcast start error broadcast={broadcast_id}: {exc}")
             desktop_matched = int(desktop_result.get("matched") or 0)
             if not target_map and desktop_matched <= 0 and not desktop_targeted:
                 log(f"handle_broadcast no_target_modules stream={stream_id} broadcast={broadcast_id} targets={targets}")
@@ -14629,7 +14695,7 @@ def deliver_broadcast(stream_id, broadcast_id):
                     return "failed"
             recording = None
             try:
-                recording = BroadcastRecordingWriter(broadcast_id)
+                recording = BroadcastRecordingWriter(broadcast_id, internal_codec)
             except Exception as exc:
                 log(f"broadcast recording start error broadcast={broadcast_id}: {exc}")
             frame_duration = 160 / 8000
@@ -14655,7 +14721,6 @@ def deliver_broadcast(stream_id, broadcast_id):
                             log(f"receive_audio error in {module_name}: {exc}")
 
             for frame in itertools.chain([first_frame], gen):
-                legacy_frame = endpoint_pcm_to_ulaw(frame) if use_pcm else bytes(frame)
                 if frames_since_stop_check <= 0:
                     frames_since_stop_check = stop_check_interval
                     if active_broadcast_stop_requested(broadcast_id):
@@ -14664,7 +14729,7 @@ def deliver_broadcast(stream_id, broadcast_id):
                 frames_since_stop_check -= 1
                 if recording is not None:
                     try:
-                        recording.write_frame(legacy_frame)
+                        recording.write_frame(frame)
                     except Exception as exc:
                         log(f"broadcast recording write error broadcast={broadcast_id}: {exc}")
                         try:
@@ -14702,12 +14767,20 @@ def deliver_broadcast(stream_id, broadcast_id):
                     recording_path = str(recording.path)
                 except Exception as exc:
                     log(f"broadcast recording close error broadcast={broadcast_id}: {exc}")
+            if recording_path and web_widget.MODULE in target_map:
+                with loaded_modules_lock:
+                    widget_output = loaded_modules.get(web_widget.MODULE)
+                if widget_output is not None:
+                    try:
+                        widget_output.archive_audio(broadcast_id, recording.path, RUNTIME_DIR)
+                    except Exception as exc:
+                        log(f"web widget audio archive error broadcast={broadcast_id}: {exc}")
             if recording_path:
                 try:
                     updated = dict(broadcast or {})
                     updated["runtime_recording"] = recording_path
                     updated["runtime_recording_codec"] = "wav"
-                    updated["runtime_recording_sample_rate"] = 8000
+                    updated["runtime_recording_sample_rate"] = recording.sample_rate
                     put_active_broadcast(updated)
                 except Exception as exc:
                     log(f"broadcast recording persist error broadcast={broadcast_id}: {exc}")
@@ -14715,7 +14788,8 @@ def deliver_broadcast(stream_id, broadcast_id):
                 finish_stream(stream_id)
             return "stopped" if stopped else "sent"
         log(f"handle_broadcast audio_type_no_audio broadcast={broadcast_id} audio={audio_files}")
-    dispatch("sendmsg", stream_id, broadcast_id, targets, metadata)
+    dispatch("sendmsg", stream_id, broadcast_id, targets, metadata,
+             public_message=broadcast.get("public_message"))
     return "stopped" if active_broadcast_stop_requested(broadcast_id) else "sent"
 
 
@@ -15222,6 +15296,20 @@ def handle_ipc_client(conn):
             from srv.plugin_sip import handle_ipc
 
             handle_ipc(conn, parts)
+            return
+        if command == "PLUGIN_SOUND":
+            from srv.plugin_sound import authorized_request
+
+            if not authorized_request(parts):
+                send_ipc_json(conn, {"ok": False, "error": "Unauthorized sound card request."})
+                return
+            try:
+                payload = decode_ipc_json_token(parts[2])
+                if not isinstance(payload, dict):
+                    raise ValueError("Invalid plugin sound card request.")
+                send_ipc_json(conn, {"ok": True, "result": plugin_sound_request(payload)})
+            except (ValueError, OSError) as exc:
+                send_ipc_json(conn, {"ok": False, "error": str(exc)})
             return
         log(f"handle_ipc_client command={command} parts={parts}")
         if command in {"PREPARELIVE", "PREPARELIVEPCM"}:

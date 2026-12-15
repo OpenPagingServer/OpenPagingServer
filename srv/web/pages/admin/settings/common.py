@@ -2,6 +2,15 @@
 from srv.web.app import demo_mode_enabled, h, legacy_page
 from srv.web.pages.settings_controls import SETTINGS_CONTROL_STYLE
 
+
+def clock_settings_available():
+    try:
+        import ntpd
+        from srv import system_clock
+    except ImportError:
+        return False
+    return ntpd.available() or bool(system_clock.host_clock().get("Timezone"))
+
 SETTINGS_STYLE = r"""
 body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; }
 strong { font-weight:700; }
@@ -31,8 +40,15 @@ strong { font-weight:700; }
 .info-description a { color:var(--ops-accent); text-decoration:none; }
 .info-description a:hover { text-decoration:underline; }
 .tabs-container { margin-bottom: 20px; border-bottom: 1px solid #DDD; }
-.tabs-desktop { display: flex; gap: 10px; }
+.tabs-desktop { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 6px; }
 .tab-link { padding: 10px 20px; cursor: pointer; border: 1px solid transparent; border-bottom: none; border-radius: 5px 5px 0 0; background: #f5f5f5; color: #555; transition: 0.3s; text-decoration: none; }
+.tabs-desktop .tab-link {
+    padding: 7px clamp(8px, 0.9vw, 14px);
+    border-bottom: 1px solid transparent;
+    border-radius: 5px;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+}
 .tab-link.active { background: var(--ops-accent); color: #FFF; border-color: var(--ops-accent); }
 .tabs-mobile { display: none; width: 100%; padding: 10px; border-radius: 5px; border: 1px solid #CCC; margin-bottom: 15px; font-size: 16px; }
 .tab-content { display: none; }
@@ -131,6 +147,7 @@ def settings_tabs(active):
         ("polices", "Polices", "/admin/settings/polices"),
         ("features", "Features", "/admin/settings/features"),
         ("login", "Login", "/admin/settings/login"),
+        ("clock", "Clock", "/admin/settings/clock"),
         ("email", "Email", "/admin/settings/email"),
         ("identity", "Identity", "/admin/settings/identity"),
         ("sound-card", "Sound card", "/admin/settings/sound-card"),
@@ -143,6 +160,8 @@ def settings_tabs(active):
         ("advanced", "Advanced", "/admin/settings/advanced"),
         ("about", "About", "/admin/settings/about"),
     ]
+    if not clock_settings_available():
+        items = [item for item in items if item[0] != "clock"]
     links = []
     for key, label, url in items:
         protected = demo and key == "certificates"

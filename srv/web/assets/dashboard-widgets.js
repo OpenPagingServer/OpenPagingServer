@@ -620,7 +620,6 @@
           serverTime: data.timestamp + (received - started) / 2,
           offset: data.offset,
           received,
-          date: data.date,
           dateKey: clockDateKey(clockDate(data.timestamp, data.offset)),
         };
         tickClocks(true);
@@ -650,7 +649,7 @@
 
   function formatClockDate(date, format) {
     if (format === 'system') {
-      return clockDateKey(date) === clockSample.dateKey ? clockSample.date : clockDateKey(date);
+      return OpsRegionalTime.date(date, {timeZone: 'UTC'});
     }
     if (['short', 'long', 'weekday'].includes(format)) {
       return date.toLocaleDateString(undefined, {
@@ -723,9 +722,6 @@
     const minuteHand = face.querySelector('[data-minute]');
     const secondHand = face.querySelector('[data-second]');
     let renderedCalendarDate;
-    const timeFormat = [false, true].map(seconds => new Intl.DateTimeFormat(undefined, {
-      timeZone: 'UTC', hour: 'numeric', minute: '2-digit', ...(seconds && {second: '2-digit'}),
-    }));
 
     function draw(date, unavailable) {
       const options = config.clock;
@@ -745,7 +741,7 @@
         const hours = date.getUTCHours();
         const minutes = date.getUTCMinutes();
         const seconds = date.getUTCSeconds();
-        time.textContent = timeFormat[Number(options.seconds)].format(date);
+        time.textContent = OpsRegionalTime.time(date, {timeZone: 'UTC', seconds: options.seconds});
         time.dateTime = date.toISOString().slice(11, options.seconds ? 19 : 16);
         if (!face.hidden) {
           hourHand.style.transform = 'rotate(' + (hours * 30 + minutes / 2) + 'deg)';

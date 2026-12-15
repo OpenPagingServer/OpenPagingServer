@@ -48,12 +48,12 @@ body,html{ background-color:#121212; color:#E0E0E0; }
 
 def _format_history_time(value):
     if isinstance(value, datetime):
-        return f"{value.strftime('%b')} {value.day}, {value.year} {value:%H:%M:%S}"
+        return locale_datetime_text(value)
     text = str(value or "")
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
         try:
             parsed = datetime.strptime(text[:19], fmt)
-            return f"{parsed.strftime('%b')} {parsed.day}, {parsed.year} {parsed:%H:%M:%S}"
+            return locale_datetime_text(parsed)
         except ValueError:
             pass
     return text

@@ -1,3 +1,4 @@
+from srv import web_widget
 from srv.web.app import *
 
 ENDPOINTS_STYLE = r"""
@@ -85,6 +86,8 @@ def cmp_key_text(value):
 
 
 def endpoint_display_line(endpoint):
+    if endpoint.get("module") == web_widget.MODULE:
+        return web_widget.NAME
     module = str(endpoint.get("module_display") or "").strip()
     endpoint_type = str(endpoint.get("type") or "").strip()
     model = str(endpoint.get("model") or "").strip()
@@ -198,7 +201,7 @@ def handle_request():
         for endpoint in rows:
             endpoint_id = endpoint.get("id") or endpoint.get("name") or endpoint.get("address")
             query = urlencode({"module": endpoint.get("module"), "id": endpoint_id})
-            status = str(endpoint.get("status") or "")
+            status = "" if endpoint.get("module") == web_widget.MODULE else str(endpoint.get("status") or "")
             address = endpoint.get("address")
             meta_line = endpoint_display_line(endpoint)
             if address and not status:

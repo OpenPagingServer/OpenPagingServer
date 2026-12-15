@@ -263,5 +263,5 @@ def handle_request():
             </div>
         </form>
     </div>
-{message_variable_guide_html()}"""
+{message_variable_guide_html(recipient_groups=groups)}"""
     return legacy_page("Send Custom Message", ctx, "messages", MESSAGE_FORM_STYLE + CUSTOM_EXTRA_STYLE, content, CUSTOM_SCRIPT, MARKDOWN_ASSETS)

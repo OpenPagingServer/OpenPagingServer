@@ -5,7 +5,7 @@ from flask import abort, send_file
 
 import endpoints
 from sip.transparent import RECORDINGS_DIR, RECORDING_TABLE
-from srv.web.app import can_view_call_recordings, current_user, h, legacy_page, legacy_user_context
+from srv.web.app import can_view_call_recordings, current_user, h, legacy_page, legacy_user_context, locale_datetime_text
 
 
 def recording_timestamp(recording_id):
@@ -15,7 +15,7 @@ def recording_timestamp(recording_id):
         modified = (RECORDINGS_DIR / f"{recording_id}.wav").stat().st_mtime
     except OSError:
         return "—"
-    return datetime.fromtimestamp(modified).strftime("%Y-%m-%d %H:%M:%S")
+    return locale_datetime_text(datetime.fromtimestamp(modified))
 
 
 def handle_request(recording_id=None):

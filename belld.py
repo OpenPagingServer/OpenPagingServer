@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import hashlib
+import json
 import os
 import socket
 import struct
@@ -8,6 +9,7 @@ import time
 import uuid
 import wave
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -19,7 +21,11 @@ from dotenv import load_dotenv
 from endpoints import ULAW_TO_LINEAR_TABLE, audio_frames, connect_endpoint_ipc, resolve_audio_file
 from tts import decode_tts_token, split_audio_entries
 
-from active_broadcast_store import RUNTIME_DIR, mark_active_broadcast_delivery, put_active_broadcast
+from active_broadcast_store import (
+    RUNTIME_DIR,
+    fetch_active_broadcast,
+    put_active_broadcast,
+)
 from group_features import (
     fetch_group_rows,
     filtered_bell_group_ids,
@@ -46,6 +52,10 @@ BELL_FRAME_RATE = 8000
 BELL_FRAME_BYTES = 160
 BELL_FRAME_SECONDS = BELL_FRAME_BYTES / BELL_FRAME_RATE
 BELL_CLUSTER_DIR = RUNTIME_DIR / "belld-clusters"
+BELL_DISPATCH_MAX_ATTEMPTS = 5
+BELL_DISPATCH_RETRY_BASE_SECONDS = 2
+BELL_DISPATCH_RETRY_MAX_SECONDS = 60
+BELL_DISPATCH_LEASE_SECONDS = 180
 last_seen_by_schedule = {}
 audio_duration_cache = {}
 
@@ -210,6 +220,11 @@ def ensure_schema():
                     bell_date DATE NOT NULL,
                     event_id INT NOT NULL,
                     broadcast_id VARCHAR(64) NOT NULL DEFAULT '',
+                    dispatch_payload LONGTEXT NULL,
+                    dispatch_state VARCHAR(16) NOT NULL DEFAULT 'pending',
+                    dispatch_attempts INT NOT NULL DEFAULT 0,
+                    dispatch_updated_at DATETIME DEFAULT NULL,
+                    next_attempt_at DATETIME DEFAULT NULL,
                     fired_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (schedule_id, bell_date, event_id),
                     INDEX bell_date_idx (bell_date),
@@ -217,6 +232,17 @@ def ensure_schema():
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
                 """
             )
+            cur.execute("SHOW COLUMNS FROM bell_event_dispatches")
+            dispatch_columns = {row["Field"] for row in cur.fetchall()}
+            for column, definition in (
+                ("dispatch_payload", "LONGTEXT NULL"),
+                ("dispatch_state", "VARCHAR(16) NOT NULL DEFAULT 'pending'"),
+                ("dispatch_attempts", "INT NOT NULL DEFAULT 0"),
+                ("dispatch_updated_at", "DATETIME DEFAULT NULL"),
+                ("next_attempt_at", "DATETIME DEFAULT NULL"),
+            ):
+                if column not in dispatch_columns:
+                    cur.execute(f"ALTER TABLE bell_event_dispatches ADD COLUMN {column} {definition}")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS broadcasts (
@@ -300,58 +326,6 @@ def fetch_enabled_schedules():
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT id, name, timezone FROM bell_schedules WHERE enabled = 1 ORDER BY id ASC")
-            return cur.fetchall()
-    finally:
-        conn.close()
-
-
-def fetch_due_events(schedule, last_seen, now):
-    day_value = now.date()
-    start_seconds = bell_window_start_seconds(day_value, last_seen)
-    end_seconds = bell_time_seconds(now)
-    bell_date = day_value.strftime("%Y-%m-%d")
-    conn = db()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT
-                    s.id AS schedule_id,
-                    s.name AS schedule_name,
-                    l.id AS list_id,
-                    l.name AS list_name,
-                    e.id AS event_id,
-                    e.fire_time,
-                    e.audio,
-                    e.days_of_week,
-                    GROUP_CONCAT(g.group_id ORDER BY g.group_id SEPARATOR '.') AS group_ids
-                FROM bell_schedules s
-                JOIN bell_calendar_lists c ON c.schedule_id = s.id
-                JOIN bell_lists l ON l.id = c.list_id AND (l.schedule_id = 0 OR l.schedule_id = s.id)
-                JOIN bell_events e ON e.list_id = l.id
-                JOIN bell_schedule_groups g ON g.schedule_id = s.id
-                LEFT JOIN bell_event_dispatches d
-                  ON d.schedule_id = s.id
-                 AND d.bell_date = c.bell_date
-                 AND d.event_id = e.id
-                WHERE s.enabled = 1
-                  AND s.id = %s
-                  AND c.bell_date = %s
-                  AND d.event_id IS NULL
-                  AND TIME_TO_SEC(e.fire_time) > %s
-                  AND TIME_TO_SEC(e.fire_time) <= %s
-                  AND FIND_IN_SET(%s, e.days_of_week)
-                GROUP BY s.id, s.name, l.id, l.name, e.id, e.fire_time, e.audio, e.days_of_week
-                ORDER BY e.fire_time ASC, e.id ASC
-                """,
-                (
-                    schedule["id"],
-                    bell_date,
-                    start_seconds,
-                    end_seconds,
-                    now.strftime("%w"),
-                ),
-            )
             return cur.fetchall()
     finally:
         conn.close()
@@ -584,26 +558,17 @@ def write_cluster_audio_file(cluster):
     return str(path)
 
 
-def prepare_upcoming_clusters(schedule, now):
-    day_value = now.date()
-    events = fetch_schedule_events_after(schedule, day_value, now, now.strftime("%w"))
-    lead_deadline = now + timedelta(seconds=BELL_PREBUILD_LEAD_SECONDS)
-    next_start = None
-    index = 0
-    while index < len(events):
-        event_start = bell_event_start(day_value, events[index])
-        if next_start is None or event_start < next_start:
-            next_start = event_start
-        if event_start > lead_deadline:
-            break
-        cluster, consumed = build_bell_cluster(schedule, events, index, day_value)
-        if len(cluster["events"]) > 1:
-            try:
-                write_cluster_audio_file(cluster)
-            except Exception as exc:
-                log(f"prebuild_error schedule={cluster['schedule_id']} error={exc}")
-        index += max(1, consumed)
-    return next_start
+def prepare_upcoming_clusters(upcoming):
+    for schedule, events, index, now in upcoming:
+        lead_deadline = now + timedelta(seconds=BELL_PREBUILD_LEAD_SECONDS)
+        try:
+            while index < len(events) and bell_event_start(now.date(), events[index]) <= lead_deadline:
+                cluster, consumed = build_bell_cluster(schedule, events, index, now.date())
+                if len(cluster["events"]) > 1:
+                    write_cluster_audio_file(cluster)
+                index += consumed
+        except Exception as exc:
+            log(f"prepare_error schedule_id={schedule['id']} error={exc}")
 
 
 def insert_broadcast(record):
@@ -618,7 +583,8 @@ def insert_broadcast(record):
             placeholders = ", ".join(["%s"] * len(insert_columns))
             column_sql = ", ".join(f"`{column}`" for column in insert_columns)
             cur.execute(
-                f"INSERT INTO broadcasts ({column_sql}) VALUES ({placeholders})",
+                f"INSERT INTO broadcasts ({column_sql}) VALUES ({placeholders}) "
+                "ON DUPLICATE KEY UPDATE id=VALUES(id)",
                 tuple(record[column] for column in insert_columns),
             )
         conn.commit()
@@ -648,17 +614,33 @@ def send_broadcast_ipc(broadcast_id):
 
 def dispatch_bell_record(record):
     broadcast_id = str(record.get("id") or "").strip()
+    delivery = fetch_broadcast_delivery(broadcast_id)
+    if delivery in {"sent", "cancelled", "stopped"}:
+        return True
     insert_broadcast(record)
-    put_active_broadcast(record)
+    active = fetch_active_broadcast(broadcast_id)
+    if active is None or str(active.get("delivery") or "").lower() == "failed":
+        put_active_broadcast(record)
     log(
         f"dispatch bell broadcast={broadcast_id} groups={record.get('groups')} "
         f"audio={record.get('audio')} template={record.get('template_id')}"
     )
-    if not send_broadcast_ipc(broadcast_id):
-        mark_active_broadcast_delivery(broadcast_id, "failed")
+    return send_broadcast_ipc(broadcast_id)
 
 
-def mark_events_dispatched(schedule_id, day_value, event_ids, broadcast_id):
+def fetch_broadcast_delivery(broadcast_id):
+    conn = db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT delivery FROM broadcasts WHERE id=%s LIMIT 1", (broadcast_id,))
+            row = cur.fetchone()
+            return str((row or {}).get("delivery") or "").strip().lower()
+    finally:
+        conn.close()
+
+
+def queue_bell_dispatch(schedule_id, day_value, event_ids, record):
+    broadcast_id = str(record.get("id") or "").strip()
     cleaned_ids = []
     seen = set()
     for event_id in event_ids or []:
@@ -672,27 +654,190 @@ def mark_events_dispatched(schedule_id, day_value, event_ids, broadcast_id):
         cleaned_ids.append(numeric)
     if not cleaned_ids:
         return
+    payload = json.dumps(record, separators=(",", ":"), ensure_ascii=False)
     conn = db()
     try:
         with conn.cursor() as cur:
             cur.executemany(
                 """
-                INSERT IGNORE INTO bell_event_dispatches (schedule_id, bell_date, event_id, broadcast_id)
-                VALUES (%s, %s, %s, %s)
+                INSERT IGNORE INTO bell_event_dispatches
+                    (schedule_id, bell_date, event_id, broadcast_id, dispatch_payload, dispatch_state)
+                VALUES (%s, %s, %s, %s, %s, 'pending')
                 """,
                 [
                     (
                         int(schedule_id),
                         day_value.strftime("%Y-%m-%d"),
                         event_id,
-                        str(broadcast_id or ""),
+                        broadcast_id,
+                        payload,
                     )
                     for event_id in cleaned_ids
                 ],
             )
+            queued = cur.rowcount > 0
+        conn.commit()
+        return queued
+    finally:
+        conn.close()
+
+
+def fetch_bell_dispatches():
+    conn = db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT broadcast_id, dispatch_payload, dispatch_state,
+                       dispatch_attempts, dispatch_updated_at, next_attempt_at
+                FROM bell_event_dispatches
+                WHERE dispatch_payload IS NOT NULL
+                  AND dispatch_state NOT IN ('complete', 'failed')
+                ORDER BY dispatch_updated_at ASC
+                """
+            )
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def claim_bell_dispatch(broadcast_id):
+    conn = db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE bell_event_dispatches
+                SET dispatch_state='dispatching',
+                    dispatch_attempts=dispatch_attempts + 1,
+                    dispatch_updated_at=NOW(),
+                    next_attempt_at=NULL
+                WHERE broadcast_id=%s
+                  AND dispatch_payload IS NOT NULL
+                  AND (
+                    (dispatch_state IN ('pending', 'retry')
+                     AND (next_attempt_at IS NULL OR next_attempt_at <= NOW()))
+                    OR
+                    (dispatch_state='dispatching'
+                     AND dispatch_updated_at <= DATE_SUB(NOW(), INTERVAL %s SECOND))
+                  )
+                """,
+                (broadcast_id, BELL_DISPATCH_LEASE_SECONDS),
+            )
+            claimed = cur.rowcount > 0
+        conn.commit()
+        return claimed
+    finally:
+        conn.close()
+
+
+def mark_bell_dispatch_state(broadcast_id, state, retry_seconds=None):
+    conn = db()
+    try:
+        with conn.cursor() as cur:
+            if retry_seconds is None:
+                cur.execute(
+                    """
+                    UPDATE bell_event_dispatches
+                    SET dispatch_state=%s, dispatch_updated_at=NOW(), next_attempt_at=NULL
+                    WHERE broadcast_id=%s
+                    """,
+                    (state, broadcast_id),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE bell_event_dispatches
+                    SET dispatch_state=%s, dispatch_updated_at=NOW(),
+                        next_attempt_at=DATE_ADD(NOW(), INTERVAL %s SECOND)
+                    WHERE broadcast_id=%s
+                    """,
+                    (state, int(retry_seconds), broadcast_id),
+                )
         conn.commit()
     finally:
         conn.close()
+
+
+def retry_delay_seconds(attempt):
+    return min(
+        BELL_DISPATCH_RETRY_MAX_SECONDS,
+        BELL_DISPATCH_RETRY_BASE_SECONDS * (2 ** max(0, int(attempt) - 1)),
+    )
+
+
+def schedule_bell_dispatch_retry(dispatch, reason):
+    broadcast_id = str(dispatch.get("broadcast_id") or "")
+    attempts = int(dispatch.get("dispatch_attempts") or 0)
+    if attempts >= BELL_DISPATCH_MAX_ATTEMPTS:
+        mark_bell_dispatch_state(broadcast_id, "failed")
+        log(f"dispatch permanently failed broadcast={broadcast_id} attempts={attempts} reason={reason}")
+        return
+    mark_bell_dispatch_state(
+        broadcast_id,
+        "retry",
+        retry_seconds=retry_delay_seconds(attempts),
+    )
+    log(f"dispatch retry scheduled broadcast={broadcast_id} attempts={attempts} reason={reason}")
+
+
+def hand_off_claimed_bell(broadcast_id, record, attempts):
+    try:
+        accepted = dispatch_bell_record(record)
+    except Exception as exc:
+        log(f"dispatch error broadcast={broadcast_id} error={exc}")
+        accepted = False
+
+    if accepted:
+        mark_bell_dispatch_state(broadcast_id, "handed_off")
+    else:
+        schedule_bell_dispatch_retry(
+            {"broadcast_id": broadcast_id, "dispatch_attempts": attempts},
+            "ipc_handoff_failed",
+        )
+
+
+def retry_bell_dispatches():
+    terminal_deliveries = {"sent", "cancelled", "stopped"}
+    for dispatch in fetch_bell_dispatches():
+        broadcast_id = str(dispatch.get("broadcast_id") or "")
+        delivery = fetch_broadcast_delivery(broadcast_id)
+        if delivery in terminal_deliveries:
+            mark_bell_dispatch_state(broadcast_id, "complete")
+            continue
+
+        active = fetch_active_broadcast(broadcast_id)
+        active_delivery = str((active or {}).get("delivery") or "").lower()
+        active_failed = active_delivery == "failed"
+        history_failed_without_active = active is None and delivery == "failed"
+        state = dispatch.get("dispatch_state")
+        if state == "handed_off":
+            if active_failed or history_failed_without_active:
+                schedule_bell_dispatch_retry(dispatch, "delivery_failed")
+            continue
+        if state == "dispatching":
+            if not claim_bell_dispatch(broadcast_id):
+                continue
+        else:
+            if state != "retry" and (active_failed or history_failed_without_active):
+                schedule_bell_dispatch_retry(dispatch, "delivery_failed")
+                continue
+            if not claim_bell_dispatch(broadcast_id):
+                continue
+
+        attempts = int(dispatch.get("dispatch_attempts") or 0) + 1
+        try:
+            record = json.loads(dispatch["dispatch_payload"])
+            if not isinstance(record, dict):
+                raise ValueError("bell dispatch payload is not an object")
+        except (TypeError, ValueError) as exc:
+            log(f"dispatch error broadcast={broadcast_id} error={exc}")
+            schedule_bell_dispatch_retry(
+                {"broadcast_id": broadcast_id, "dispatch_attempts": attempts},
+                "ipc_handoff_failed",
+            )
+            continue
+        hand_off_claimed_bell(broadcast_id, record, attempts)
 
 
 def bell_group_targets(groups_value):
@@ -749,14 +894,16 @@ def fire_event(event, day_value):
         "explicit_targets": explicit_targets,
         "runtime_kind": "bell",
     }
-    mark_events_dispatched(
+    queued = queue_bell_dispatch(
         int(event.get("schedule_id") or 0),
         day_value,
         [event.get("event_id")],
-        broadcast_id,
+        record,
     )
-    log(f"fire event={event.get('event_id')} broadcast={broadcast_id} groups={group_ids} audio={audio}")
-    dispatch_bell_record(record)
+    if queued:
+        if claim_bell_dispatch(broadcast_id):
+            hand_off_claimed_bell(broadcast_id, record, 1)
+        log(f"fire event={event.get('event_id')} broadcast={broadcast_id} groups={group_ids} audio={audio}")
 
 
 def fire_event_cluster(cluster):
@@ -803,17 +950,39 @@ def fire_event_cluster(cluster):
         "explicit_targets": explicit_targets,
         "runtime_kind": "bell",
     }
-    mark_events_dispatched(
+    queued = queue_bell_dispatch(
         cluster["schedule_id"],
         cluster["start_at"].date(),
         [event.get("event_id") for event in events],
-        broadcast_id,
+        record,
     )
-    log(
-        f"fire cluster schedule={cluster['schedule_id']} events="
-        f"{[event.get('event_id') for event in events]} groups={group_ids} audio={audio_path}"
-    )
-    dispatch_bell_record(record)
+    if queued:
+        if claim_bell_dispatch(broadcast_id):
+            hand_off_claimed_bell(broadcast_id, record, 1)
+        log(
+            f"fire cluster schedule={cluster['schedule_id']} events="
+            f"{[event.get('event_id') for event in events]} groups={group_ids} audio={audio_path}"
+        )
+
+
+def process_schedule(schedule, now):
+    schedule_id = int(schedule["id"])
+    day_value = now.date()
+    last_seen = last_seen_by_schedule.get(schedule_id)
+    if last_seen is not None and last_seen.date() != day_value:
+        last_seen = None
+    last_seen = bounded_catchup_reference(day_value, last_seen, now)
+
+    events = fetch_schedule_events_after(schedule, day_value, last_seen, now.strftime("%w"))
+    index = 0
+    while index < len(events) and bell_event_start(day_value, events[index]) <= now:
+        cluster, consumed = build_bell_cluster(schedule, events, index, day_value)
+        fire_event_cluster(cluster)
+        last_seen = max(last_seen, cluster["end_at"])
+        last_seen_by_schedule[schedule_id] = last_seen
+        index += consumed
+    last_seen_by_schedule[schedule_id] = max(last_seen, now)
+    return events, index
 
 
 def main():
@@ -825,57 +994,40 @@ def main():
         f"cluster_max_events={BELL_CLUSTER_MAX_EVENTS} "
         f"startup_grace_seconds={BELL_STARTUP_GRACE_SECONDS}"
     )
-    while True:
-        sleep_for = POLL_INTERVAL
-        try:
-            for schedule in fetch_enabled_schedules():
-                try:
-                    schedule_id = int(schedule["id"])
-                    timezone = timezone_for(schedule.get("timezone"))
-                    now = datetime.now(timezone).replace(tzinfo=None)
-                    day_start = datetime.combine(now.date(), datetime.min.time()) - timedelta(seconds=1)
-                    last_seen = last_seen_by_schedule.get(schedule_id)
-                    if last_seen is None:
-                        last_seen = max(day_start, now - timedelta(seconds=BELL_STARTUP_GRACE_SECONDS))
-                    if now.date() != last_seen.date():
-                        last_seen = day_start
-                    last_seen = bounded_catchup_reference(now.date(), last_seen, now)
-                    if last_seen > now:
-                        last_seen_by_schedule[schedule_id] = last_seen
-                        continue
-                    due_events = fetch_due_events(schedule, last_seen, now)
-                    advance_to = now
-                    if due_events:
-                        first_due_start = bell_event_start(now.date(), due_events[0]) - timedelta(seconds=1)
-                        cluster_reference = bounded_catchup_reference(now.date(), first_due_start, now)
-                        schedule_events = fetch_schedule_events_after(schedule, now.date(), cluster_reference, now.strftime("%w"))
-                        index = 0
-                        while index < len(schedule_events):
-                            event = schedule_events[index]
-                            if bell_event_start(now.date(), event) > now:
-                                break
-                            cluster, consumed = build_bell_cluster(schedule, schedule_events, index, now.date())
-                            advance_to = max(advance_to, cluster["end_at"])
-                            last_seen_by_schedule[schedule_id] = max(last_seen, advance_to)
-                            fire_event_cluster(cluster)
-                            index += consumed
-                    last_seen_by_schedule[schedule_id] = max(last_seen, advance_to)
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="bell-maintenance") as maintenance:
+        preparation = None
+        recovery = None
+        while True:
+            deadline = time.monotonic() + POLL_INTERVAL
+            upcoming = []
+            try:
+                for schedule in fetch_enabled_schedules():
                     try:
-                        next_start = prepare_upcoming_clusters(schedule, now)
+                        timezone = timezone_for(schedule.get("timezone"))
+                        now = datetime.now(timezone).replace(tzinfo=None)
+                        events, index = process_schedule(schedule, now)
+                        if index == len(events):
+                            continue
+                        next_start = bell_event_start(now.date(), events[index])
+                        wake_time = time.monotonic() + (
+                            next_start - datetime.now(timezone).replace(tzinfo=None)
+                        ).total_seconds()
+                        deadline = min(deadline, wake_time)
+                        if next_start - now <= timedelta(seconds=BELL_PREBUILD_LEAD_SECONDS):
+                            upcoming.append((schedule, events, index, now))
                     except Exception as exc:
-                        next_start = None
-                        log(f"prepare_error schedule_id={schedule_id} error={exc}")
-                    if next_start is not None:
-                        until_next = (next_start - datetime.now(timezone).replace(tzinfo=None)).total_seconds()
-                        if until_next > 0:
-                            sleep_for = min(sleep_for, until_next)
-                        else:
-                            sleep_for = min(sleep_for, 0.05)
-                except Exception as exc:
-                    log(f"schedule_error schedule_id={schedule.get('id')} error={exc}")
-        except Exception as exc:
-            log(f"loop_error={exc}")
-        time.sleep(max(0.05, min(POLL_INTERVAL, sleep_for)))
+                        log(f"schedule_error schedule_id={schedule.get('id')} error={exc}")
+            except Exception as exc:
+                log(f"loop_error={exc}")
+
+            if recovery is None or recovery.done():
+                if recovery is not None and recovery.exception() is not None:
+                    log(f"retry_error error={recovery.exception()}")
+                recovery = maintenance.submit(retry_bell_dispatches)
+            if upcoming and (preparation is None or preparation.done()):
+                preparation = maintenance.submit(prepare_upcoming_clusters, upcoming)
+
+            time.sleep(max(0, deadline - time.monotonic()))
 
 
 if __name__ == "__main__":

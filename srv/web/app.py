@@ -71,6 +71,8 @@ try:
 except ImportError:
     OneLogin_Saml2_Auth = None
 import endpoints
+from srv import web_widget
+from srv.web.widget_views import register_widget_routes
 from srv.bell_feature import SETTING as BELLS_SETTING, bells_enabled, bells_override
 from srv.email_verification import email_sign_in_allowed
 from srv.notification_preferences import SETTINGS_PATH as NOTIFICATION_SETTINGS_PATH
@@ -117,6 +119,7 @@ from flask import (
     send_from_directory,
     session,
 )
+from srv.web.regional import RegionalPreferences, SETTING as REGIONAL_TIME_SETTING
 from werkzeug.utils import secure_filename
 from werkzeug.exceptions import HTTPException
 
@@ -448,16 +451,28 @@ def user_account_is_expired(user, now=None):
     return bool(expires_at and expires_at <= (now or datetime.now()))
 
 
+def regional_preferences():
+    if not has_request_context():
+        return RegionalPreferences()
+    if "ops_regional_preferences" not in g:
+        try:
+            row = query_one("SELECT value FROM systemsettings WHERE parameter=%s", (REGIONAL_TIME_SETTING,))
+        except pymysql.MySQLError:
+            row = None
+        g.ops_regional_preferences = RegionalPreferences.from_value(row["value"] if row else None)
+    return g.ops_regional_preferences
+
+
 def locale_date_text(value):
-    if not isinstance(value, datetime):
-        return ""
-    return value.strftime("%x")
+    return regional_preferences().date_text(value)
 
 
 def locale_time_text(value):
-    if not isinstance(value, datetime):
-        return ""
-    return value.strftime("%X")
+    return regional_preferences().time_text(value)
+
+
+def locale_datetime_text(value, *, seconds=True):
+    return regional_preferences().datetime_text(value, seconds=seconds)
 
 
 def humanize_remaining_duration(delta):
@@ -939,8 +954,10 @@ def execute_many(statements):
 def settings():
     rows = query_all("SELECT parameter, value FROM systemsettings")
     data = {str(row["parameter"]): "" if row["value"] is None else str(row["value"]) for row in rows}
-    if has_request_context() and (truthy(data.get("ldap_enabled")) or data.get("identity_provider") == "ldap"):
-        start_ldap_sync_worker()
+    if has_request_context():
+        g.ops_regional_preferences = RegionalPreferences.from_value(data.get(REGIONAL_TIME_SETTING))
+        if truthy(data.get("ldap_enabled")) or data.get("identity_provider") == "ldap":
+            start_ldap_sync_worker()
     return data
 
 
@@ -1180,6 +1197,8 @@ def ensure_message_vendor_schema():
         return
     statements = []
     message_columns = table_columns("messages")
+    if "public_message" not in message_columns:
+        statements.append(("ALTER TABLE messages ADD COLUMN public_message MEDIUMTEXT DEFAULT NULL", ()))
     if "vendor_specific" not in message_columns:
         statements.append(("ALTER TABLE messages ADD COLUMN vendor_specific TEXT DEFAULT NULL", ()))
     if "response_form" not in message_columns:
@@ -1195,6 +1214,8 @@ def ensure_message_vendor_schema():
     if message_audio and "text" not in str(message_audio.get("Type") or "").lower():
         statements.append(("ALTER TABLE messages MODIFY COLUMN audio TEXT DEFAULT NULL", ()))
     broadcast_columns = table_columns("broadcasts")
+    if "public_message" not in broadcast_columns:
+        statements.append(("ALTER TABLE broadcasts ADD COLUMN public_message MEDIUMTEXT DEFAULT NULL", ()))
     if "vendor_specific" not in broadcast_columns:
         statements.append(("ALTER TABLE broadcasts ADD COLUMN vendor_specific TEXT DEFAULT NULL", ()))
     else:
@@ -5074,8 +5095,9 @@ document.addEventListener('DOMContentLoaded', function() {{
         f'<div class="ops-response-notices" data-response-notifications="{h(sender_id)}" hidden></div>'
         if sender_id and can_send_messages(user_preferences) else ""
     )
+    regional = regional_preferences()
     html_doc = f"""<!DOCTYPE html>
-<html lang="en" data-theme="{h(theme)}" style="color-scheme:{h(color_scheme)};--ops-accent:{accent};--ops-accent-hover:{accent_hover};--ops-on-accent:{on_accent}">
+<html lang="en" data-ops-date-format="{regional.date_format}" data-ops-hour-format="{regional.hour_format}" data-theme="{h(theme)}" style="color-scheme:{h(color_scheme)};--ops-accent:{accent};--ops-accent-hover:{accent_hover};--ops-on-accent:{on_accent}">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -5087,6 +5109,7 @@ document.addEventListener('DOMContentLoaded', function() {{
 <link rel="stylesheet" href="/bundled-assets/page-navigation.css" />
 <script defer src="/bundled-assets/page-navigation.js"></script>
 {desktop_inject}
+<script src="/assets/regional-time.js"></script>
 <script src="/assets/broadcast-audio.js"></script>
 <script defer src="/assets/broadcast-sync.js"></script>
 <link rel="stylesheet" href="/assets/broadcast-engagement.css" />
@@ -5779,6 +5802,23 @@ def builtin_endpoint_modules():
             "has_settings_page": False,
             "has_forms": bool(getattr(service_monitor_web_mod, "forms", None)) if service_monitor_web_mod else False,
         },
+        web_widget.MODULE: {
+            "module": web_widget.MODULE,
+            "name": web_widget.NAME,
+            "description": web_widget.DESCRIPTION,
+            "developer": "Open Paging Server",
+            "input_type": "Output",
+            "version": endpoints.OPS_VERSION,
+            "enabled": True,
+            "loaded": True,
+            "trusted": True,
+            "can_load": True,
+            "system_builtin": True,
+            "input_capable": False,
+            "output_capable": True,
+            "has_settings_page": False,
+            "has_forms": True,
+        },
         endpoints.SOUND_CARD_MODULE: {
             "module": endpoints.SOUND_CARD_MODULE,
             "name": endpoints.SOUND_CARD_NAME,
@@ -5859,6 +5899,8 @@ def traceback_view(trace_id):
 
 @app.after_request
 def apply_page_cache_headers(response):
+    if request.endpoint == "web_widget_frame":
+        return response
     if response.mimetype != "text/html":
         if request.endpoint == "static" and response.status_code in {200, 206, 304}:
             response.headers["Cache-Control"] = "private, max-age=3600"
@@ -5893,6 +5935,8 @@ window.addEventListener("pageshow", (event) => {
 
 @app.after_request
 def apply_ui_font(response):
+    if request.endpoint == "web_widget_frame":
+        return response
     if response.mimetype != "text/html" or response.is_streamed or response.direct_passthrough:
         return response
     html = response.get_data(as_text=True)
@@ -7369,6 +7413,12 @@ def asset_path(name):
     return path
 
 
+register_widget_routes(
+    app, db=db, query_one=query_one, query_all=query_all,
+    assets=WEB_STATIC_DIR, asset_path=asset_path, runtime_dir=endpoints.RUNTIME_DIR,
+)
+
+
 LOGIN_BACKGROUND_IMAGE_EXTENSIONS = {".png", ".jpg", ".bmp"}
 
 
@@ -7640,6 +7690,13 @@ def endpoint_module_settings_configure():
 SETTINGS_TABS = "<div class='tabs'><a href='/admin/settings/general'>General</a><a href='/admin/settings/login'>Login</a><a href='/admin/settings/identity'>Identity</a><a href='/admin/settings/sip'>SIP</a><a href='/admin/settings/branding'>Branding</a><a href='/admin/settings/fonts'>Fonts</a><a href='/admin/settings/advanced'>Advanced</a><a href='/admin/settings/about'>About</a></div>"
 
 
+@alias("/admin/settings/clock")
+@alias("/admin/settings/clock/date-time", methods=["GET", "POST"])
+@alias("/admin/settings/clock/ntp-server", methods=["GET", "POST"])
+def settings_clock():
+    return dispatch_web_page("admin/settings/clock")
+
+
 @alias("/admin/settings/general", methods=["GET", "POST"])
 def settings_general():
     return dispatch_web_page("admin/settings/general")
@@ -7882,6 +7939,9 @@ def edit_endpoint_redirect():
 
 
 if __name__ == "__main__":
+    from webd import start_ntp_worker
+
+    start_ntp_worker(db)
     ensure_identity_access_schema()
     start_ldap_sync_worker()
     app.run("0.0.0.0", int(os.getenv("PORT", "8080")))

@@ -19,7 +19,7 @@ from srv import developer_short_message
 from srv.web.app import (
     ASSET_DIR, Response, abort, all_recipients_disabled, asset_path, can_send_messages, db,
     demo_mode_enabled, endpoint_ipc, endpoint_output_capable, ensure_message_vendor_schema,
-    filter_message_rows_for_user, h, legacy_page, legacy_user_context, query_all, query_one,
+    filter_message_rows_for_user, h, legacy_page, legacy_user_context, locale_datetime_text, query_all, query_one,
     redirect, request, require_user, send_file,
     traceback, user_can_access_message, uuid,
 )
@@ -240,7 +240,7 @@ def expiration_summary(user, rule):
             quantity, seconds = divmod(seconds, size)
             if quantity:
                 parts.append(f"{quantity} {unit}{'s' if quantity != 1 else ''}")
-        estimate = f'{expires:%b} {expires.day}, {expires:%Y %I:%M %p}'
+        estimate = locale_datetime_text(expires, seconds=False)
         conditions.append(
             f'in {join_words(parts)} from send (est. <time data-review-estimate '
             f'datetime="{h(expires.isoformat())}">{h(estimate)}</time>)'

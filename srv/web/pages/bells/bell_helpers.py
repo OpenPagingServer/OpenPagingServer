@@ -141,12 +141,12 @@ def bell_header(title, subtitle="", actions=""):
 def bell_clock_script():
     return """
 <script>
-let bellsClock = { timestamp: null, uses12Hour: false, timezone: undefined };
+let bellsClock = { timestamp: null, uses12Hour: false, dateFormat: undefined, timezone: undefined };
 function renderBellClock() {
   if (bellsClock.timestamp === null) return;
   const now = new Date(bellsClock.timestamp);
-  document.getElementById('systemDate').textContent = now.toLocaleDateString(undefined, { weekday:'long', year:'numeric', month:'long', day:'numeric', timeZone:bellsClock.timezone });
-  document.getElementById('systemTime').textContent = now.toLocaleTimeString(undefined, { hour:'numeric', minute:'2-digit', second:'2-digit', hour12:bellsClock.uses12Hour, timeZone:bellsClock.timezone });
+  document.getElementById('systemDate').textContent = OpsRegionalTime.date(now, {timeZone: bellsClock.timezone, format: bellsClock.dateFormat});
+  document.getElementById('systemTime').textContent = OpsRegionalTime.time(now, {timeZone: bellsClock.timezone, hours: bellsClock.uses12Hour ? '12' : '24'});
   bellsClock.timestamp += 1000;
 }
 async function refreshServerClock(){
@@ -155,6 +155,7 @@ async function refreshServerClock(){
     const data = await response.json();
     bellsClock.timestamp = data.timestamp_ms;
     bellsClock.uses12Hour = !!data.uses_12_hour;
+    bellsClock.dateFormat = data.date_format;
     bellsClock.timezone = data.timezone || undefined;
     renderBellClock();
   } catch (error) {

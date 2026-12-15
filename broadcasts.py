@@ -22,7 +22,10 @@ from active_broadcast_store import (
     mark_active_broadcast_delivery,
     put_active_broadcast,
 )
-from group_features import build_monitor_message_child_records, selected_group_ids
+from group_features import (
+    all_recipients_disabled, build_monitor_message_child_records, group_member_tokens,
+    recipient_group_ids, selected_group_ids, selected_group_rows,
+)
 from srv import developer_short_message
 from tts import decode_tts_token, encode_tts_token, join_audio_entries, split_audio_entries
 
@@ -66,50 +69,51 @@ def is_text_type(value):
 
 
 @cache
-def _message_markdown_parser():
+def _message_markdown_parser(allow_images=True):
     from markdown_it import MarkdownIt
 
-    return MarkdownIt("commonmark", {"html": False, "breaks": True})
+    parser = MarkdownIt("commonmark", {"html": False, "breaks": True})
+    if not allow_images:
+        parser.disable("image")
+    return parser
 
 
 def message_markdown_tokens(value):
     return _message_markdown_parser().parse(str(value or ""))
 
 
-def render_message_markdown(value):
-    return _message_markdown_parser().render(str(value or ""))
-
-
-def _inline_text(node):
-    if node.type in {"softbreak", "hardbreak"}:
-        return "\n"
-    if node.children:
-        return "".join(_inline_text(child) for child in node.children)
-    return node.content
-
-
-def _block_text(node):
-    if node.type in {"paragraph", "heading"}:
-        return "".join(_inline_text(child) for child in node.children)
-    if node.type in {"fence", "code_block"}:
-        return node.content.removesuffix("\n")
-    if node.type in {"bullet_list", "ordered_list"}:
-        start = int(node.attrs.get("start", 1))
-        items = []
-        for index, item in enumerate(node.children):
-            marker = f"{start + index}. " if node.type == "ordered_list" else "- "
-            content = _block_text(item)
-            indent = "\n" + " " * len(marker)
-            items.append((marker + content.replace("\n", indent)).rstrip())
-        return "\n".join(items)
-    separator = "\n" if node.type == "list_item" else "\n\n"
-    return separator.join(filter(None, map(_block_text, node.children)))
+def render_message_markdown(value, allow_images=True):
+    return _message_markdown_parser(allow_images).render(str(value or ""))
 
 
 def filter_message_markdown(value):
     from markdown_it.tree import SyntaxTreeNode
 
-    return _block_text(SyntaxTreeNode(message_markdown_tokens(value)))
+    def inline_text(node):
+        if node.type in {"softbreak", "hardbreak"}:
+            return "\n"
+        if node.children:
+            return "".join(inline_text(child) for child in node.children)
+        return node.content
+
+    def block_text(node):
+        if node.type in {"paragraph", "heading"}:
+            return "".join(inline_text(child) for child in node.children)
+        if node.type in {"fence", "code_block"}:
+            return node.content.removesuffix("\n")
+        if node.type in {"bullet_list", "ordered_list"}:
+            start = int(node.attrs.get("start", 1))
+            items = []
+            for index, item in enumerate(node.children):
+                marker = f"{start + index}. " if node.type == "ordered_list" else "- "
+                content = block_text(item)
+                indent = "\n" + " " * len(marker)
+                items.append((marker + content.replace("\n", indent)).rstrip())
+            return "\n".join(items)
+        separator = "\n" if node.type == "list_item" else "\n\n"
+        return separator.join(filter(None, map(block_text, node.children)))
+
+    return block_text(SyntaxTreeNode(message_markdown_tokens(value)))
 
 
 MESSAGE_IMAGE_WIDTH = 1920
@@ -670,7 +674,37 @@ def message_variable_api_value(option, cache, cursor=None, show_online_docs=None
     return payload
 
 
-def expand_message_variables(text, cursor, sender="", sender_context=None, now=None, api_cache=None, product_name="", extra_vars=None, allow_status=True):
+def public_message_values(value):
+    try:
+        data = json.loads(value) if value else None
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {field: str(data.get(field) or "") for field in ("shortmessage", "longmessage")}
+
+
+def format_message_recipients(rows, option):
+    options = dict(urllib.parse.parse_qsl(option or ""))
+    labels = []
+    seen = set()
+    for row in rows:
+        members = group_member_tokens(row.get("members")) + group_member_tokens(row.get("monitor_members"))
+        if options.get("exclude_web_widgets") == "1" and members and all(
+            token.lower().startswith("webwidget/") for token in members
+        ):
+            continue
+        group_id = row["id"]
+        label = options.get(f"group.{group_id}", "").strip() or row.get("name") or group_id
+        if label and label not in seen:
+            seen.add(label)
+            labels.append(label)
+    if options.get("and") == "1" and len(labels) > 1:
+        return ", ".join(labels[:-1]) + " and " + labels[-1]
+    return ", ".join(labels)
+
+
+def expand_message_variables(text, cursor, sender="", sender_context=None, now=None, api_cache=None, product_name="", extra_vars=None, allow_status=True, recipients=None):
     raw_text = str(text or "")
     if not raw_text:
         return raw_text
@@ -695,6 +729,8 @@ def expand_message_variables(text, cursor, sender="", sender_context=None, now=N
             return message_variable_api_value(option, cache, cursor=cursor)
         if key == "productname":
             return product
+        if key == "recipients" and recipients is not None:
+            return recipients(option)
         if key == "monitorname":
             if "monitorname" in extras:
                 return str(extras.get("monitorname") or "")
@@ -724,19 +760,29 @@ def expand_broadcast_record_variables(cursor, record, source_values=None):
             extra_vars["monitorname"] = str(source.get("monitorname") or "")
         if "status" in source:
             extra_vars["status"] = str(source.get("status") or "")
+
+    @cache
+    def recipient_rows():
+        groups = record.get("groups")
+        rows = selected_group_rows(cursor, groups)
+        if not rows and "0" in recipient_group_ids(groups) and not all_recipients_disabled(cursor):
+            return [{"id": "0", "name": "All Recipients"}]
+        return rows
+
+    def expand(text, *, allow_status=True):
+        return expand_message_variables(
+            text, cursor, sender=sender, sender_context=sender_context, now=issued,
+            api_cache=api_cache, product_name=product, extra_vars=extra_vars, allow_status=allow_status,
+            recipients=lambda option: format_message_recipients(recipient_rows(), option),
+        )
+
     for key in ("shortmessage", "longmessage"):
         if key in record:
-            record[key] = expand_message_variables(
-                record.get(key),
-                cursor,
-                sender=sender,
-                sender_context=sender_context,
-                now=issued,
-                api_cache=api_cache,
-                product_name=product,
-                extra_vars=extra_vars,
-                allow_status=(key == "longmessage"),
-            )
+            record[key] = expand(record[key], allow_status=key == "longmessage")
+    if public := public_message_values(record.get("public_message")):
+        for key, text in public.items():
+            public[key] = expand(text, allow_status=key == "longmessage")
+        record["public_message"] = json.dumps(public)
     if "audio" in record:
         audio_entries = []
         for entry in split_audio_entries(record.get("audio")):
@@ -744,17 +790,7 @@ def expand_broadcast_record_variables(cursor, record, source_values=None):
             if not payload:
                 audio_entries.append(entry)
                 continue
-            payload["text"] = expand_message_variables(
-                payload.get("text"),
-                cursor,
-                sender=sender,
-                sender_context=sender_context,
-                now=issued,
-                api_cache=api_cache,
-                product_name=product,
-                extra_vars=extra_vars,
-                allow_status=True,
-            )
+            payload["text"] = expand(payload.get("text"))
             audio_entries.append(encode_tts_token(payload))
         record["audio"] = join_audio_entries(audio_entries)
     return record
@@ -1092,6 +1128,7 @@ def fetch_template(cursor, message_id):
         "name",
         "shortmessage",
         "longmessage",
+        "public_message",
         "icon",
         "color",
         "type",
@@ -1142,11 +1179,13 @@ def create_broadcast_record(values, groups=None, sender=None):
         "name": values.get("name") or "",
         "shortmessage": values.get("shortmessage") or "",
         "longmessage": values.get("longmessage") or "",
+        "public_message": values.get("public_message"),
         "icon": values.get("icon") or "",
         "color": values.get("color") or "",
         "vendor_specific": values.get("vendor_specific") or "",
         "response_form": values.get("response_form"),
         "sender_user_id": values.get("sender_user_id"),
+        "source_module": values.get("source_module"),
         "font": values.get("font") or "",
         "template_id": values.get("template_id"),
         "expires_rule": values.get("expires_rule") or expires_rule,
@@ -1183,6 +1222,7 @@ def template_broadcast_values(template, overrides=None):
         "name": template.get("name") or "",
         "shortmessage": template.get("shortmessage") or "",
         "longmessage": template.get("longmessage") or "",
+        "public_message": template.get("public_message"),
         "icon": template.get("icon") or "",
         "color": template.get("color") or "",
         "vendor_specific": template.get("vendor_specific") or "",
@@ -1194,6 +1234,7 @@ def template_broadcast_values(template, overrides=None):
         "image": template.get("image") or "",
         "audio": template.get("audio") or "",
         "priority": template.get("priority") or "Normal",
+        "source_module": None,
     }
     for key, value in (overrides or {}).items():
         if key in values and value not in (None, ""):

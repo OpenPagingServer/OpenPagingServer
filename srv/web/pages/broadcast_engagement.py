@@ -3,18 +3,20 @@ import csv
 import io
 import json
 from collections import Counter
+from datetime import datetime
 from urllib.parse import quote
 
 from flask import Response, abort, jsonify, request, session
 
 from active_broadcast_store import fetch_active_broadcast
+from group_features import fetch_group_rows
 from markdown_it import MarkdownIt
 from srv.broadcast_engagement import (
     activity_for, broadcast_form, ensure_schema, is_audio_only, response_count, update_activity,
 )
 from srv.web.app import (
-    can_manage_broadcasts, can_send_messages, db, demo_mode_active, h, is_admin_user,
-    legacy_page, legacy_user_context, query_all, query_one, require_desktop_client,
+    can_manage_broadcasts, can_send_messages, db, demo_mode_active, filter_group_rows_for_user, h, is_admin_user,
+    legacy_page, legacy_user_context, locale_datetime_text, query_all, query_one, require_desktop_client,
     require_user, settings, user_in_broadcast,
 )
 
@@ -146,13 +148,45 @@ def _cell(value):
     return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value
 
 
+def _recipient_label(record, user):
+    conn = db()
+    try:
+        with conn.cursor() as cursor:
+            groups = filter_group_rows_for_user(user, fetch_group_rows(cursor))
+    finally:
+        conn.close()
+    raw_groups = str(record.get("groups") or "").strip()
+    if raw_groups == "0":
+        return ", ".join(row.get("name") or row.get("id") or "" for row in groups
+                         if row.get("name") or row.get("id")) or "All recipients"
+    by_id = {str(row.get("id") or ""): row for row in groups}
+    labels = [
+        (by_id.get(group_id) or {}).get("name") or group_id
+        for group_id in (part.strip() for part in raw_groups.split("."))
+        if group_id.strip()
+    ]
+    return ", ".join(labels) if labels else "No recipients"
+
+
+def _sent_at_text(value):
+    sent_at = value
+    if not isinstance(sent_at, datetime):
+        try:
+            sent_at = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+        except ValueError:
+            return str(value or "Unknown")
+    return locale_datetime_text(sent_at) or str(value or "Unknown")
+
+
 def collected(bid):
     user = require_user()
     if not isinstance(user, dict):
         return user
     record = _report_record(user, bid)
     ensure_schema()
-    questions = broadcast_form(record).get("questions", [])
+    response_form = broadcast_form(record)
+    responses_enabled = bool(response_form.get("enabled"))
+    questions = response_form.get("questions", [])
     activity = query_all("""
         SELECT a.user_id, a.seen_at, a.acknowledged_at, a.last_acknowledged_at, u.username, u.display_name
         FROM broadcast_recipient_activity a LEFT JOIN users u ON a.user_id=u.id
@@ -207,20 +241,24 @@ def collected(bid):
             rendered = _response_markdown.render(text) if q["type"] == "long" else h(", ".join(text) if isinstance(text, list) else text)
             values.append(f'<td class="markdown-body">{rendered}</td>')
         answer_rows.append(f'<tr><td>{h(_person(row))}</td><td>{h(row["submitted_at"])}</td>{"".join(values)}</tr>')
+    response_section = f"""<section class="ops-report-card"><h2>Responses</h2><div class="ops-report-table">
+    <table><thead><tr><th>Recipient</th><th>Submitted at</th>{''.join(f'<th>{h(q["label"])}</th>' for q in questions)}</tr></thead>
+    <tbody>{''.join(answer_rows)}</tbody></table></div>{'' if responses else '<p>No responses collected yet.</p>'}</section>""" if responses_enabled else ""
+    response_count = f"<p>{len(responses)} responses</p>" if responses_enabled else ""
     content = f"""
-    <header class="ops-report-header"><div><h1>Collected data</h1><p>{h(record.get('name') or 'Broadcast')}</p></div>
+    <header class="ops-report-header">
+    <a class="ops-engage-button" href="/broadcasts/?tab=sent"><i class="fa-solid fa-arrow-left" aria-hidden="true"></i> Back to Sent Broadcasts</a>
+    <div><h1>Collected data</h1><p>{h(record.get('name') or 'Broadcast')} sent to {h(_recipient_label(record, user))} at {h(_sent_at_text(record.get('issued')))}</p></div>
     <a class="ops-engage-button" href="?format=csv"><i class="fa-solid fa-download" aria-hidden="true"></i> Export CSV</a></header>
     <div class="ops-report-grid">
     <section class="ops-report-card ops-chart-summary">
       <div class="ops-donut" role="img" aria-label="{ack_count} of {len(activity)} tracked recipients acknowledged" style="--percentage:{ack_count * 100 / max(1, len(activity)):.1f}%"></div>
-      <div><h3>{ack_count} acknowledgements</h3><p>{len(activity)} recipients with recorded activity</p><p>{len(responses)} responses</p></div>
+      <div><h3>{ack_count} acknowledgements</h3><p>{len(activity)} recipients with recorded activity</p>{response_count}</div>
     </section>{''.join(stats)}</div>
     <section class="ops-report-card"><h2>Recipient activity</h2><div class="ops-report-table">
     <table><thead><tr><th>Recipient</th><th>Last acknowledged at</th><th>Seen at</th><th>Status</th></tr></thead><tbody>{acknowledged}</tbody></table>
     </div>{'' if activity else '<p>No activity recorded yet.</p>'}</section>
-    <section class="ops-report-card"><h2>Responses</h2><div class="ops-report-table">
-    <table><thead><tr><th>Recipient</th><th>Submitted at</th>{''.join(f'<th>{h(q["label"])}</th>' for q in questions)}</tr></thead>
-    <tbody>{''.join(answer_rows)}</tbody></table></div>{'' if responses else '<p>No responses collected yet.</p>'}</section>"""
+    {response_section}"""
     response = legacy_page("Collected data", legacy_user_context(user), "broadcasts", "", content, "")
     response.headers["Cache-Control"] = "private, no-store"
     return response

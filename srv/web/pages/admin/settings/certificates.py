@@ -276,7 +276,7 @@ def renewal_label(record):
     renewal_at = record.get("renewal_at")
     if not record.get("certbot_name") or renewal_at is None:
         return ""
-    renewal_date = datetime.utcfromtimestamp(int(renewal_at)).strftime("%Y-%m-%d %H:%M UTC")
+    renewal_date = locale_datetime_text(datetime.utcfromtimestamp(int(renewal_at)), seconds=False) + " UTC"
     return f'<div class="certificate-renewal">Renewal date: {h(renewal_date)}</div>'
 
 

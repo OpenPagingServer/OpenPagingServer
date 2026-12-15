@@ -33,6 +33,8 @@ BROADCASTS_STYLE = r"""
 .broadcast-received-empty i{font-size:clamp(3.5rem,9vw,5rem);}
 .broadcast-received-empty h1{margin:12px 0 0;}
 .broadcast-management-hint{margin:0 0 12px;text-align:left;}
+.broadcast-expired-filter{display:flex;align-items:center;gap:8px;margin:0 0 12px;}
+.broadcast-expired-filter input{width:18px;height:18px;accent-color:var(--ops-accent);}
 @media(prefers-color-scheme:dark){.broadcast-received-empty{color:#FFF;}}
 .dropdown{position:relative;display:inline-block;}
 .dropbtn{background:none;border:none;font-size:1.2em;cursor:pointer;color:#777;padding:5px 10px;}
@@ -312,7 +314,7 @@ def visible_records_for_user(user, cursor):
     return visible
 
 
-def sent_broadcast_records(user):
+def sent_broadcast_records(user, *, include_expired=False):
     ensure_message_vendor_schema()
     owned = query_all(
         "SELECT * FROM broadcasts WHERE sender_user_id=%s ORDER BY issued DESC LIMIT 500",
@@ -320,16 +322,26 @@ def sent_broadcast_records(user):
     )
     active = {str(record["id"]): record for record in list_active_broadcasts(limit=1000)
               if str(record.get("sender_user_id") or "") == str(user["id"])}
-    return [dict(active.get(str(record["id"]), record), sender_can_expire=str(record["id"]) in active)
-            for record in owned]
+    records = [dict(active.get(str(record["id"]), record), sender_can_expire=str(record["id"]) in active)
+               for record in owned]
+    if not include_expired:
+        records = [
+            record for record in records
+            if str(record.get("delivery") or "").strip().lower() != "expired"
+            and (
+                record.get("sender_can_expire")
+                or str(record.get("delivery") or "").strip().lower() in {"failed", "cancelled", "stopped"}
+            )
+        ]
+    return records
 
 
-def render_broadcast_list(user, *, sent=False):
+def render_broadcast_list(user, *, sent=False, include_expired=False):
     conn = db()
     try:
         with conn.cursor() as cur:
             group_rows = fetch_group_rows(cur)
-            visible = sent_broadcast_records(user) if sent else visible_records_for_user(user, cur)
+            visible = sent_broadcast_records(user, include_expired=include_expired) if sent else visible_records_for_user(user, cur)
     finally:
         conn.close()
     group_rows = filter_group_rows_for_user(user, group_rows)
@@ -413,7 +425,7 @@ def render_broadcast_list(user, *, sent=False):
     <div class="broadcast-cell muted" data-label="Type">{h(kind_label(record))}</div>
     <div class="broadcast-cell" data-label="Recipients">{h(groups_label(record, group_rows))}</div>
     {sender_cell}
-    <div class="broadcast-cell muted" data-label="Started">{h(record.get("issued") or "")}</div>
+    <div class="broadcast-cell muted" data-label="Started">{h(locale_datetime_text(parse_record_datetime(record.get("issued"))) or record.get("issued") or "")}</div>
     <div class="broadcast-actions" data-label="Actions">
         {''.join(action_buttons)}
     </div>
@@ -469,6 +481,7 @@ def handle_request():
     can_send = can_send_messages(user)
     tab = request.args.get("tab", "received")
     sent = tab == "sent"
+    show_expired = sent and request.args.get("show_expired") == "1"
     if request.method == "POST":
         if sent and can_send:
             expected = session.get("sent_broadcasts_csrf") or ""
@@ -545,7 +558,7 @@ def handle_request():
     if request.args.get("fragment") == "1":
         if not (can_send if sent else can_manage):
             abort(403)
-        return Response(render_broadcast_list(user, sent=sent), mimetype="text/html")
+        return Response(render_broadcast_list(user, sent=sent, include_expired=show_expired), mimetype="text/html")
 
     if tab not in ("sent", "manage"):
         empty_html = (
@@ -582,9 +595,13 @@ def handle_request():
         </div>
     </div>
 </div>""" if not sent else ""
+    expired_filter = f"""<form class="broadcast-expired-filter" method="get" action="/broadcasts/">
+    <input type="hidden" name="tab" value="sent">
+    <label><input type="checkbox" name="show_expired" value="1"{" checked" if show_expired else ""} onchange="this.form.submit()"> Show expired broadcasts</label>
+</form>""" if sent else ""
     content = broadcasts_header(tab, can_manage, can_send) + f"""<section aria-label="{title}">
-{menu}<div id="broadcastListRoot">{render_broadcast_list(user, sent=sent)}</div></section>"""
-    management_path = "/broadcasts/?tab=" + tab
+{menu}{expired_filter}<div id="broadcastListRoot">{render_broadcast_list(user, sent=sent, include_expired=show_expired)}</div></section>"""
+    management_path = "/broadcasts/?tab=" + tab + ("&show_expired=1" if show_expired else "")
     script = f"const broadcastManagementPath = {json.dumps(management_path)}; const broadcastManagementCsrf = {json.dumps(csrf)};" + r"""
 function toggleBroadcastMenu(button) {
   document.querySelectorAll('.dropdown-content.open').forEach(function(menu) {

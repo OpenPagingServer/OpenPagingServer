@@ -1,6 +1,7 @@
 from srv.broadcast_engagement import form_value
 from srv.web.app import *
 from srv.web.font_support import normalize_message_font
+from srv.web.pages.messages.recipients import recipient_groups
 from srv.web.pages.messages.form_common import (
     MARKDOWN_ASSETS,
     long_message_editor_html,
@@ -16,6 +17,8 @@ from srv.web.pages.messages.form_common import (
     message_variable_field_html,
     message_variable_guide_html,
     message_multiline_text,
+    public_message_fields_html,
+    public_message_from_form,
     message_font_field_html,
     vendor_specific_editor_html,
     vendor_specific_from_form,
@@ -60,6 +63,7 @@ def handle_request():
                 "type": msg_type,
                 "shortmessage": shortmessage if has_text else "",
                 "longmessage": longmessage if has_text else "",
+                "public_message": public_message_from_form(request.form),
                 "color": request.form.get("color", "").lstrip("#") if has_text else "",
                 "icon": resolve_message_icon_value(request.form.get("icon", "")) if has_text else "",
                 "audio": audio,
@@ -72,7 +76,7 @@ def handle_request():
             }
 
             columns = table_columns("messages")
-            wanted = ["messageid", "name", "type", "shortmessage", "longmessage", "color", "icon", "image", "audio", "expires", "priority", "vendor_specific", "response_form", "font", "owner_user_id"]
+            wanted = ["messageid", "name", "type", "shortmessage", "longmessage", "public_message", "color", "icon", "image", "audio", "expires", "priority", "vendor_specific", "response_form", "font", "owner_user_id"]
             insert = {k: values.get(k, "") for k in wanted if k in columns}
             if "owner_user_id" in insert:
                 insert["owner_user_id"] = user.get("id")
@@ -102,6 +106,7 @@ def handle_request():
             "Short Message",
             f'<input type="text" name="shortmessage" id="shortmessage" class="form-control" value="{h(request.form.get("shortmessage", ""))}">',
             "Enter the short text message. Usually shown on previews and on wall-mounted devices. This should be brief. You can use variables.",
+            without_divider=True,
         )
         + message_variable_field_html(
             "longmessage",
@@ -109,6 +114,7 @@ def handle_request():
             long_message_editor_html(request.form.get("longmessage", "")),
             'Enter the long text message. Usually shown on apps, and in a "more details" section. This should contain as much information as a user would need to know about the situation or incident associated with the message.',
         )
+        + public_message_fields_html(form=request.form if request.method == "POST" else None)
         + message_icon_field_html()
         + message_image_field_html(request.form.get("image", ""))
         + message_font_field_html(request.form.get("font", ""))
@@ -157,6 +163,6 @@ def handle_request():
             </div>
         </form>
     </div>
-{message_variable_guide_html()}"""
+{message_variable_guide_html(recipient_groups=recipient_groups(user))}"""
 
     return legacy_page("New Message", ctx, "messages", MESSAGE_FORM_STYLE, content, MESSAGE_FORM_SCRIPT, MARKDOWN_ASSETS)

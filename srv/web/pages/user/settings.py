@@ -175,29 +175,30 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 .security-section h3 { margin:0 0 6px; font-size:1em; }
 .security-section button[hidden] { display:none; }
 #passkey-password-dialog {
-    color-scheme:dark; background:#202124; color:#fff; border-radius:28px; padding:24px;
-    background:color-mix(in srgb, #202124 92%, var(--ops-accent, #c8654c));
+    color-scheme:light; background:#fff; color:#202124; border:1px solid #dadce0;
+    border-radius:28px; padding:24px;
 }
 #passkey-password-title {
-    margin:0 0 18px; color:#fff; font-size:20px; font-weight:500; line-height:1.4;
+    margin:0 0 18px; color:var(--ops-accent, #c8654c); font-size:20px; font-weight:500; line-height:1.4;
 }
 #passkey-password {
     box-sizing:border-box; width:100%; min-height:52px; padding:12px 16px;
-    border:0; border-bottom:1px solid #aaa; border-radius:4px 4px 0 0;
-    background:#303134; color:#fff; font:inherit;
+    border:0; border-bottom:1px solid #80868b; border-radius:4px 4px 0 0;
+    background:#f1f3f4; color:#202124; font:inherit;
 }
 #passkey-password:focus {
-    outline:none; border-bottom-color:#fff; box-shadow:inset 0 -1px #fff;
+    outline:none; border-bottom-color:var(--ops-accent, #c8654c);
+    box-shadow:inset 0 -1px var(--ops-accent, #c8654c);
 }
 #passkey-password-dialog .token-actions button {
     min-height:40px; padding:0 20px; border:0; border-radius:999px;
     font:inherit; font-weight:500; cursor:pointer;
 }
-#passkey-password-dialog .btn-secondary { background:transparent; color:#fff; }
-#passkey-password-dialog .btn-secondary:hover { background:#ffffff14; }
+#passkey-password-dialog .btn-secondary { background:transparent; color:#202124; }
+#passkey-password-dialog .btn-secondary:hover { background:#2021240f; }
 #passkey-password-dialog .btn-primary { color:var(--ops-on-accent, #fff); }
 #passkey-password-dialog .btn-primary:hover { background:var(--ops-accent-hover, var(--ops-accent)); }
-#passkey-password-dialog button:focus-visible { outline:2px solid #fff; outline-offset:2px; }
+#passkey-password-dialog button:focus-visible { outline:2px solid var(--ops-accent, #c8654c); outline-offset:2px; }
 #passkey-password-dialog button:disabled { opacity:.45; cursor:default; }
 .low-data-switch { flex:none; }
 .low-data-preference { flex-wrap:nowrap; padding-right:4px; }
@@ -257,6 +258,20 @@ body,html{ background-color:#121212; color:#E0E0E0; }
 .token-name { color:#EDEDED; }
 .token-modal { background:#1E1E1E; }
 .token-modal h3 { color:var(--ops-accent); }
+#passkey-password-dialog {
+    color-scheme:dark; background:color-mix(in srgb, #202124 92%, var(--ops-accent, #c8654c));
+    color:#fff; border-color:#45464a;
+}
+#passkey-password-title { color:#fff; }
+#passkey-password {
+    background:#303134; color:#fff; border-bottom-color:#aaa;
+}
+#passkey-password:focus {
+    border-bottom-color:#fff; box-shadow:inset 0 -1px #fff;
+}
+#passkey-password-dialog .btn-secondary { color:#fff; }
+#passkey-password-dialog .btn-secondary:hover { background:#ffffff14; }
+#passkey-password-dialog button:focus-visible { outline-color:#fff; }
 .session-table { background:#1E1E1E; border-color:#333; }
 .session-head { background:#202124; color:#BBB; }
 .session-row { border-top-color:#333; background:#1E1E1E; }
@@ -273,7 +288,7 @@ def format_datetime(value):
     if not value or str(value) in {"0000-00-00 00:00:00", "None"}:
         return "Never"
     if hasattr(value, "strftime"):
-        return f"{value.strftime('%b')} {value.day}, {value.year} {value.strftime('%I:%M %p').lstrip('0')}"
+        return locale_datetime_text(value, seconds=False)
     return str(value)
 
 

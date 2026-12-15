@@ -1168,9 +1168,10 @@ def main():
     signal.signal(signal.SIGTERM, shutdown)
 
     import sip.index as sip_module
-    from srv import plugin_sip
+    from srv import plugin_sip, plugin_sound
 
     plugin_sip.runtime_token = secrets.token_urlsafe(32)
+    plugin_sound.runtime_token = secrets.token_urlsafe(32)
 
     sip_server = sip_module
 
@@ -1193,7 +1194,8 @@ def main():
 
     webd_path = BASE_DIR / "webd.py"
     if webd_path.exists():
-        web_env = {**os.environ, plugin_sip.TOKEN_ENV: plugin_sip.runtime_token}
+        web_env = {**os.environ, plugin_sip.TOKEN_ENV: plugin_sip.runtime_token,
+                   plugin_sound.TOKEN_ENV: plugin_sound.runtime_token}
         webd_proc = subprocess.Popen([sys.executable, str(webd_path)], cwd=BASE_DIR, env=web_env)
         core.log(f"web worker started pid={webd_proc.pid}")
 

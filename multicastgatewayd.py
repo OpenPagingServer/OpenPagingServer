@@ -48,6 +48,9 @@ ONLINE_WINDOW_SECONDS = float(os.getenv("OPS_MULTICAST_GATEWAY_ONLINE_WINDOW", "
 DEDUP_WINDOW_SECONDS = float(os.getenv("OPS_MULTICAST_GATEWAY_DEDUP_WINDOW", "3"))
 PRESENCE_UPDATE_INTERVAL_SECONDS = float(os.getenv("OPS_MULTICAST_GATEWAY_PRESENCE_INTERVAL", "5"))
 PEER_ADDRESS_CACHE_SECONDS = float(os.getenv("OPS_MULTICAST_GATEWAY_ADDRESS_CACHE", "30"))
+MEDIA_SEND_SLOW_SECONDS = 0.02
+MEDIA_FORWARD_REPORT_SECONDS = 30.0
+MEDIA_PEER_ERROR_LOG_SECONDS = 10.0
 MAX_LABEL_LENGTH = 255
 MAX_HOST_LENGTH = 255
 MULTICAST_GATEWAY_PROVISION_PATH = "/.well-known/openpagingserver/multicast-gateway-provision"
@@ -623,6 +626,22 @@ class GatewayRuntime:
         self.peer_address_cache_lock = threading.Lock()
         self.presence_cache = {}
         self.presence_cache_lock = threading.Lock()
+        self.media_metrics_lock = threading.Lock()
+        self.media_metrics = self._new_media_metrics()
+        self.media_peer_error_log_at = {}
+
+    @staticmethod
+    def _new_media_metrics():
+        return {
+            "started_at": monotonic_now(),
+            "attempts": 0,
+            "successes": 0,
+            "failures": 0,
+            "unresolved": 0,
+            "slow": 0,
+            "total_seconds": 0.0,
+            "max_seconds": 0.0,
+        }
 
     def refresh_peers(self, force=False):
         now_value = monotonic_now()
@@ -668,26 +687,81 @@ class GatewayRuntime:
     def _socket_for_family(self, family):
         return self.server_sockets.get(family)
 
-    def _send_datagram(self, family, target, payload):
+    def _send_datagram(self, family, target, payload, errors=None):
         sock = self._socket_for_family(family)
         if sock is None:
+            if errors is not None:
+                errors.append(f"socket unavailable family={family}")
             return False
         try:
             sock.sendto(payload, target)
             return True
-        except OSError:
+        except OSError as exc:
+            if errors is not None:
+                errors.append(f"family={family} target={target!r} error={exc}")
             return False
 
-    def _send_to_peer(self, peer, payload):
+    def _send_to_peer(self, peer, payload, diagnostics=None):
         targets = self._resolve_peer_addresses(peer.get("host"), int(peer.get("port") or self.port))
         if not targets:
             targets = self._resolve_peer_addresses(peer.get("host"), int(peer.get("port") or self.port), force=True)
         if not targets:
+            if diagnostics is not None:
+                diagnostics["unresolved"] = True
             return False
         delivered = False
         for family, address in targets:
-            delivered = self._send_datagram(family, address, payload) or delivered
+            delivered = self._send_datagram(
+                family,
+                address,
+                payload,
+                errors=diagnostics["errors"] if diagnostics is not None else None,
+            ) or delivered
         return delivered
+
+    def _record_media_peer_send(self, peer, elapsed, delivered, diagnostics):
+        now_value = monotonic_now()
+        key = str(peer.get("public_key") or peer.get("host") or "unknown")
+        label = str(peer.get("label") or peer.get("host") or key[:12])
+        errors = diagnostics.get("errors") or []
+        report = None
+        with self.media_metrics_lock:
+            metrics = self.media_metrics
+            metrics["attempts"] += 1
+            metrics["successes" if delivered else "failures"] += 1
+            metrics["unresolved"] += int(bool(diagnostics.get("unresolved")))
+            metrics["slow"] += int(elapsed >= MEDIA_SEND_SLOW_SECONDS)
+            metrics["total_seconds"] += elapsed
+            metrics["max_seconds"] = max(metrics["max_seconds"], elapsed)
+            should_report = now_value - metrics["started_at"] >= MEDIA_FORWARD_REPORT_SECONDS
+            if should_report:
+                duration = max(0.001, now_value - metrics["started_at"])
+                report = (
+                    "multicast gateway media forwarding "
+                    f"window={duration:.1f}s peer_sends={metrics['attempts']} "
+                    f"sent={metrics['successes']} failed={metrics['failures']} "
+                    f"unresolved={metrics['unresolved']} slow={metrics['slow']} "
+                    f"avg_send_ms={metrics['total_seconds'] * 1000 / metrics['attempts']:.2f} "
+                    f"max_send_ms={metrics['max_seconds'] * 1000:.2f}"
+                )
+                self.media_metrics = self._new_media_metrics()
+                self.media_peer_error_log_at = {
+                    peer_key: timestamp
+                    for peer_key, timestamp in self.media_peer_error_log_at.items()
+                    if now_value - timestamp < MEDIA_PEER_ERROR_LOG_SECONDS * 2
+                }
+            last_error_log = self.media_peer_error_log_at.get(key, 0.0)
+            should_log_error = not delivered and now_value - last_error_log >= MEDIA_PEER_ERROR_LOG_SECONDS
+            if should_log_error:
+                self.media_peer_error_log_at[key] = now_value
+        if report:
+            self.log(report)
+        if should_log_error:
+            detail = "; ".join(errors) if errors else "no peer address resolved"
+            self.log(
+                f"multicast gateway media forward failed peer={label!r} "
+                f"host={peer.get('host')!r} elapsed_ms={elapsed * 1000:.2f} error={detail}"
+            )
 
     def send_hello_to_peers(self):
         body = encode_hello_body(self.node_kind, self.local_label)
@@ -705,11 +779,16 @@ class GatewayRuntime:
         for peer in peers.values():
             if exclude_public_key and str(peer.get("public_key")) == str(exclude_public_key):
                 continue
+            started_at = monotonic_now()
+            diagnostics = {"errors": [], "unresolved": False}
             try:
                 payload = encode_secure_packet(CODE_MEDIA, self.identity, peer.get("public_key"), payload_body)
-            except Exception:
+            except Exception as exc:
+                diagnostics["errors"].append(f"packet encoding error={exc}")
+                self._record_media_peer_send(peer, monotonic_now() - started_at, False, diagnostics)
                 continue
-            self._send_to_peer(peer, payload)
+            delivered = self._send_to_peer(peer, payload, diagnostics=diagnostics)
+            self._record_media_peer_send(peer, monotonic_now() - started_at, delivered, diagnostics)
 
     def _handle_secure_packet(self, packet, source_addr):
         peers = self.refresh_peers(force=False)

@@ -1,4 +1,5 @@
 PyMySQL
+psutil>=5.9
 python-dotenv
 mysql-connector-python
 Flask>=3.1
@@ -17,4 +18,5 @@ reportlab>=4,<5
 cryptography
 webauthn>=3.0.1,<4
 wasmtime>=39
+pyusb>=1.3,<2
 tzdata; platform_system == "Windows"

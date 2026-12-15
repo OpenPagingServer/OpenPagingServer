@@ -3,7 +3,7 @@
   if (estimated) {
     const date = new Date(estimated.dateTime);
     if (!Number.isNaN(date.getTime())) {
-      estimated.textContent = date.toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'short'});
+      estimated.textContent = OpsRegionalTime.dateTime(date, {seconds: false});
     }
   }
 

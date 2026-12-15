@@ -363,7 +363,7 @@ def render_asset_card(asset, demo=False):
                         <div class="asset-icon"><i class="fa-solid fa-{icon}"></i></div>
                         <div class="asset-name-wrap">
                             <div class="file-name" title="{h(asset["name"])}">{h(asset["name"])}</div>
-                            <div class="file-meta">{h(format_bytes(asset["size"]))} - {h(asset["modified"].strftime("%Y-%m-%d %H:%M"))}</div>
+                            <div class="file-meta">{h(format_bytes(asset["size"]))} - {h(locale_datetime_text(asset["modified"], seconds=False))}</div>
                         </div>
                         <button class="menu-button" type="button" onclick="toggleAssetMenu(event, this)" aria-label="Asset options"><i class="fa-solid fa-ellipsis-vertical"></i></button>
                     </div>

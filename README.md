@@ -99,6 +99,10 @@ also display a browser confirmation.
 | `sip` | Requirable | Inspect configured trunks and outputs, probe SIP servers, create dialplan triggers, and place or hang up calls |
 | `broadcast_view` | Requirable | `broadcasts.list` |
 | `broadcast_manage` | Requirable | `groups.list` and `broadcasts.send` |
+| `assets` | Requirable | `assets.create` and `assets.download` |
+| `usb` | Requirable with a device allowlist. All-device access is optional and dangerous. | `usb.list`, `usb.control`, `usb.read`, and `usb.write` |
+| `sound_card` | Requirable | `sound.list`, `sound.record`, and `sound.play` through the built-in sound card manager |
+| `code_patches` | Optional and dangerous | Download packaged patch files for manual application |
 | `filesystem` | Non-requirable | `filesystem.read` and `filesystem.write` as the server user |
 | `sql` | Non-requirable | `sql.query` as the server's MariaDB account |
 | `shell` | Non-requirable | `shell.run` as the server user |
@@ -106,6 +110,36 @@ also display a browser confirmation.
 Legacy manifests that declare `groups_view` or `broadcast_send` show the
 combined permission. An administrator must grant the combined permission
 before the plugin can use either operation.
+
+### USB devices and code patches
+
+Declare the USB device allowlist in the manifest with four-digit hexadecimal
+vendor and product IDs. Every device matching a listed pair is eligible.
+
+```xml
+<permissions>
+  <permission id="usb" mode="required"/>
+  <permission id="code_patches" mode="optional"/>
+</permissions>
+<usb>
+  <device vendor="1234" product="abcd"/>
+</usb>
+<patches>
+  <patch file="patches/example.patch"/>
+</patches>
+```
+
+Use `<usb access="all"/>` with optional `usb` permission to request unrestricted
+USB device access. Administrators must confirm the dangerous permission. USB
+transfers require libusb 1.0 and OS access to the selected device.
+
+Include each declared patch in the `.opsplugin` archive or developer folder.
+After reviewing the plugin and granting `code_patches`, administrators can
+download its patch files from the Plugins card. In a checkout of the matching
+Open Paging Server version, run `git apply --check /path/to/example.patch`,
+then `git apply /path/to/example.patch` and deploy the patched checkout through
+the usual deployment process. Patch files are data in the plugin package and
+have no WebAssembly host operation or runtime loader.
 
 ### Sidebar links and user access
 
@@ -237,6 +271,24 @@ Binary responses use `{"base64":"..."}`.
 - `network.exchange` takes an IP literal `address`, `port`, optional UTF-8
   `data`, and optional `tls` and `hostname` for certificate validation. It
   returns a single bounded TCP read.
+- `assets.create` takes a `name` and either `text` or `base64`. `assets.download`
+  takes a `name` and an HTTP(S) `url` and requires `local_network` or `internet`
+  for the resolved destination. Downloads require HTTP 200 and redirects are
+  rejected. Both operations use the Assets upload format rules and return
+  `{ "name": "…", "size": 123 }`. Existing asset names are protected.
+- `usb.list` returns allowed device IDs and their vendor and product codes.
+  `usb.control` takes an `id`, `request_type`, `request`, and optional `value`
+  and `index`. `usb.read` and `usb.write` take an `id` and a USB `endpoint`
+  address. Incoming transfers take `length` and return base64. Outgoing
+  transfers take `base64` and return the byte count. Transfers are limited to
+  8192 bytes and one second each.
+- `sound.list` returns configured endpoint `id`, `name`, and `direction`.
+  `sound.record` takes an input `id` and an optional `frames` count (default 1)
+  and returns `base64` PCM with the captured `frames` count. `sound.play` takes
+  an output `id` and `base64` PCM and returns the queued `frames` count. Audio
+  is signed 16-bit little-endian PCM, 48 kHz stereo, in blocks of 20 ms (3840
+  bytes). Each operation accepts up to eight frames at a time. The manager
+  shares input capture and mixes output with other sound card sources.
 - `sip.outputs`, `sip.trunks`, and `sip.triggers` list configured SIP resources.
   `sip.probe` takes a SIP output `id`. On a plugin form POST,
   `sip.trigger.create` takes a `name`, `extension`, and `kind` (`page`,
@@ -257,6 +309,7 @@ Binary responses use `{"base64":"..."}`.
 - `sql.query` takes `sql` and optional `params`. Filesystem calls take a
   `path` and writes also take UTF-8 `text`. `shell.run` takes an `args` array
   with the program and its arguments and returns the exit code.
-- Network calls, SIP probes, sending broadcasts, storage writes, and full-access
-  operations require a form submission. Packages are limited to 2 MiB. The
+- Network calls, SIP probes, sending broadcasts, storage writes, asset creation,
+  USB access, sound card access, and full-access operations require an
+  administrator's form submission. Packages are limited to 2 MiB. The
   sandbox limits memory, instructions, and host calls.

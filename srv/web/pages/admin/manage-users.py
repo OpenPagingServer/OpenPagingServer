@@ -373,7 +373,7 @@ def format_date(value):
     if not value or str(value) in {"0000-00-00", "None"}:
         return "Never"
     if hasattr(value, "strftime"):
-        return f"{value.strftime('%b')} {value.day}, {value.year}"
+        return locale_date_text(value)
     return str(value)
 
 
@@ -381,7 +381,7 @@ def format_datetime(value):
     if not value or str(value) in {"0000-00-00 00:00:00", "None"}:
         return "Never"
     if hasattr(value, "strftime"):
-        return f"{value.strftime('%b')} {value.day}, {value.year} {value.strftime('%I:%M %p').lstrip('0')}"
+        return locale_datetime_text(value, seconds=False)
     return str(value)
 
 

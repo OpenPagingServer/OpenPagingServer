@@ -29,7 +29,9 @@ def handle_request():
             return demo_mode_page("Features", ctx, "settings", "settings")
         if "plugin_operation" in request.form:
             try:
-                management_action()
+                response = management_action()
+                if response is not None:
+                    return response
                 return redirect("/admin/settings/features", code=303)
             except ACTION_ERRORS as exc:
                 plugin_error = str(exc)

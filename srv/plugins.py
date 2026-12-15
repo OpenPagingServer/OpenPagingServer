@@ -35,6 +35,10 @@ PERMISSIONS = {
     "sip": ("Use and manage telephony (SIP) features", True, False),
     "broadcast_view": ("View broadcasts", True, False),
     "broadcast_manage": ("Send broadcasts", True, False),
+    "assets": ("Download and create assets", True, False),
+    "usb": ("Accessing USB Devices", True, False),
+    "sound_card": ("Using sound cards", True, False),
+    "code_patches": ("Fully modify functionally across all of Open Paging Server", False, True),
     "filesystem": ("Full file system access", False, True),
     "sql": ("Full SQL database access", False, True),
     "shell": ("Shell access", False, True),
@@ -45,6 +49,10 @@ DANGEROUS_WARNING = (
     "WARNING! This is a dangerous permission to grant. DO NOT ENABLE IF YOU DON'T FULLY "
     "TRUST THE MODULE AND KNOW HOW IT WORKS. If you can't think of any reason to enable "
     "this permission, you probably don't need it."
+)
+CODE_PATCH_WARNING = (
+    "WARNING! Allowing this permission will allow the plugin to change the code of Open Paging Server. "
+    "Do not allow until you have reviewed what this plugin does in full."
 )
 IDENTIFIER = re.compile(r"[a-z][a-z0-9_-]{0,47}")
 LOCAL_NETWORKS = tuple(map(ipaddress.ip_network, (
@@ -76,6 +84,9 @@ class Package:
     scheduled: bool = False
     unlisted_pages: frozenset = field(default_factory=frozenset)
     audio: dict = field(default_factory=dict)
+    usb_devices: frozenset = field(default_factory=frozenset)
+    usb_all: bool = False
+    patches: dict = field(default_factory=dict)
 
 
 def manifest_roles(node, default):
@@ -174,6 +185,46 @@ def audio_declarations(root):
     return declarations
 
 
+def usb_declarations(root, permissions):
+    sections = root.findall("./usb")
+    if "usb" not in permissions:
+        if sections:
+            raise ValueError("A USB allowlist requires the usb permission.")
+        return frozenset(), False
+    if len(sections) != 1:
+        raise ValueError("Declare one USB allowlist or explicitly request all USB devices.")
+    section = sections[0]
+    mode = section.get("access", "allowlist")
+    if mode == "all" and not len(section):
+        if permissions["usb"] != "optional":
+            raise ValueError("Access to all USB devices must be optional.")
+        return frozenset(), True
+    if mode != "allowlist" or not 1 <= len(section) <= 32:
+        raise ValueError("List between 1 and 32 USB vendor and product ID pairs.")
+    devices = set()
+    for item in section:
+        vendor, product = item.get("vendor", ""), item.get("product", "")
+        if (item.tag != "device" or len(item) or not re.fullmatch(r"[0-9a-fA-F]{4}", vendor)
+                or not re.fullmatch(r"[0-9a-fA-F]{4}", product)):
+            raise ValueError("USB device entries require four-digit hexadecimal vendor and product IDs.")
+        pair = (int(vendor, 16), int(product, 16))
+        if pair in devices:
+            raise ValueError("The USB allowlist contains a duplicate device.")
+        devices.add(pair)
+    return frozenset(devices), False
+
+
+def patch_declarations(root):
+    paths = []
+    for item in root.findall("./patches/patch"):
+        path = item.get("file", "")
+        if (not re.fullmatch(r"patches/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,89}\.patch", path)
+                or path in paths or len(paths) >= 16):
+            raise ValueError("Declare up to 16 unique .patch files under patches/.")
+        paths.append(path)
+    return paths
+
+
 def package_from_files(files, dev, signer, signer_key, digest):
     root = parse_manifest(files.get("manifest.xml", b""))
     plugin_id = root.get("id", "")
@@ -195,6 +246,19 @@ def package_from_files(files, dev, signer, signer_key, digest):
         current = "broadcast_manage" if permission in LEGACY_BROADCAST_PERMISSIONS else permission
         if permissions.get(current) != "required":
             permissions[current] = mode
+
+    usb_devices, usb_all = usb_declarations(root, permissions)
+    patch_paths = patch_declarations(root)
+    if patch_paths and "code_patches" not in permissions:
+        raise ValueError("Packaged patches require the code_patches permission.")
+    if permissions.get("code_patches") == "required":
+        raise ValueError("The code_patches permission must be optional.")
+    patches = {}
+    for path in patch_paths:
+        contents = files.get(path, b"")
+        if not contents or b"\0" in contents:
+            raise ValueError(f"Plugin patch {path} must be a nonempty patch file.")
+        patches[Path(path).name] = contents
 
     user_permissions = {}
     for item in root.findall("./user-permissions/permission"):
@@ -260,7 +324,8 @@ def package_from_files(files, dev, signer, signer_key, digest):
                    developer=root.get("developer", "")[:100].strip(),
                    description=root.get("description", "")[:500].strip(),
                    icon_name=icon_name, icon_color=icon_color, scheduled=scheduled,
-                   unlisted_pages=frozenset(unlisted_pages), audio=audio)
+                   unlisted_pages=frozenset(unlisted_pages), audio=audio,
+                   usb_devices=usb_devices, usb_all=usb_all, patches=patches)
 
 
 @lru_cache(maxsize=1)
@@ -333,6 +398,10 @@ def read_dev(path):
             audio_bytes += len(files[name])
             if audio_bytes > 4 * MAX_PACKAGE:
                 raise ValueError("Expanded plugin audio is too large.")
+        patch_bytes = 0
+        for name in patch_declarations(root):
+            read_file(name, 4 * MAX_PACKAGE - patch_bytes)
+            patch_bytes += len(files[name])
         return package_from_files(files, True, "Developer mode", b"developer", digest.hexdigest())
     with path.open("rb") as stream:
         return package_info(stream.read(MAX_PACKAGE + 1), dev=True)
@@ -437,6 +506,10 @@ def required_permissions(package):
             if mode == "required" and PERMISSIONS[key][1]}
 
 
+def dangerous_permission(package, key):
+    return PERMISSIONS[key][2] or (key == "usb" and package.usb_all)
+
+
 def active_grants(package, state):
     if not state or state["digest"] != package.digest or state["grants"] is None:
         return None
@@ -520,7 +593,7 @@ def set_consent(package, grants, confirmed):
     if grants is not None:
         if not required_permissions(package) <= grants <= package.permissions.keys():
             raise ValueError("Select only declared permissions and include all required permissions.")
-        if any(PERMISSIONS[key][2] and key not in confirmed for key in grants):
+        if any(dangerous_permission(package, key) and key not in confirmed for key in grants):
             raise ValueError("Confirm each dangerous permission before enabling it.")
         validate_plugin(package)
         if "sip" in grants:
@@ -717,17 +790,19 @@ def private_query(package, command, read_only):
         connection.close()
 
 
-def network_exchange(command, grants):
-    address = ipaddress.ip_address(command["address"])
+def network_permission(address):
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
         address = address.ipv4_mapped
     if any(address in network for network in LOCAL_NETWORKS):
-        permission = "local_network"
-    elif address.is_global and not address.is_multicast and not getattr(address, "scope_id", None):
-        permission = "internet"
-    else:
-        raise ValueError("The network address is outside the supported ranges.")
-    require(grants, permission)
+        return "local_network"
+    if address.is_global and not address.is_multicast and not getattr(address, "scope_id", None):
+        return "internet"
+    raise ValueError("The network address is outside the supported ranges.")
+
+
+def network_exchange(command, grants):
+    address = ipaddress.ip_address(command["address"])
+    require(grants, network_permission(address))
     port = int(command["port"])
     payload = command.get("data", "").encode()
     with socket.create_connection((str(address), port), timeout=2) as connection:
@@ -800,6 +875,21 @@ def call(package, grants, method, command):
         return private_query(package, command, read_only=False)
     if operation == "network.exchange":
         return network_exchange(command, grants)
+    if operation in {"assets.create", "assets.download"}:
+        from srv.plugin_assets import create_asset
+
+        require(grants, "assets")
+        return create_asset(command, grants)
+    if operation in {"usb.list", "usb.control", "usb.read", "usb.write"}:
+        from srv.plugin_usb import usb_call
+
+        require(grants, "usb")
+        return usb_call(package, command)
+    if operation in {"sound.list", "sound.record", "sound.play"}:
+        from srv.plugin_sound import sound_call
+
+        require(grants, "sound_card")
+        return sound_call(command)
     if operation == "sip.probe":
         require(grants, "sip")
         from endpoints import service_monitor_probe_sip, sip_fetch_output_row, sip_trunk_servers
