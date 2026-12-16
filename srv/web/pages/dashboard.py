@@ -625,7 +625,7 @@ function setupNotifications() {
 }
 formatDashTimestamps(document);
 updateAllDashButtons();
-if (isDesktopBridge()) {
+if (isDesktopBridge() || window.__OPS_GUEST_BROADCAST_POLL__) {
   scheduleDashboardPoll();
   setInterval(scheduleDashboardPoll, 2000);
 } else {
@@ -639,7 +639,8 @@ if (isDesktopBridge()) {
 
 def handle_request():
     user = current_user()
-    if isinstance(user, dict) and user:
+    guest = not (isinstance(user, dict) and user)
+    if not guest:
         guarded = require_user()
         if not isinstance(guarded, dict):
             return guarded
@@ -654,14 +655,22 @@ def handle_request():
     if request.args.get("poll") == "1":
         return broadcast_cards_response(cards, digest)
     edit_button, widgets = widgets_html(user)
-    name = ctx.get("username") or ("User" if user else "Guest")
+    if guest:
+        empty_title = "Welcome"
+        empty_message = (
+            'Any guest broadcasts will show here. <a href="/login?local=1">Login</a> to receive broadcasts for you '
+            f'and access more features of {h(ctx["product_name"])}.'
+        )
+    else:
+        empty_title = f'Hey there, {h(ctx.get("username") or "User")}'
+        empty_message = "You're all caught up!"
     content = f"""{edit_button}<div class="ops-dash-heading"><h4>Received broadcasts</h4>
     <a href="/broadcasts/" aria-label="View received broadcasts"><i class="fa-solid fa-arrow-right" aria-hidden="true"></i></a></div>
     <section id="dash-messages" aria-label="Received broadcasts">{cards}</section>{widgets}
-    <div class="dash-empty"><h1>Hey there, {h(name)}</h1><p>You're all caught up!</p></div>"""
+    <div class="dash-empty"><h1>{empty_title}</h1><p>{empty_message}</p></div>"""
     return legacy_page(
         "Dashboard", ctx, "dashboard", DASHBOARD_STYLE + WIDGET_STYLE, content,
-        broadcast_cards_script(digest, "/dashboard"), MARKDOWN_STYLESHEET,
+        broadcast_cards_script(digest, "/dashboard", guest=guest), MARKDOWN_STYLESHEET,
     )
 
 
@@ -677,12 +686,14 @@ def broadcast_cards_response(cards, digest):
     return jsonify(hash=digest, html=cards)
 
 
-def broadcast_cards_script(digest, poll_path):
+def broadcast_cards_script(digest, poll_path, *, guest=False):
     desktop_mode = (
         str(request.args.get("desktop_client") or "").strip().lower() in {"1", "true", "yes", "on"}
         or bool(session.get("desktop_client"))
     )
     script = ("window.__OPS_DESKTOP_CLIENT__ = true;" if desktop_mode else "")
+    if guest:
+        script += "window.__OPS_GUEST_BROADCAST_POLL__ = true;"
     script += f'window.__DASH_HASH__ = "{digest}";'
     script += f"window.__DASH_POLL_PATH__ = {json.dumps(poll_path)};" + DASHBOARD_SCRIPT
     if developer_mode_enabled():

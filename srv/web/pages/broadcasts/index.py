@@ -473,14 +473,23 @@ def broadcasts_header(active, can_manage, can_send=False):
 
 
 def handle_request():
-    user = require_user()
-    if not isinstance(user, dict):
-        return user
-    can_manage = is_admin_user(user) or can_manage_broadcasts(user)
-    ctx = legacy_user_context(user)
-    can_send = can_send_messages(user)
     tab = request.args.get("tab", "received")
     sent = tab == "sent"
+    guest = not current_user() and guest_receiver_enabled()
+    if guest:
+        if request.method not in {"GET", "HEAD"} or tab in {"sent", "manage"} or request.args.get("fragment") == "1":
+            abort(403)
+        ctx = legacy_guest_context()
+        user_id = GUEST_MEMBER_TOKEN
+        can_manage = can_send = False
+    else:
+        user = require_user()
+        if not isinstance(user, dict):
+            return user
+        user_id = user.get("id")
+        ctx = legacy_user_context(user)
+        can_manage = is_admin_user(user) or can_manage_broadcasts(user)
+        can_send = can_send_messages(user)
     show_expired = sent and request.args.get("show_expired") == "1"
     if request.method == "POST":
         if sent and can_send:
@@ -565,7 +574,7 @@ def handle_request():
             '<div class="broadcast-received-empty"><i class="fa-solid fa-check" aria-hidden="true"></i>'
             '<h1>You have no broadcasts</h1></div>'
         )
-        cards, digest = broadcast_cards(user.get("id"), empty_html=empty_html, received=True)
+        cards, digest = broadcast_cards(user_id, empty_html=empty_html, received=True)
         if request.args.get("poll") == "1":
             return broadcast_cards_response(cards, digest)
         management_hint = (
@@ -580,7 +589,7 @@ def handle_request():
 </section>"""
         return legacy_page(
             "Broadcasts", ctx, "broadcasts", BROADCASTS_STYLE + DASHBOARD_STYLE, content,
-            broadcast_cards_script(digest, "/broadcasts/"), MARKDOWN_STYLESHEET,
+            broadcast_cards_script(digest, "/broadcasts/", guest=guest), MARKDOWN_STYLESHEET,
         )
 
     if not (can_send if sent else can_manage):

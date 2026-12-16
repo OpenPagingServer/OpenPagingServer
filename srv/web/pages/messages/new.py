@@ -12,6 +12,7 @@ from srv.web.pages.messages.form_common import (
     message_image_field_html,
     resolve_message_image_value,
     resolve_message_icon_value,
+    message_color_picker_html,
     message_expiration_field_html,
     message_expiration_from_form,
     message_variable_field_html,
@@ -44,6 +45,7 @@ def handle_request():
         has_audio = bool(audio)
         try:
             image = resolve_message_image_value(request.form.get("image", ""))
+            public_message = public_message_from_form(request.form)
         except RuntimeError as exc:
             error = str(exc)
             image = ""
@@ -63,7 +65,7 @@ def handle_request():
                 "type": msg_type,
                 "shortmessage": shortmessage if has_text else "",
                 "longmessage": longmessage if has_text else "",
-                "public_message": public_message_from_form(request.form),
+                "public_message": public_message,
                 "color": request.form.get("color", "").lstrip("#") if has_text else "",
                 "icon": resolve_message_icon_value(request.form.get("icon", "")) if has_text else "",
                 "audio": audio,
@@ -106,7 +108,6 @@ def handle_request():
             "Short Message",
             f'<input type="text" name="shortmessage" id="shortmessage" class="form-control" value="{h(request.form.get("shortmessage", ""))}">',
             "Enter the short text message. Usually shown on previews and on wall-mounted devices. This should be brief. You can use variables.",
-            without_divider=True,
         )
         + message_variable_field_html(
             "longmessage",
@@ -114,17 +115,13 @@ def handle_request():
             long_message_editor_html(request.form.get("longmessage", "")),
             'Enter the long text message. Usually shown on apps, and in a "more details" section. This should contain as much information as a user would need to know about the situation or incident associated with the message.',
         )
-        + public_message_fields_html(form=request.form if request.method == "POST" else None)
         + message_icon_field_html()
         + message_image_field_html(request.form.get("image", ""))
         + message_font_field_html(request.form.get("font", ""))
-        + """            <div class="form-group">
-                <label class="main-label">Color</label>
+        + f"""            <div class="form-group">
+                <label class="main-label" for="colorHex">Color</label>
                 <p class="help-text">Certain endpoints can show a color-coded message.</p>
-                <div class="color-picker-container">
-                    <input type="color" id="colorPicker" value="#000000" class="color-picker-input">
-                    <input type="text" name="color" id="colorHex" class="form-control" style="width: 150px;" placeholder="000000" maxlength="6">
-                </div>
+                {message_color_picker_html(request.form.get("color", ""))}
             </div>
 """
     )
@@ -143,7 +140,10 @@ def handle_request():
                 <input type="text" name="name" id="name" class="form-control" value="{h(request.form.get("name", ""))}" required>
             </div>
 
-{audio_fields}{visual_fields}{message_expiration_field_html(expiration_messages)}            <div class="form-group">
+            <div class="message-main-section">{audio_fields}{visual_fields}</div>
+            {public_message_fields_html(form=request.form if request.method == "POST" else None)}
+            {message_expiration_field_html(expiration_messages)}
+            <div class="form-group">
                 <label class="main-label" for="priority">Priority</label>
                 <select name="priority" id="priority" class="form-control">
                     <option value="Low">Low</option>

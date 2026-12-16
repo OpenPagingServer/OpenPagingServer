@@ -1,10 +1,10 @@
 import base64
+import contextlib
 import hashlib
 import html
 import importlib.util
 import ipaddress
 import io
-import contextlib
 import itertools
 import json
 import math
@@ -68,7 +68,7 @@ from srv import developer_log_message, developer_mode_enabled, developer_short_m
 from srv import web_widget
 from srv.bell_feature import read_bells_enabled
 from sip import wakeup
-from broadcasts import filter_message_markdown
+from broadcasts import filter_message_markdown, public_message_values
 from tts import available_tts_voices, decode_tts_token, encode_tts_token, iter_tts_ffmpeg_chunks, silence_duration, split_audio_entries
 from multicastgatewayd import encode_local_source_packet
 from sip import transparent
@@ -1015,6 +1015,11 @@ SIP_TRUNK_TYPE_INBOUND_AUTH = "INBOUND_AUTH"
 SIP_TRUNK_TYPE_OUTBOUND_AUTH = "OUTBOUND_AUTH"
 SIP_OUTPUT_MODE_PAGE = "page"
 SIP_OUTPUT_MODE_TELEPHONE = "telephone"
+SIP_ANNOUNCEMENT_TIERS = (
+    ("announcement_prompt", "Low / Normal", "preann.wav"),
+    ("announcement_prompt_high", "High", "preann-high.wav"),
+    ("announcement_prompt_emergency", "Emergency", "preann-emer.wav"),
+)
 SIP_ALERT_INFO_PRESETS = {
     "ring-answer": "ring-answer",
     "intercom": "intercom",
@@ -4032,6 +4037,13 @@ def ensure_siptrunks_schema():
                 "`amd_enabled` TINYINT(1) NOT NULL DEFAULT 0, "
                 "`amd_action` VARCHAR(16) NOT NULL DEFAULT 'hangup', "
                 "`amd_retry_limit` INT NOT NULL DEFAULT 0, "
+                "`message_audience` VARCHAR(16) NOT NULL DEFAULT 'internal', "
+                "`announcement_prompt` VARCHAR(320) NOT NULL DEFAULT '', "
+                "`announcement_prompt_high` VARCHAR(320) NOT NULL DEFAULT '', "
+                "`announcement_prompt_emergency` VARCHAR(320) NOT NULL DEFAULT '', "
+                "`replay_prompt` VARCHAR(320) NOT NULL DEFAULT '', "
+                "`announcement_delay` INT NOT NULL DEFAULT 3, "
+                "`answer_delay` INT NOT NULL DEFAULT 1, "
                 "`amd_retry_delay` INT NOT NULL DEFAULT 5, "
                 "`answer_timeout` INT NOT NULL DEFAULT 45, "
                 "`answer_timeout_retry_limit` INT NOT NULL DEFAULT 0, "
@@ -4119,6 +4131,13 @@ def ensure_siptrunks_schema():
                 "amd_enabled": "`amd_enabled` TINYINT(1) NOT NULL DEFAULT 0",
                 "amd_action": "`amd_action` VARCHAR(16) NOT NULL DEFAULT 'hangup'",
                 "amd_retry_limit": "`amd_retry_limit` INT NOT NULL DEFAULT 0",
+                "message_audience": "`message_audience` VARCHAR(16) NOT NULL DEFAULT 'internal'",
+                "announcement_prompt": "`announcement_prompt` VARCHAR(320) NOT NULL DEFAULT '',",
+                "announcement_prompt_high": "`announcement_prompt_high` VARCHAR(320) NOT NULL DEFAULT ''",
+                "announcement_prompt_emergency": "`announcement_prompt_emergency` VARCHAR(320) NOT NULL DEFAULT ''",
+                "replay_prompt": "`replay_prompt` VARCHAR(320) NOT NULL DEFAULT ''",
+                "announcement_delay": "`announcement_delay` INT NOT NULL DEFAULT 3",
+                "answer_delay": "`answer_delay` INT NOT NULL DEFAULT 1",
                 "amd_retry_delay": "`amd_retry_delay` INT NOT NULL DEFAULT 5",
                 "answer_timeout": "`answer_timeout` INT NOT NULL DEFAULT 45",
                 "answer_timeout_retry_limit": "`answer_timeout_retry_limit` INT NOT NULL DEFAULT 0",
@@ -4273,6 +4292,14 @@ def sip_clean_answer_timeout(value):
     except (TypeError, ValueError):
         timeout = 45
     return max(0, min(3600, timeout))
+
+
+def sip_clean_playback_delay(value, default):
+    try:
+        delay = int(value)
+    except (TypeError, ValueError):
+        delay = default
+    return max(0, min(3600, delay))
 
 
 def sip_clean_alert_info_mode(value):
@@ -4796,6 +4823,13 @@ def sip_number_form_values(row=None):
         "amd_enabled": "1" if str(row.get("amd_enabled") or "0") in {"1", "true", "True"} else "",
         "amd_action": str(row.get("amd_action") or "hangup"),
         "amd_retry_limit": str(sip_clean_retry_limit(row.get("amd_retry_limit") or 0)),
+        "message_audience": str(row.get("message_audience") or "internal"),
+        "announcement_prompt": str(row.get("announcement_prompt") or ""),
+        "announcement_prompt_high": str(row.get("announcement_prompt_high") or ""),
+        "announcement_prompt_emergency": str(row.get("announcement_prompt_emergency") or ""),
+        "replay_prompt": str(row.get("replay_prompt") or ""),
+        "announcement_delay": str(sip_clean_playback_delay(row.get("announcement_delay"), 3)),
+        "answer_delay": str(sip_clean_playback_delay(row.get("answer_delay"), 1)),
         "amd_retry_delay": str(sip_clean_retry_delay(row.get("amd_retry_delay") or 5)),
         "answer_timeout": str(sip_clean_answer_timeout(row.get("answer_timeout") or 45)),
         "answer_timeout_retry_limit": str(sip_clean_retry_limit(row.get("answer_timeout_retry_limit") or 0)),
@@ -4918,6 +4952,115 @@ def sip_collect_header_rows(form):
     return sip_clean_headers(headers)
 
 
+def sip_collect_number_prompts(request, values, user):
+    from srv.web.pages.messages.form_common import _audio_picker_options
+
+    announcement_fields = [field for field, _, _ in SIP_ANNOUNCEMENT_TIERS]
+    saved = {field: values.get(field, "") for field in (*announcement_fields, "replay_prompt")}
+    values.update(dict.fromkeys(saved, ""))
+    if values["mode"] != SIP_OUTPUT_MODE_TELEPHONE:
+        return
+
+    custom_announcement = "announcement_prompt" in request.form and request.form.get("announcement_prompt_source") == "asset"
+    custom_replay = "replay_prompt" in request.form and request.form.get("replay_prompt_source") == "asset"
+    allowed = (
+        {item["name"] for item in _audio_picker_options() if item.get("supported")}
+        if custom_announcement or custom_replay else set()
+    )
+    if "announcement_prompt" in request.form:
+        values["announcement_prompt"] = "asset/" if custom_announcement else "default"
+    if custom_announcement:
+        for field in announcement_fields:
+            chosen = request.form.get(f"{field}_asset", "")
+            if chosen:
+                value = f"asset/{chosen}"
+                if chosen not in allowed and value != saved[field]:
+                    raise ValueError("Choose an available audio asset for each announcement.")
+                values[field] = value
+
+    pending_upload = None
+    if "replay_prompt" in request.form:
+        values["replay_prompt"] = "asset/" if custom_replay else "default"
+    if custom_replay:
+        pending_upload = request.files.get("replay_prompt_upload")
+        chosen = request.form.get("replay_prompt_asset", "")
+        if not pending_upload:
+            value = f"asset/{chosen}"
+            if not chosen or (chosen not in allowed and value != saved["replay_prompt"]):
+                raise ValueError("Choose an audio asset for the replay prompt.")
+            values["replay_prompt"] = value
+    if pending_upload:
+        from srv.web.pages.assets.index import (
+            clean_asset_name, safe_asset_path, validate_asset_file, asset_kind,
+            user_asset_permissions, grant_temporary_asset_access,
+        )
+
+        if not user_asset_permissions(user)[2]:
+            raise ValueError("You do not have permission to upload assets.")
+        name = clean_asset_name(pending_upload.filename)
+        target = safe_asset_path(name)
+        try:
+            with target.open("xb") as handle:
+                try:
+                    pending_upload.save(handle)
+                except Exception:
+                    handle.close()
+                    target.unlink(missing_ok=True)
+                    raise
+        except FileExistsError:
+            raise ValueError("An asset with that name already exists.") from None
+        except OSError:
+            raise ValueError("Upload failed.") from None
+        error = validate_asset_file(target, name)
+        if error or asset_kind(target, name) != "audio":
+            target.unlink(missing_ok=True)
+            raise ValueError(error or "Choose an audio file.")
+        grant_temporary_asset_access(user, name)
+        values["replay_prompt"] = f"asset/{name}"
+
+
+def sip_prompt_asset_select_html(field, label, value, asset_names, *, placeholder="Choose an audio asset"):
+    name = value.removeprefix("asset/")
+    options = "".join(
+        f'<option value="{h(item)}"{" selected" if item == name else ""}>{h(item)}</option>'
+        for item in sorted(set(asset_names) | ({name} if name else set()), key=str.casefold)
+    )
+    return f"""<label class="row">{h(label)}
+<select class="control" name="{field}_asset">
+    <option value="">{h(placeholder)}</option>{options}
+</select>
+</label>"""
+
+
+def sip_number_prompt_html(field, label, value, asset_fields, *, upload=False, extra_options=""):
+    from srv.web.pages.messages.form_common import material_radio_group_html
+
+    custom = value.startswith("asset/")
+    radios = material_radio_group_html(
+        f"{field}_source", (("default", "Default message"), ("asset", "Select an asset")),
+        "asset" if custom else "default",
+    )
+    upload_html = (
+        '<label class="row">Upload a custom replay prompt<input class="control" type="file" '
+        'name="replay_prompt_upload" accept="audio/*,.wav,.mp3,.opus,.ogg,.m4a,.flac,.aac"></label>'
+        if upload else ""
+    )
+    return f"""<div class="row sip-prompt">
+<label class="check md-checkbox-container">
+    <input type="checkbox" name="{field}" value="1"{' checked' if value else ''}>
+    <span class="md-checkmark"></span><span class="md-checkbox-text">{h(label)}</span>
+</label>
+<div class="row" data-prompt-options{' hidden' if not value else ''}>
+    {radios}
+    <div class="row" data-prompt-asset{' hidden' if not custom else ''}>
+        {asset_fields}
+        {upload_html}
+    </div>
+    {extra_options}
+</div>
+</div>"""
+
+
 def sip_number_form_html(values, error, submit_label):
     error_html = f'<div class="error">{h(error)}</div>' if error else ""
     trunk_options = "".join(
@@ -4947,10 +5090,47 @@ def sip_number_form_html(values, error, submit_label):
         f'<option value="{h(value)}"{" selected" if str(values.get("amd_action") or "hangup") == value else ""}>{h("Hang up and stop" if value == "hangup" else "Redial")}</option>'
         for value in ("hangup", "redial")
     )
-    return f"""{error_html}<form method="post" class="grid form-surface" id="sipNumberForm">
+    from srv.web.pages.messages.form_common import _audio_picker_options
+
+    asset_names = [item["name"] for item in _audio_picker_options() if item.get("supported")]
+    announcement_assets = "".join(
+        sip_prompt_asset_select_html(field, label, values.get(field, ""), asset_names, placeholder="Use closest priority")
+        for field, label, _ in SIP_ANNOUNCEMENT_TIERS
+    )
+    announcement = sip_number_prompt_html(
+        "announcement_prompt", "Play an announcement before audio starts",
+        values.get("announcement_prompt", ""), announcement_assets,
+        extra_options=f"""<div class="row"><label for="sipAnnouncementDelay">Delay after announcement (secs)</label>
+<input class="control short-control" type="number" min="0" max="3600" name="announcement_delay"
+       id="sipAnnouncementDelay" value="{h(values.get('announcement_delay'))}"></div>""",
+    )
+    replay = sip_number_prompt_html(
+        "replay_prompt", "Allow user to replay message (by pressing 1 within 15 seconds after audio ends)",
+        values.get("replay_prompt", ""),
+        sip_prompt_asset_select_html("replay_prompt", "Replay audio asset", values.get("replay_prompt", ""), asset_names),
+        upload=True,
+    )
+    return f"""{error_html}<style>
+#sipNumberForm [hidden] {{ display:none !important; }}
+#sipNumberForm .md-radio-group {{ display:grid; gap:10px; }}
+#sipNumberForm .md-radio-option {{ display:flex; align-items:center; gap:10px; cursor:pointer; }}
+#sipNumberForm .md-radio-option input {{ appearance:none; width:20px; height:20px; margin:0; border:2px solid currentColor; border-radius:50%; }}
+#sipNumberForm .md-radio-option input:checked {{ color:var(--ops-accent); background: radial-gradient(circle, currentColor 0 5px, transparent 6px); }}
+#sipNumberForm .md-radio-indicator {{ display:none; }}
+#sipNumberForm .md-checkbox-container input:checked ~ .md-checkmark {{ background:var(--ops-accent); border-color:var(--ops-accent); }}
+#sipNumberForm .md-checkbox-container input:focus-visible ~ .md-checkmark {{ outline:2px solid var(--ops-accent); outline-offset:3px; }}
+</style>
+<form method="post" enctype="multipart/form-data" class="grid form-surface" id="sipNumberForm">
 <div class="row"><label>Name</label><input class="control" name="name" value="{h(values.get("name"))}" required></div>
 <div class="row"><label>SIP Trunk</label><select class="control" name="trunk_id" id="sipNumberTrunk" required>{trunk_options}</select></div>
-<div class="row"><label>Number</label><input class="control" name="number" value="{h(values.get("number"))}" required></div>
+<div class="row"><label>Number</label><input class="control" name="number" id="sipNumberDestination" value="{h(values.get("number"))}" required></div>
+<div class="row"><label for="sipMessageAudience">Message Audience</label>
+<select class="control short-control" id="sipMessageAudience" name="message_audience" aria-describedby="sipAudienceAutoHint sipAudienceHint">
+<option value="internal">Internal (Main)</option>
+<option value="public"{" selected" if values.get("message_audience") == "public" else ""}>Public</option>
+</select>
+<div class="hint" id="sipAudienceAutoHint" role="status" hidden><i class="fa-solid fa-circle-info" aria-hidden="true"></i> Switched to public since destination appears to be an outside number.</div>
+<div class="hint" id="sipAudienceHint"></div></div>
 <div class="row"><label>CID Number</label><input class="control" name="cid_number" value="{h(values.get("cid_number"))}"><div class="hint">Ensure this is correct for your configuration or calls may fail.</div></div>
 <div class="row"><label>CNAM Caller ID Name</label><input class="control" name="cnam_name" value="{h(values.get("cnam_name"))}"><div class="hint">Some configurations may override the CNAM. CNAM is not sent over the PSTN, so it will only be shown internally.</div></div>
 <label class="check md-checkbox-container"><input type="checkbox" name="allow_cid_override" value="1"{" checked" if values.get("allow_cid_override") == "1" else ""}><span class="md-checkmark"></span><span class="md-checkbox-text">Allow per-message CID Number override</span></label>
@@ -4960,6 +5140,11 @@ def sip_number_form_html(values, error, submit_label):
 <div class="row"><label>Alert-Info Header</label><select class="control" name="alert_info_mode" id="alertInfoMode">{alert_options}</select><div class="hint">Most VoIP systems are a Back-to-Back User Agent (B2BUA) by design and may require a dialplan or configuration change to allow Alert-Info headers to pass through.</div></div>
 <div class="row" id="alertInfoCustomRow"><label>Custom Alert-Info Value</label><input class="control" name="alert_info_value" id="alertInfoValue" value="{h(values.get("alert_info_value"))}"></div>
 <div id="telephoneOnly">
+<div class="row"><label for="sipAnswerDelay">Answer delay (secs)</label>
+<input class="control short-control" type="number" min="0" max="3600" name="answer_delay"
+       id="sipAnswerDelay" value="{h(values.get("answer_delay"))}"></div>
+{announcement}
+{replay}
 <div class="row"><label>Answer Timeout (seconds)</label><input class="control short-control" type="number" min="0" max="3600" name="answer_timeout" id="answerTimeout" value="{h(values.get("answer_timeout"))}"><div class="hint">US: <span id="ringsUs"></span> rings | UK/AU: <span id="ringsUk"></span> rings | ETSI: <span id="ringsEtsi"></span> rings</div></div>
 <div class="row"><label>Answer Timeout Retries</label><input class="control short-control" type="number" min="0" max="8" name="answer_timeout_retry_limit" value="{h(values.get("answer_timeout_retry_limit"))}"></div>
 <div class="row"><label>Answer Timeout Retry Delay (seconds)</label><input class="control short-control" type="number" min="5" max="60" name="answer_timeout_retry_delay" value="{h(values.get("answer_timeout_retry_delay"))}"></div>
@@ -4978,6 +5163,46 @@ def sip_number_form_html(values, error, submit_label):
 <script>
 const sipNumberMode = document.getElementById('sipNumberMode');
 const telephoneOnly = document.getElementById('telephoneOnly');
+const destination = document.getElementById('sipNumberDestination');
+const audience = document.getElementById('sipMessageAudience');
+const autoHint = document.getElementById('sipAudienceAutoHint');
+const audienceHint = document.getElementById('sipAudienceHint');
+const isOutsideNumber = () => destination.value.replace(/\\D/g, '').length >= 7;
+let outside = isOutsideNumber();
+function syncAudience() {{
+  audienceHint.textContent = audience.value === 'public'
+    ? 'Public versions of messages will be used when available'
+    : 'The internal message will always be used';
+}}
+destination.addEventListener('input', () => {{
+  const nextOutside = isOutsideNumber();
+  if (nextOutside !== outside) {{
+    const switched = nextOutside && audience.value !== 'public';
+    if (nextOutside) audience.value = 'public';
+    autoHint.hidden = !switched;
+    outside = nextOutside;
+    syncAudience();
+  }}
+}});
+audience.addEventListener('change', () => {{
+  autoHint.hidden = true;
+  syncAudience();
+}});
+syncAudience();
+const prompts = Array.from(telephoneOnly.querySelectorAll('.sip-prompt'));
+function syncPrompts() {{
+  prompts.forEach(prompt => {{
+    const toggle = prompt.querySelector('input[type="checkbox"]');
+    const options = prompt.querySelector('[data-prompt-options]');
+    const asset = prompt.querySelector('[data-prompt-asset]');
+    const visible = sipNumberMode.value === 'telephone' && toggle.checked;
+    options.hidden = !visible;
+    asset.hidden = !visible || prompt.querySelector('input[type="radio"]:checked').value !== 'asset';
+    asset.querySelectorAll('input, select').forEach(input => {{ input.disabled = asset.hidden; }});
+    options.querySelectorAll('input[type="number"]').forEach(input => {{ input.disabled = !visible; }});
+  }});
+}}
+prompts.forEach(prompt => prompt.addEventListener('change', syncPrompts));
 const alertInfoMode = document.getElementById('alertInfoMode');
 const alertInfoCustomRow = document.getElementById('alertInfoCustomRow');
 const answerTimeout = document.getElementById('answerTimeout');
@@ -5003,7 +5228,10 @@ function syncRings() {{
   ringsEtsi.textContent = formatRings(answerTimeout.value, 5);
 }}
 function syncMode() {{
-  telephoneOnly.style.display = sipNumberMode.value === 'telephone' ? 'grid' : 'none';
+  const telephone = sipNumberMode.value === 'telephone';
+  telephoneOnly.style.display = telephone ? 'grid' : 'none';
+  document.getElementById('sipAnswerDelay').disabled = !telephone;
+  syncPrompts();
 }}
 function syncAlertInfo() {{
   alertInfoCustomRow.style.display = alertInfoMode.value === 'custom' ? 'grid' : 'none';
@@ -5167,7 +5395,12 @@ document.querySelectorAll('.server-host').forEach(input => {{
 </script>"""
 
 
-def sip_outbound_trunk_saved(page, user):
+def sip_endpoint_saved(request, page, user):
+    if request.method == "POST":
+        from flask import redirect
+
+        query = urllib.parse.urlencode({**request.args, "sip_saved": "1"})
+        return redirect(f"{request.path}?{query}", code=303)
     return page("Endpoint Saved", """
 <script>
 if (window.parent === window) {
@@ -5180,13 +5413,25 @@ if (window.parent === window) {
 """, "endpoints", user)
 
 
-def sip_runtime_refresh():
+@contextlib.contextmanager
+def sip_endpoint_write_lock():
+    # Serialize web edits across workers without changing existing endpoint IDs.
+    conn = get_dict_db_connection()
+    lock_name = "ops-sip-endpoints-" + hashlib.sha256((DB_NAME or "").encode()).hexdigest()[:32]
     try:
-        import sip.index as sip_index
-        if hasattr(sip_index, "sip_server") and hasattr(sip_index.sip_server, "maintain_outbound_trunks"):
-            sip_index.sip_server.maintain_outbound_trunks()
-    except Exception:
-        pass
+        with conn.cursor() as cur:
+            cur.execute("SELECT GET_LOCK(%s, 5) AS acquired", (lock_name,))
+            acquired = cur.fetchone()["acquired"] == 1
+        yield acquired
+    finally:
+        conn.close()
+
+
+def sip_output_destination_exists(trunk_id, number, mode, exclude_id=0):
+    return bool(sip_query_all(
+        f"SELECT id FROM `{SIP_OUTPUT_TABLE}` WHERE trunk_id=%s AND number=%s AND mode=%s AND id<>%s LIMIT 1",
+        (trunk_id, number, mode, exclude_id),
+    ))
 
 
 class BuiltinSipTrunksWeb:
@@ -5231,6 +5476,16 @@ class BuiltinSipTrunksWeb:
         return {"title": "SIP Trunks", "html": '<div class="grid">' + "".join(html_parts) + "</div>"}
 
     def render_form(self, form_type, request, conn_factory, page, user):
+        if request.method == "GET" and request.args.get("sip_saved") == "1":
+            return sip_endpoint_saved(request, page, user)
+        if request.method == "POST":
+            with sip_endpoint_write_lock() as acquired:
+                if not acquired:
+                    return page("Endpoint Busy", "<p>Another SIP endpoint is being saved. Go back and try again.</p>", "endpoints", user, status=503)
+                return self._render_form(form_type, request, conn_factory, page, user)
+        return self._render_form(form_type, request, conn_factory, page, user)
+
+    def _render_form(self, form_type, request, conn_factory, page, user):
         ensure_siptrunks_schema()
         if form_type == "transparent":
             from srv.web.pages.sip_transparent import render_profile
@@ -5261,8 +5516,7 @@ class BuiltinSipTrunksWeb:
                         f"INSERT INTO `{SIP_TRUNK_TABLE}` (name, auth, trunk_type, username, password, ipaddr, status) VALUES (%s,'IP',%s,NULL,NULL,%s,'Offline')",
                         (values["name"], SIP_TRUNK_TYPE_IP, values["ipaddr"]),
                     )
-                    sip_runtime_refresh()
-                    return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+                    return sip_endpoint_saved(request, page, user)
             elif form_type == "auth":
                 for key in values:
                     values[key] = request.form.get(key, values[key]).strip()
@@ -5277,7 +5531,7 @@ class BuiltinSipTrunksWeb:
                         f"INSERT INTO `{SIP_TRUNK_TABLE}` (name, auth, trunk_type, username, password, ipaddr, status) VALUES (%s,'USERPASS',%s,%s,%s,%s,'Offline')",
                         (values["name"], SIP_TRUNK_TYPE_INBOUND_AUTH, values["username"], values["password"], values["ipaddr"] or "0.0.0.0"),
                     )
-                    return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+                    return sip_endpoint_saved(request, page, user)
             elif form_type == "outbound":
                 values = sip_outbound_trunk_form_values()
                 values["name"] = request.form.get("name", "").strip()
@@ -5315,7 +5569,7 @@ class BuiltinSipTrunksWeb:
                             values["outbound_nat"],
                         ),
                     )
-                    return sip_outbound_trunk_saved(page, user)
+                    return sip_endpoint_saved(request, page, user)
             elif form_type == "number":
                 values = sip_number_form_values()
                 values["name"] = request.form.get("name", "").strip()
@@ -5326,10 +5580,13 @@ class BuiltinSipTrunksWeb:
                 values["allow_cid_override"] = "1" if request.form.get("allow_cid_override") else ""
                 values["allow_cnam_override"] = "1" if request.form.get("allow_cnam_override") else ""
                 values["mode"] = sip_clean_output_mode(request.form.get("mode"))
+                values["message_audience"] = "public" if request.form.get("message_audience") == "public" else "internal"
                 values["amd_enabled"] = "1" if request.form.get("amd_enabled") else ""
                 values["amd_action"] = str(request.form.get("amd_action") or "hangup").strip().lower()
                 values["amd_retry_limit"] = str(sip_clean_retry_limit(request.form.get("amd_retry_limit")))
                 values["amd_retry_delay"] = str(sip_clean_retry_delay(request.form.get("amd_retry_delay")))
+                values["answer_delay"] = str(sip_clean_playback_delay(request.form.get("answer_delay", values["answer_delay"]), 1))
+                values["announcement_delay"] = str(sip_clean_playback_delay(request.form.get("announcement_delay", values["announcement_delay"]), 3))
                 values["answer_timeout"] = str(sip_clean_answer_timeout(request.form.get("answer_timeout")))
                 values["answer_timeout_retry_limit"] = str(sip_clean_retry_limit(request.form.get("answer_timeout_retry_limit")))
                 values["answer_timeout_retry_delay"] = str(sip_clean_retry_delay(request.form.get("answer_timeout_retry_delay")))
@@ -5341,16 +5598,23 @@ class BuiltinSipTrunksWeb:
                     error = "Name and number are required."
                 elif values["trunk_id"] not in valid_trunks:
                     error = "Choose a valid SIP trunk."
+                elif sip_output_destination_exists(values["trunk_id"], values["number"], values["mode"]):
+                    error = "An outbound dial endpoint already exists for that number, trunk, and mode."
                 elif values["amd_action"] not in SIP_OUTPUT_AMD_ACTIONS:
                     error = "Choose a valid answering machine action."
                 elif values["alert_info_mode"] == "custom" and not values["alert_info_value"]:
                     error = "Enter a custom Alert-Info value."
                 if not error:
+                    try:
+                        sip_collect_number_prompts(request, values, user)
+                    except ValueError as exc:
+                        error = str(exc)
+                if not error:
                     alert_value = values["alert_info_value"] if values["alert_info_mode"] == "custom" else SIP_ALERT_INFO_PRESETS.get(values["alert_info_mode"], "")
                     sip_execute(
                         f"INSERT INTO `{SIP_OUTPUT_TABLE}` "
-                        f"(`name`, `trunk_id`, `number`, `cid_number`, `cnam_name`, `allow_cid_override`, `allow_cnam_override`, `mode`, `amd_enabled`, `amd_action`, `amd_retry_limit`, `amd_retry_delay`, `answer_timeout`, `answer_timeout_retry_limit`, `answer_timeout_retry_delay`, `alert_info_mode`, `alert_info_value`, `headers_json`) "
-                        f"VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                        f"(`name`, `trunk_id`, `number`, `cid_number`, `cnam_name`, `allow_cid_override`, `allow_cnam_override`, `mode`, `amd_enabled`, `amd_action`, `amd_retry_limit`, `message_audience`, `announcement_prompt`, `announcement_prompt_high`, `announcement_prompt_emergency`, `replay_prompt`, `announcement_delay`, `answer_delay`, `amd_retry_delay`, `answer_timeout`, `answer_timeout_retry_limit`, `answer_timeout_retry_delay`, `alert_info_mode`, `alert_info_value`, `headers_json`) "
+                        f"VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                         (
                             values["name"],
                             values["trunk_id"],
@@ -5363,6 +5627,13 @@ class BuiltinSipTrunksWeb:
                             1 if values["amd_enabled"] == "1" else 0,
                             values["amd_action"],
                             values["amd_retry_limit"],
+                            values["message_audience"],
+                            values["announcement_prompt"],
+                            values["announcement_prompt_high"],
+                            values["announcement_prompt_emergency"],
+                            values["replay_prompt"],
+                            values["announcement_delay"],
+                            values["answer_delay"],
                             values["amd_retry_delay"],
                             values["answer_timeout"],
                             values["answer_timeout_retry_limit"],
@@ -5372,8 +5643,7 @@ class BuiltinSipTrunksWeb:
                             json.dumps(sip_clean_headers(values["headers"]), separators=(",", ":")),
                         ),
                     )
-                    sip_runtime_refresh()
-                    return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+                    return sip_endpoint_saved(request, page, user)
             else:
                 for key in values:
                     values[key] = request.form.get(key, values[key]).strip()
@@ -5415,7 +5685,7 @@ class BuiltinSipTrunksWeb:
                         f"INSERT INTO `{SIP_DIALPLAN_TABLE}` (`name`, `extension`, `group`, `trigger`, `passcode`) VALUES (%s,%s,%s,%s,%s)",
                         (values["name"], values["extension"], values["group"] or None, trigger, values["passcode"] or None),
                     )
-                    return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+                    return sip_endpoint_saved(request, page, user)
         if form_type == "ip":
             body = f"""<form method="post" class="grid surface">
 <div class="row"><label>Name</label><input class="control" name="name" value="{h(values["name"])}" required></div>
@@ -5439,6 +5709,16 @@ class BuiltinSipTrunksWeb:
         return page(self.forms()[form_type]["label"], sip_form_frame(body), "endpoints", user)
 
     def render_action(self, action, endpoint_id, request, conn_factory, page, user):
+        if request.method == "GET" and request.args.get("sip_saved") == "1":
+            return sip_endpoint_saved(request, page, user)
+        if request.method == "POST":
+            with sip_endpoint_write_lock() as acquired:
+                if not acquired:
+                    return page("Endpoint Busy", "<p>Another SIP endpoint is being saved. Go back and try again.</p>", "endpoints", user, status=503)
+                return self._render_action(action, endpoint_id, request, conn_factory, page, user)
+        return self._render_action(action, endpoint_id, request, conn_factory, page, user)
+
+    def _render_action(self, action, endpoint_id, request, conn_factory, page, user):
         ensure_siptrunks_schema()
         kind, _, row_id = str(endpoint_id or "").partition("-")
         if kind == "transparent" and row_id.isdigit() and action in {"edit", "delete"}:
@@ -5466,13 +5746,10 @@ class BuiltinSipTrunksWeb:
                         error = "Delete SIP number endpoints that use this trunk first."
                     else:
                         sip_execute(f"DELETE FROM `{table}` WHERE id=%s", (row_id,))
-                        sip_runtime_refresh()
-                        return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+                        return sip_endpoint_saved(request, page, user)
                 else:
                     sip_execute(f"DELETE FROM `{table}` WHERE id=%s", (row_id,))
-                    if kind == "number":
-                        sip_runtime_refresh()
-                    return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+                    return sip_endpoint_saved(request, page, user)
             elif kind == "trunk":
                 auth_type = str(row.get("auth") or "IP").upper()
                 if auth_type == "IP":
@@ -5485,13 +5762,16 @@ class BuiltinSipTrunksWeb:
                         error = "Choose a valid hold behavior."
                     elif not ipaddr or not sip_valid_ip(ipaddr):
                         error = "Enter a valid IP address."
+                    elif ipaddr != row["ipaddr"] and sip_query_all(
+                        f"SELECT id FROM `{table}` WHERE auth='IP' AND ipaddr=%s AND id<>%s", (ipaddr, row_id),
+                    ):
+                        error = "That SIP trunk IP already exists."
                     else:
                         sip_execute(
                             f"UPDATE `{table}` SET name=%s, trunk_type=%s, username=NULL, password=NULL, ipaddr=%s, holdbehavior=%s WHERE id=%s",
                             (name, SIP_TRUNK_TYPE_IP, ipaddr, holdbehavior, row_id),
                         )
-                        sip_runtime_refresh()
-                        return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+                        return sip_endpoint_saved(request, page, user)
                     row.update({"name": name, "ipaddr": ipaddr, "holdbehavior": holdbehavior, "trunk_type": SIP_TRUNK_TYPE_IP})
                 elif siptrunks_is_outbound_row(row):
                     values = sip_outbound_trunk_form_values(row)
@@ -5529,7 +5809,7 @@ class BuiltinSipTrunksWeb:
                                 row_id,
                             ),
                         )
-                        return sip_outbound_trunk_saved(page, user)
+                        return sip_endpoint_saved(request, page, user)
                     row.update(values)
                 else:
                     name = request.form.get("name", "").strip()
@@ -5545,12 +5825,16 @@ class BuiltinSipTrunksWeb:
                         error = "Username and password are required."
                     elif not sip_valid_ip_or_network(ipaddr or "0.0.0.0"):
                         error = "Enter a valid IP restriction."
+                    elif username != row["username"] and sip_query_all(
+                        f"SELECT id FROM `{table}` WHERE auth='USERPASS' AND username=%s AND id<>%s", (username, row_id),
+                    ):
+                        error = "That SIP trunk username already exists."
                     else:
                         sip_execute(
                             f"UPDATE `{table}` SET name=%s, trunk_type=%s, username=%s, password=%s, ipaddr=%s, holdbehavior=%s WHERE id=%s",
                             (name, SIP_TRUNK_TYPE_INBOUND_AUTH, username, password, ipaddr or "0.0.0.0", holdbehavior, row_id),
                         )
-                        return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+                        return sip_endpoint_saved(request, page, user)
                     row.update({"name": name, "username": username, "password": password, "ipaddr": ipaddr, "holdbehavior": holdbehavior, "trunk_type": SIP_TRUNK_TYPE_INBOUND_AUTH})
             elif kind == "number":
                 values = sip_number_form_values(row)
@@ -5562,10 +5846,13 @@ class BuiltinSipTrunksWeb:
                 values["allow_cid_override"] = "1" if request.form.get("allow_cid_override") else ""
                 values["allow_cnam_override"] = "1" if request.form.get("allow_cnam_override") else ""
                 values["mode"] = sip_clean_output_mode(request.form.get("mode"))
+                values["message_audience"] = "public" if request.form.get("message_audience") == "public" else "internal"
                 values["amd_enabled"] = "1" if request.form.get("amd_enabled") else ""
                 values["amd_action"] = str(request.form.get("amd_action") or "hangup").strip().lower()
                 values["amd_retry_limit"] = str(sip_clean_retry_limit(request.form.get("amd_retry_limit")))
                 values["amd_retry_delay"] = str(sip_clean_retry_delay(request.form.get("amd_retry_delay")))
+                values["answer_delay"] = str(sip_clean_playback_delay(request.form.get("answer_delay", values["answer_delay"]), 1))
+                values["announcement_delay"] = str(sip_clean_playback_delay(request.form.get("announcement_delay", values["announcement_delay"]), 3))
                 values["answer_timeout"] = str(sip_clean_answer_timeout(request.form.get("answer_timeout")))
                 values["answer_timeout_retry_limit"] = str(sip_clean_retry_limit(request.form.get("answer_timeout_retry_limit")))
                 values["answer_timeout_retry_delay"] = str(sip_clean_retry_delay(request.form.get("answer_timeout_retry_delay")))
@@ -5577,14 +5864,25 @@ class BuiltinSipTrunksWeb:
                     error = "Name and number are required."
                 elif values["trunk_id"] not in valid_trunks:
                     error = "Choose a valid SIP trunk."
+                elif (
+                    (values["trunk_id"], values["number"], values["mode"])
+                    != (str(row["trunk_id"]), str(row["number"]), sip_clean_output_mode(row.get("mode")))
+                    and sip_output_destination_exists(values["trunk_id"], values["number"], values["mode"], row_id)
+                ):
+                    error = "An outbound dial endpoint already exists for that number, trunk, and mode."
                 elif values["amd_action"] not in SIP_OUTPUT_AMD_ACTIONS:
                     error = "Choose a valid answering machine action."
                 elif values["alert_info_mode"] == "custom" and not values["alert_info_value"]:
                     error = "Enter a custom Alert-Info value."
                 if not error:
+                    try:
+                        sip_collect_number_prompts(request, values, user)
+                    except ValueError as exc:
+                        error = str(exc)
+                if not error:
                     alert_value = values["alert_info_value"] if values["alert_info_mode"] == "custom" else SIP_ALERT_INFO_PRESETS.get(values["alert_info_mode"], "")
                     sip_execute(
-                        f"UPDATE `{table}` SET `name`=%s, `trunk_id`=%s, `number`=%s, `cid_number`=%s, `cnam_name`=%s, `allow_cid_override`=%s, `allow_cnam_override`=%s, `mode`=%s, `amd_enabled`=%s, `amd_action`=%s, `amd_retry_limit`=%s, `amd_retry_delay`=%s, `answer_timeout`=%s, `answer_timeout_retry_limit`=%s, `answer_timeout_retry_delay`=%s, `alert_info_mode`=%s, `alert_info_value`=%s, `headers_json`=%s WHERE id=%s",
+                        f"UPDATE `{table}` SET `name`=%s, `trunk_id`=%s, `number`=%s, `cid_number`=%s, `cnam_name`=%s, `allow_cid_override`=%s, `allow_cnam_override`=%s, `mode`=%s, `amd_enabled`=%s, `amd_action`=%s, `amd_retry_limit`=%s, `message_audience`=%s, `announcement_prompt`=%s, `announcement_prompt_high`=%s, `announcement_prompt_emergency`=%s, `replay_prompt`=%s, `announcement_delay`=%s, `answer_delay`=%s, `amd_retry_delay`=%s, `answer_timeout`=%s, `answer_timeout_retry_limit`=%s, `answer_timeout_retry_delay`=%s, `alert_info_mode`=%s, `alert_info_value`=%s, `headers_json`=%s WHERE id=%s",
                         (
                             values["name"],
                             values["trunk_id"],
@@ -5597,6 +5895,13 @@ class BuiltinSipTrunksWeb:
                             1 if values["amd_enabled"] == "1" else 0,
                             values["amd_action"],
                             values["amd_retry_limit"],
+                            values["message_audience"],
+                            values["announcement_prompt"],
+                            values["announcement_prompt_high"],
+                            values["announcement_prompt_emergency"],
+                            values["replay_prompt"],
+                            values["announcement_delay"],
+                            values["answer_delay"],
                             values["amd_retry_delay"],
                             values["answer_timeout"],
                             values["answer_timeout_retry_limit"],
@@ -5607,8 +5912,7 @@ class BuiltinSipTrunksWeb:
                             row_id,
                         ),
                     )
-                    sip_runtime_refresh()
-                    return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+                    return sip_endpoint_saved(request, page, user)
                 row.update(values)
             else:
                 name = request.form.get("name", "").strip()
@@ -5652,7 +5956,7 @@ class BuiltinSipTrunksWeb:
                         f"UPDATE `{table}` SET `name`=%s, `extension`=%s, `group`=%s, `trigger`=%s, `passcode`=%s WHERE `id`=%s",
                         (name, extension, group or None, trigger, passcode or None, row_id),
                     )
-                    return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
+                    return sip_endpoint_saved(request, page, user)
                 row.update({"name": name, "extension": extension, "group": group, "trigger": trigger, "passcode": passcode,
                             "disa_supervision": disa_supervision, "disa_frequency": disa_frequency})
         if action == "delete":
@@ -5904,6 +6208,13 @@ class SipRtpSender:
                 continue
             old_ip = str(getattr(self.call, "remote_media_ip", "") or "")
             old_port = int(getattr(self.call, "remote_media_port", 0) or 0)
+            if (source_ip, source_port) == (old_ip, old_port) and packet[1] & 0x7F == getattr(self.call, "telephone_event_payload", None):
+                payload = sip_parse_rtp_payload(packet)
+                event = (packet[4:12], payload[:1])
+                if len(payload) >= 4 and event != self.call.replay_rtp_event:
+                    self.call.replay_rtp_event = event
+                    if payload[0] == 1 and not payload[1] & 0x80:
+                        self.call.note_replay_digit()
             self.call.remote_media_ip = source_ip
             self.call.remote_media_port = source_port
             self.call.rtp_packets_received = int(getattr(self.call, "rtp_packets_received", 0) or 0) + 1
@@ -5991,6 +6302,8 @@ class SipOutputSession:
         self.module_name = str(module_name or "siptrunks")
         self.stream_id = str(stream_id or "")
         self.mode = sip_clean_output_mode(self.row.get("mode"))
+        public = public_message_values(self.metadata.get("public_message")) or {}
+        self.public_audio = public.get("audio") if self.row.get("message_audience") == "public" else ""
         self.stop_event = threading.Event()
         self.input_finished = threading.Event()
         self.ready_sent = False
@@ -6003,7 +6316,7 @@ class SipOutputSession:
         self.thread.start()
 
     def receive_audio(self, chunk):
-        if self.mode != SIP_OUTPUT_MODE_PAGE or self.stop_event.is_set():
+        if self.mode != SIP_OUTPUT_MODE_PAGE or self.public_audio or self.stop_event.is_set():
             return
         data = coerce_endpoint_pcm_audio(chunk)
         if not data:
@@ -6028,6 +6341,7 @@ class SipOutputSession:
 
     def stop(self):
         self.stop_event.set()
+        self.input_finished.set()
         if self.call is not None:
             try:
                 self.call.hangup()
@@ -6203,9 +6517,8 @@ class SipOutputSession:
 
     def playback_page_audio(self, call):
         sender = SipRtpSender(call)
-
-
-        sender.prime(frame_count=3)
+        if not self.input_finished.is_set():
+            sender.prime(frame_count=3)
         next_send = time.monotonic()
         while not self.stop_event.is_set():
             if self.input_finished.is_set():
@@ -6222,42 +6535,109 @@ class SipOutputSession:
                 next_send = time.monotonic()
         sender.close()
 
-    def playback_recording(self, call):
-        sender = SipRtpSender(call)
+    def play_frames(self, sender, frames, *, replay_event=None, deadline=None):
         next_send = time.monotonic()
+        for frame in frames:
+            if self.stop_event.is_set() or sender.call_finished():
+                return False
+            if replay_event is not None and (replay_event.is_set() or time.monotonic() >= deadline):
+                return True
+            if not sender.send_frame(frame):
+                return False
+            next_send = max(next_send + 0.02, time.monotonic())
+            if self.stop_event.wait(max(0, next_send - time.monotonic())):
+                return False
+        return not sender.call_finished() and not self.stop_event.is_set()
+
+    def recording_frames(self):
         with open(self.recorder.path, "rb") as handle:
             while not self.stop_event.is_set():
+                finished = self.recorder.finished.is_set()
                 frame = handle.read(SIP_OUTPUT_FRAME_BYTES)
-                if len(frame) == SIP_OUTPUT_FRAME_BYTES:
-                    if not sender.send_frame(frame):
-                        break
-                elif self.recorder.finished.is_set():
-                    while not self.stop_event.is_set():
-                        tail = handle.read(SIP_OUTPUT_FRAME_BYTES)
-                        if len(tail) == SIP_OUTPUT_FRAME_BYTES:
-                            if not sender.send_frame(tail):
-                                break
-                            next_send += 0.02
-                            sleep_for = next_send - time.monotonic()
-                            if sleep_for > 0:
-                                time.sleep(sleep_for)
-                            else:
-                                next_send = time.monotonic()
-                        else:
-                            if tail:
-                                sender.send_frame(tail.ljust(SIP_OUTPUT_FRAME_BYTES, b"\x00"))
-                            break
-                    break
+                if frame:
+                    yield frame.ljust(SIP_OUTPUT_FRAME_BYTES, b"\x00")
+                elif finished:
+                    return
                 else:
-                    if not sender.send_frame(SIP_OUTPUT_SILENCE_FRAME):
-                        break
-                next_send += 0.02
-                sleep_for = next_send - time.monotonic()
-                if sleep_for > 0:
-                    time.sleep(sleep_for)
-                else:
-                    next_send = time.monotonic()
-        sender.close()
+                    yield SIP_OUTPUT_SILENCE_FRAME
+
+    def play_audio_entries(self, call, entries):
+        sender = SipRtpSender(call)
+        try:
+            with contextlib.closing(endpoint_pcm_audio_frames(entries)) as frames:
+                return self.play_frames(sender, frames)
+        finally:
+            sender.close()
+
+    def prompt_frames(self, value, default_name):
+        if value == "default":
+            path = BASE_DIR / "sip" / "audio" / default_name
+            if path.is_file():
+                yield from endpoint_pcm_audio_frames(str(path))
+        elif value and value.startswith("asset/"):
+            name = value.removeprefix("asset/")
+            if name and name == Path(name).name:
+                path = Path(os.getenv("ASSET_PATH", "/var/lib/openpagingserver/assets")) / name
+                if path.is_file():
+                    yield from endpoint_pcm_audio_frames(name, resolve_file=lambda _: path)
+
+    def announcement_frames(self):
+        selection = self.row.get("announcement_prompt")
+        if not selection:
+            return
+        priority = self.metadata.get("priority")
+        tier = {"high": 1, "emergency": 2}.get(str(priority or "").strip().lower(), 0)
+        _, _, default_name = SIP_ANNOUNCEMENT_TIERS[tier]
+        if selection.startswith("asset/"):
+            for index in sorted(range(len(SIP_ANNOUNCEMENT_TIERS)), key=lambda index: abs(index - tier)):
+                field, _, _ = SIP_ANNOUNCEMENT_TIERS[index]
+                with contextlib.closing(self.prompt_frames(self.row.get(field), default_name)) as frames:
+                    first = next(frames, None)
+                    if first is not None:
+                        yield first
+                        yield from frames
+                        return
+        yield from self.prompt_frames("default", default_name)
+
+    def playback_silence(self, sender, seconds):
+        return self.play_frames(sender, itertools.repeat(SIP_OUTPUT_SILENCE_FRAME, math.ceil(max(0, seconds) * 50)))
+
+    def playback_telephone_audio(self, call, answered_at):
+        sender = SipRtpSender(call)
+        replay = bool(self.row.get("replay_prompt"))
+        try:
+            answer_delay = sip_clean_playback_delay(self.row.get("answer_delay"), 1)
+            if not self.playback_silence(sender, answered_at + answer_delay - time.monotonic()):
+                return
+            with contextlib.closing(self.announcement_frames()) as frames:
+                first_frame = next(frames, None)
+                if first_frame is not None:
+                    if not self.play_frames(sender, itertools.chain((first_frame,), frames)):
+                        return
+                    announcement_delay = sip_clean_playback_delay(self.row.get("announcement_delay"), 3)
+                    if not self.playback_silence(sender, announcement_delay):
+                        return
+            while not self.stop_event.is_set():
+                message = endpoint_pcm_audio_frames(self.public_audio) if self.public_audio else self.recording_frames()
+                with contextlib.closing(message) as frames:
+                    if not self.play_frames(sender, frames) or not replay:
+                        return
+                call.replay_requested.clear()
+                deadline = time.monotonic() + 15
+                call.replay_deadline = deadline
+                try:
+                    with contextlib.closing(self.prompt_frames(self.row.get("replay_prompt"), "replaymsg.wav")) as frames:
+                        if not self.play_frames(sender, frames, replay_event=call.replay_requested, deadline=deadline):
+                            return
+                    while not call.replay_requested.is_set() and time.monotonic() < deadline:
+                        if not self.play_frames(sender, (SIP_OUTPUT_SILENCE_FRAME,)):
+                            return
+                finally:
+                    call.replay_deadline = 0
+                if not call.replay_requested.is_set():
+                    return
+        finally:
+            sender.close()
 
     def place_call(self, answer_timeout):
         import sip.index as sip_index
@@ -6284,23 +6664,18 @@ class SipOutputSession:
             "connected_server": self.row.get("trunk_connected_server"),
             "connected_transport": self.row.get("trunk_connected_transport"),
         }
-        place = sip_index.sip_server.place_outbound_call
-        supports_fallback = True
-        try:
-            import inspect
-            supports_fallback = "trunk_fallback" in inspect.signature(place).parameters
-        except (TypeError, ValueError):
-            supports_fallback = True
-        kwargs = dict(
+        cancel_event = self.input_finished if self.mode == SIP_OUTPUT_MODE_PAGE and not self.public_audio else self.stop_event
+        return sip_index.sip_server.place_outbound_call(
+            trunk_id,
+            self.row.get("number"),
             caller_id_number=cid_number,
             caller_id_name=cnam_name,
             alert_info_value=sip_output_alert_value(self.row),
             custom_headers=sip_output_headers(self.row),
             answer_timeout=answer_timeout,
+            trunk_fallback=trunk_fallback,
+            cancel_event=cancel_event,
         )
-        if supports_fallback:
-            kwargs["trunk_fallback"] = trunk_fallback
-        return place(trunk_id, self.row.get("number"), **kwargs)
 
     def run_page_mode(self):
         answer_timeout = 10
@@ -6311,8 +6686,10 @@ class SipOutputSession:
         if not self.ready_sent:
             self.ready_sent = True
             self.on_ready(self)
-        self.playback_page_audio(call)
-        call.hangup()
+        if self.public_audio:
+            self.play_audio_entries(call, self.public_audio)
+        else:
+            self.playback_page_audio(call)
 
     def run_telephone_mode(self):
         answer_timeout = sip_clean_answer_timeout(self.row.get("answer_timeout") or 45)
@@ -6326,27 +6703,33 @@ class SipOutputSession:
         amd_attempts = 0
         while not self.stop_event.is_set():
             call = self.place_call(answer_timeout)
+            answered_at = time.monotonic()
             self.call = call
+            if self.stop_event.is_set():
+                return
             if not getattr(call, "answered", False):
                 reason = str(getattr(call, "failure_reason", "") or "").lower()
                 if "timed out" in reason and timeout_attempts < timeout_retries and self.should_retry_after_finish():
                     timeout_attempts += 1
-                    time.sleep(timeout_delay)
+                    self.stop_event.wait(timeout_delay)
                     continue
                 return
             if not self.ready_sent:
                 self.ready_sent = True
                 self.on_ready(self)
-            SipRtpSender(call).prime()
+            primer = SipRtpSender(call)
+            try:
+                primer.prime()
+            finally:
+                primer.close()
             if amd_enabled and self.detect_answering_machine(call):
                 call.hangup("Answering machine detected")
                 if amd_action == "redial" and amd_attempts < amd_retry_limit and self.should_retry_after_finish():
                     amd_attempts += 1
-                    time.sleep(amd_retry_delay)
+                    self.stop_event.wait(amd_retry_delay)
                     continue
                 return
-            self.playback_recording(call)
-            call.hangup()
+            self.playback_telephone_audio(call, answered_at)
             return
 
     def run(self):
@@ -6360,7 +6743,11 @@ class SipOutputSession:
             if self.stream_id:
                 mark_failed(self.module_name, self.stream_id)
         finally:
-            self.on_done(self)
+            try:
+                if self.call is not None and self.call.answered:
+                    self.call.hangup()
+            finally:
+                self.on_done(self)
 
 
 class SipTrunksStreamState:
@@ -6429,11 +6816,11 @@ class SipTrunksStreamState:
             session.receive_audio(pcm)
 
     def finish_input(self):
-        self.recorder.finish_input()
         with self.lock:
             sessions = list(self.sessions)
         for session in sessions:
             session.finish_input_stream()
+        self.recorder.finish_input()
 
     def stop_all(self):
         self.recorder.finish_input()
@@ -6466,21 +6853,24 @@ class BuiltinSipTrunksRuntime:
         return matched
 
     def handle_dispatch(self, action, stream_id, msg_id, sub_targets, metadata=None):
-        if action not in {"prepare_audio", "prepare_livepage"}:
+        if action not in {"prepare_audio", "prepare_livepage", "sendmsg"}:
             mark_ready("siptrunks", stream_id)
             return
+        if action == "sendmsg":
+            public = public_message_values((metadata or {}).get("public_message")) or {}
+            if not public.get("audio"):
+                return
         rows = self.resolve_output_rows(sub_targets)
+        if action == "sendmsg":
+            rows = [row for row in rows if row.get("message_audience") == "public"]
+        if not rows or any(not str(row.get("trunk_id") or "").strip() for row in rows):
+            if action != "sendmsg":
+                mark_failed("siptrunks", stream_id)
+            return
         state = SipTrunksStreamState("siptrunks", stream_id, metadata or {}, self.remove_stream)
         with self.lock:
             self.streams[stream_id] = state
-        if not rows:
-            mark_failed("siptrunks", stream_id)
-            return
         for row in rows:
-            if not str(row.get("trunk_id") or "").strip():
-                log(f"siptrunks dispatch invalid_row stream={stream_id} row_id={row.get('id')} reason=missing_trunk_id")
-                mark_failed("siptrunks", stream_id)
-                return
             session = SipOutputSession(
                 row,
                 metadata or {},
@@ -6491,6 +6881,10 @@ class BuiltinSipTrunksRuntime:
                 stream_id=stream_id,
             )
             state.add_session(session)
+        if action == "sendmsg":
+            state.finish_input()
+        sessions = list(state.sessions)
+        for session in sessions:
             session.start()
         state.mark_nonblocking_ready()
 
@@ -6500,11 +6894,14 @@ class BuiltinSipTrunksRuntime:
         if state is not None:
             state.receive_audio(chunk)
 
-    def end_stream(self, stream_id):
+    def end_stream(self, stream_id, stopped=False):
         with self.lock:
             state = self.streams.get(stream_id)
         if state is not None:
-            state.finish_input()
+            if stopped:
+                state.stop_all()
+            else:
+                state.finish_input()
 
     def remove_stream(self, stream_id):
         with self.lock:
@@ -13005,7 +13402,7 @@ def audio_frames(audio_files_str):
         ffmpeg.wait()
 
 
-def endpoint_pcm_audio_frames(audio_files_str):
+def endpoint_pcm_audio_frames(audio_files_str, *, resolve_file=resolve_audio_file):
     """Yield source audio in the recommended high-quality internal contract."""
     for audio_file in split_audio_entries(audio_files_str):
         if not audio_file:
@@ -13030,7 +13427,7 @@ def endpoint_pcm_audio_frames(audio_files_str):
                 pad_byte=b"\x00",
             )
             continue
-        file_path = resolve_audio_file(audio_file)
+        file_path = resolve_file(audio_file)
         if not file_path:
             continue
         ffmpeg = subprocess.Popen(
@@ -13053,13 +13450,14 @@ def endpoint_pcm_audio_frames(audio_files_str):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
-        while True:
-            chunk = ffmpeg.stdout.read(ENDPOINT_PCM_FRAME_BYTES)
-            if not chunk:
-                break
-            yield chunk.ljust(ENDPOINT_PCM_FRAME_BYTES, b"\x00")
-        ffmpeg.stdout.close()
-        ffmpeg.wait()
+        try:
+            while chunk := ffmpeg.stdout.read(ENDPOINT_PCM_FRAME_BYTES):
+                yield chunk.ljust(ENDPOINT_PCM_FRAME_BYTES, b"\x00")
+        finally:
+            ffmpeg.stdout.close()
+            if ffmpeg.poll() is None:
+                ffmpeg.terminate()
+            ffmpeg.wait()
 
 
 def internal_stream_audio_frames(audio_files_str, internal_codec=None):
@@ -14203,7 +14601,7 @@ def dispatch(action, stream_id, msg_id, targets, metadata=None, *, public_messag
     page_debug(f"dispatch_start action={action} stream={stream_id} msg={msg_id} target_map={target_map}")
     for module_name, sub_targets in target_map.items():
         module_metadata = metadata
-        if module_name == web_widget.MODULE and public_message:
+        if module_name in {web_widget.MODULE, "siptrunks"} and public_message:
             module_metadata = {**(metadata or {}), "public_message": public_message}
         threading.Thread(
             target=dispatch_to_module,
@@ -14255,7 +14653,7 @@ def mark_failed(module_name, stream_id):
     page_debug(f"mark_failed module={module_name} stream={stream_id} failed={sorted(state.failed_modules)} ready={sorted(state.ready_modules)} pending={sorted(state.pending_modules)}")
 
 
-def finish_stream(stream_id):
+def finish_stream(stream_id, stopped=False):
     with loaded_modules_lock:
         modules_snapshot = list(loaded_modules.items())
     log(f"finish_stream stream={stream_id} modules={[name for name, _ in modules_snapshot]}")
@@ -14263,7 +14661,10 @@ def finish_stream(stream_id):
     for module_name, mod in modules_snapshot:
         if hasattr(mod, "end_stream"):
             try:
-                mod.end_stream(stream_id)
+                if stopped and isinstance(mod, BuiltinSipTrunksRuntime):
+                    mod.end_stream(stream_id, stopped=True)
+                else:
+                    mod.end_stream(stream_id)
             except Exception as exc:
                 log(f"end_stream error in {module_name}: {exc}")
     pop_stream_state(stream_id)
@@ -14518,7 +14919,7 @@ def handle_stream_prepare(
     )
     failed_modules = sorted(state.failed_modules)
     if not ready or not state.ready_modules:
-        pop_stream_state(stream_id)
+        finish_stream(stream_id, stopped=True)
         page_debug(
             f"handle_stream_prepare_error action={action_name} stream={stream_id} "
             f"ready_modules={sorted(state.ready_modules)} failed_modules={failed_modules} "
@@ -14701,7 +15102,7 @@ def deliver_broadcast(stream_id, broadcast_id):
                     f"pending={sorted(endpoint_state.pending_modules)}"
                 )
                 if not endpoint_state.ready_modules and desktop_matched <= 0:
-                    finish_stream(stream_id)
+                    finish_stream(stream_id, stopped=True)
                     log(f"handle_broadcast all endpoints failed stream={stream_id} broadcast={broadcast_id}")
                     return "failed"
             recording = None
@@ -14771,6 +15172,8 @@ def deliver_broadcast(stream_id, broadcast_id):
                     desktop_sock.close()
             except Exception:
                 pass
+            if target_map:
+                finish_stream(stream_id, stopped=stopped)
             recording_path = ""
             if recording is not None:
                 try:
@@ -14795,8 +15198,6 @@ def deliver_broadcast(stream_id, broadcast_id):
                     put_active_broadcast(updated)
                 except Exception as exc:
                     log(f"broadcast recording persist error broadcast={broadcast_id}: {exc}")
-            if target_map:
-                finish_stream(stream_id)
             return "stopped" if stopped else "sent"
         log(f"handle_broadcast audio_type_no_audio broadcast={broadcast_id} audio={audio_files}")
     dispatch("sendmsg", stream_id, broadcast_id, targets, metadata,

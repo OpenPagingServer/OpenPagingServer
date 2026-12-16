@@ -190,6 +190,8 @@
 
     function alertCard(alert, urgent = false) {
         const item = element(urgent ? "article" : "li", "alert");
+        const color = /^#?([0-9a-f]{6})$/i.exec(alert.color || "");
+        if (color) item.style.borderInlineStart = "4px solid #" + color[1];
         const header = element("div", "alert-header");
         const text = element("div", "alert-heading");
         const title = element("h2", "", alert.title);

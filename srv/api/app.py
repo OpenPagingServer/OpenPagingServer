@@ -334,6 +334,11 @@ def index():
     return jsonify(service="Open Paging Server API")
 
 
+@app.route("/health")
+def health():
+    return jsonify(service="Open Paging Server API", status="ok")
+
+
 @app.route("/messages")
 def messages():
     token = require_token()
@@ -357,6 +362,77 @@ def groups():
         return token
     rows = query_all("SELECT id, name, members FROM `groups` ORDER BY name ASC")
     return jsonify(groups=rows)
+
+
+@app.route("/broadcasts")
+def broadcasts():
+    token = require_token()
+    if not isinstance(token, dict):
+        return token
+    try:
+        limit = int(request.args.get("limit", "50"))
+        offset = int(request.args.get("offset", "0"))
+    except (TypeError, ValueError):
+        return jsonify(error="limit and offset must be integers"), 400
+    if limit < 1 or limit > 100:
+        return jsonify(error="limit must be between 1 and 100"), 400
+    if offset < 0:
+        return jsonify(error="offset must not be negative"), 400
+    rows = query_all(
+        """
+        SELECT id, name, shortmessage, longmessage, type, priority, sender,
+               `groups`, issued, expires, delivery, template_id
+        FROM broadcasts
+        ORDER BY issued DESC, id DESC
+        LIMIT %s OFFSET %s
+        """,
+        (limit, offset),
+    )
+    return jsonify(broadcasts=rows, limit=limit, offset=offset)
+
+
+@app.route("/broadcasts/<broadcast_id>")
+def broadcast(broadcast_id):
+    token = require_token()
+    if not isinstance(token, dict):
+        return token
+    row = query_one(
+        """
+        SELECT id, name, shortmessage, longmessage, type, priority, sender,
+               `groups`, issued, expires, delivery, template_id
+        FROM broadcasts
+        WHERE id=%s
+        LIMIT 1
+        """,
+        (broadcast_id,),
+    )
+    if not row:
+        return jsonify(error="Broadcast not found"), 404
+    return jsonify(broadcast=row)
+
+
+@app.route("/endpoint-modules")
+def endpoint_modules():
+    token = require_token()
+    if not isinstance(token, dict):
+        return token
+    packages = endpoints.discover_endpoint_packages(extract_if_trusted=True)
+    modules = []
+    for module_id, package in sorted(packages.items()):
+        if not package.get("trusted"):
+            continue
+        manifest = package.get("manifest") or {}
+        modules.append(
+            {
+                "module": module_id,
+                "name": manifest.get("name") or module_id,
+                "description": manifest.get("description") or "",
+                "version": manifest.get("version") or "",
+                "developer": manifest.get("developer") or "",
+                "input_type": manifest.get("input_type") or manifest.get("type") or "Output",
+            }
+        )
+    return jsonify(modules=modules)
 
 
 @app.route("/send-message", methods=["POST"])

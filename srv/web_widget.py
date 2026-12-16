@@ -448,26 +448,25 @@ class WebWidgetOutput:
         record = {} if live else (metadata if metadata.get("broadcast_id") else self.fetch_broadcast(msg_id) or metadata)
         event_id = str(stream_id if live else record.get("broadcast_id") or record.get("id") or stream_id)
         kind = "Line-in" if metadata.get("runtime_kind") in {"linein", "multicast_linein"} else "Page"
-        if record.get("public_message"):
-            public = public_message_values(record["public_message"]) or {}
-            short = public.get("shortmessage", "")
-            record = {
-                **record,
-                "name": "",
-                "shortmessage": developer_short_message(short) if short else "",
-                "longmessage": public.get("longmessage", ""),
-            }
+        public = public_message_values(record.get("public_message")) or {}
+        overrides = {field: value for field, value in public.items() if value.strip()}
+        if "shortmessage" in overrides:
+            overrides["shortmessage"] = developer_short_message(overrides["shortmessage"])
+        if public:
+            overrides["name"] = ""
+        record = {**record, **overrides}
         payload = {
             field: str(record.get(field) or "")[:limit]
             for field, limit in (
                 ("name", 250), ("shortmessage", 4000), ("longmessage", 20000),
                 ("icon", 1024), ("image", 4096), ("audio", 40000), ("type", 64),
-                ("sender", 250), ("priority", 64), ("source_module", 100), ("font", 250),
+                ("sender", 250), ("priority", 64), ("source_module", 100), ("font", 250), ("color", 7),
             )
         }
         payload["type"] = payload["type"] or (kind if live else "Message")
         payload["live"] = live
-        payload["recorded"] = action == "prepare_audio"
+        payload["public_audio"] = bool(overrides.get("audio"))
+        payload["recorded"] = action == "prepare_audio" and not payload["public_audio"]
         ensure_schema(self.connect)
         conn = self.connect()
         try:

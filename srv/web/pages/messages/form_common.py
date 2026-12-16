@@ -1,5 +1,6 @@
 import inspect
 import json
+import re
 from html import escape
 from pathlib import Path
 from urllib.parse import urlencode
@@ -33,21 +34,26 @@ from tts import (
     available_tts_voices,
     decode_silence_token,
     decode_tts_token,
+    join_audio_entries,
+    silence_duration,
+    split_audio_entries,
     tts_preview_text,
     tts_voice_id_for_payload,
 )
 
 
+from srv.web.font_support import normalize_message_font
+
 MARKDOWN_STYLESHEET = '<link rel="stylesheet" href="/assets/message-markdown.css">'
 MARKDOWN_ASSETS = MARKDOWN_STYLESHEET + '\n<script defer src="/assets/message-markdown.js"></script>'
 
 
-def long_message_editor_html(value, *, maxlength=None, field_id="longmessage"):
+def long_message_editor_html(value, *, maxlength=None, field_id="longmessage", placeholder=""):
     markdown = escape("" if value is None else str(value))
     length_limit = f' maxlength="{maxlength}"' if type(maxlength) is int and maxlength > 0 else ""
     return (
         f'<textarea name="{h(field_id)}" id="{h(field_id)}" data-markdown-editor '
-        f'class="form-control textarea-long" rows="7" wrap="soft"{length_limit}>\n{markdown}</textarea>'
+        f'class="form-control textarea-long" rows="7" wrap="soft" placeholder="{h(placeholder)}"{length_limit}>\n{markdown}</textarea>'
     )
 
 
@@ -55,6 +61,11 @@ MESSAGE_ICON_MAX_DIMENSION = 1080
 
 
 MESSAGE_FORM_STYLE = r"""
+#publicMessageFields .message-markdown-visual:not([hidden]) .ProseMirror:has(> p:only-child > br.ProseMirror-trailingBreak:only-child)::before {
+    content: "Inherit from main"; color: #757575; pointer-events: none; position: absolute;
+}
+#publicAudioBlockList .audio-block-empty:not([hidden]) { display: block; }
+
 body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; overflow:hidden; }
 #sidebar { width:220px; background-color:var(--ops-accent); color:#FFF; height:100vh; position:fixed; top:0; left:0; display:flex; flex-direction:column; box-shadow:2px 0 8px rgba(0,0,0,0.2); transition:transform 0s; z-index:1200; }
 @media (max-width:767px){ #sidebar{ transform:translateX(-100%); } #sidebar.open{ transform:translateX(0); } }
@@ -82,9 +93,28 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 .form-group { margin-bottom: 18px; padding-bottom: 12px; border-bottom: 1px solid #F0F0F0; }
 .form-group:last-child { border-bottom: none; margin-bottom: 0; padding-bottom: 0; }
 .form-group.message-no-divider { border-bottom: 0; padding-bottom: 0; }
-.public-message-fields { padding-top: 12px; }
+.message-main-section,
+.message-public-section {
+    --message-divider: #F0F0F0;
+    border-bottom: 1px solid var(--message-divider);
+    margin-bottom: 18px;
+    padding-bottom: 12px;
+}
+:is(.message-main-section, .public-message-fields) > .form-group { border-bottom: 0; }
+:is(.message-main-section, .public-message-fields) > .form-group:not(:last-child)::after {
+    content: "";
+    display: block;
+    inline-size: min(64px, 100%);
+    border-bottom: 1px solid var(--message-divider);
+    margin-top: 12px;
+}
+:is(.message-main-section, .public-message-fields) > .form-group:not(:last-child) { padding-bottom: 0; }
+@media (prefers-color-scheme: dark) {
+    .message-main-section, .message-public-section { --message-divider: #333; }
+}
+.public-message-fields { border: 0; margin: 0; min-inline-size: 0; padding: 12px 0 0; }
 .message-recipient-names { display: grid; gap: 12px; max-height: 250px; overflow-y: auto; margin-top: 10px; }
-.form-group label.main-label { display: block; margin-bottom: 4px; font-weight: 500; font-size: 1.1em; }
+.form-group .main-label { display: block; margin-bottom: 4px; font-weight: 500; font-size: 1.1em; }
 .form-control { width: 100%; padding: 10px; border: 1px solid #DDD; border-radius: 4px; box-sizing: border-box; background: #FFF; color: #000; font-family: inherit; }
 #shortmessage { font-family: var(--message-preview-font, inherit); }
 .form-control.textarea-long { min-height: 140px; resize: vertical; white-space: pre-wrap; }
@@ -103,6 +133,42 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 .md-radio-option:hover .md-radio-indicator{border-color:#202124;}
 .md-radio-text{display:flex;align-items:center;min-width:0;}
 .color-picker-container { display: flex; align-items: center; gap: 12px; }
+.public-color-group .color-picker-container { display: none; }
+.public-color-group:has(#publicColorCustom:checked) .color-picker-container { display: flex; margin-top: 12px; }
+.public-color-group .md-radio-option input {
+    position: static;
+    appearance: none;
+    opacity: 1;
+    pointer-events: auto;
+    inline-size: 20px;
+    block-size: 20px;
+    flex: 0 0 20px;
+    margin: 0;
+    border: 2px solid #86888B;
+    border-radius: 50%;
+    cursor: pointer;
+}
+.public-color-group .md-radio-option input:checked {
+    border-color: var(--ops-accent);
+    background: radial-gradient(circle, var(--ops-accent) 0 5px, transparent 5.5px);
+}
+.public-color-group .md-radio-option input:focus-visible { outline: 2px solid var(--ops-accent); outline-offset: 3px; }
+.message-color-popover {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    padding: 12px;
+    border: 1px solid #8A8A8A;
+    border-radius: 8px;
+    color-scheme: light dark;
+    background: Canvas;
+    color: CanvasText;
+    box-shadow: 0 4px 12px #0003;
+}
+.message-color-popover .form-control { margin-bottom: 8px; }
+.message-color-channels { display: grid; gap: 6px; }
+.message-color-channels label { display: grid; grid-template-columns: 3em 9em; align-items: center; gap: 8px; }
+.message-color-channels input { accent-color: var(--ops-accent); min-width: 0; }
 .color-picker-input { height: 42px; width: 42px; padding: 0; border: 1px solid #DDD; border-radius: 4px; cursor: pointer; background: none; }
 .transfer-list-container { display: flex; gap: 12px; align-items: stretch; height: 300px; margin-top: 8px; }
 .tl-panel { flex: 1; display: flex; flex-direction: column; border: 1px solid #DDD; border-radius: 4px; background: #FFF; overflow: hidden; }
@@ -384,7 +450,7 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 MESSAGE_FORM_SCRIPT = r"""
 const colorPicker = document.getElementById('colorPicker');
 const colorHex = document.getElementById('colorHex');
-if (colorPicker && colorHex) {
+if (colorPicker?.type === 'color' && colorHex) {
     colorPicker.addEventListener('input', function() {
         colorHex.value = this.value.substring(1).toUpperCase();
     });
@@ -393,6 +459,58 @@ if (colorPicker && colorHex) {
         this.value = val.toUpperCase();
         if (val.length === 6) colorPicker.value = '#' + val;
     });
+}
+for (const picker of document.querySelectorAll('[data-message-color]')) {
+    const hex = picker.querySelector('input[type="text"]');
+    const swatch = picker.querySelector('button');
+    const popover = picker.querySelector('[popover]');
+    const channels = Array.from(picker.querySelectorAll('input[type="range"]'));
+    const publicMode = picker.closest('.public-color-group');
+    const custom = publicMode?.querySelector('#publicColorCustom');
+
+    function updateSwatch() {
+        const color = /^[A-F0-9]{6}$/i.test(hex.value) ? hex.value : '000000';
+        swatch.style.backgroundColor = '#' + color;
+        channels.forEach((channel, index) => {
+            channel.value = parseInt(color.slice(index * 2, index * 2 + 2), 16);
+        });
+    }
+
+    function syncPublicColor() {
+        if (!custom) return;
+        hex.disabled = !custom.checked;
+        if (!custom.checked && popover.matches(':popover-open')) popover.hidePopover();
+    }
+
+    popover.addEventListener('toggle', event => {
+        if (event.newState !== 'open') return;
+        const anchor = swatch.getBoundingClientRect();
+        const bounds = popover.getBoundingClientRect();
+        popover.style.left = Math.max(8, Math.min(anchor.left, innerWidth - bounds.width - 8)) + 'px';
+        popover.style.top = (anchor.bottom + bounds.height + 12 <= innerHeight
+            ? anchor.bottom + 4
+            : Math.max(8, anchor.top - bounds.height - 4)) + 'px';
+    });
+    hex.addEventListener('keydown', event => {
+        if (event.key === 'Enter') event.preventDefault();
+    });
+    hex.addEventListener('input', () => {
+        hex.value = hex.value.replace(/[^A-F0-9]/gi, '').toUpperCase();
+        if (hex.value.length === 6 || !hex.value) updateSwatch();
+    });
+    for (const channel of channels) {
+        channel.addEventListener('input', () => {
+            hex.value = channels.map(input => Number(input.value).toString(16).padStart(2, '0')).join('').toUpperCase();
+            updateSwatch();
+        });
+    }
+    publicMode?.addEventListener('change', syncPublicColor);
+    hex.form?.addEventListener('reset', () => requestAnimationFrame(() => {
+        updateSwatch();
+        syncPublicColor();
+    }));
+    updateSwatch();
+    syncPublicColor();
 }
 let draggedItem = null;
 function selectItem(el) {
@@ -643,15 +761,19 @@ function audioTtsSelectLabel(voice, key) {
     const prefix = engine === 'google' ? 'Cloud: ' : 'Local: ';
     return prefix + audioTtsVoiceName(voice, key);
 }
+let activeAudioList = null;
 function audioBlockList() {
-    return document.getElementById('audioBlockList');
+    return activeAudioList || document.getElementById('audioBlockList');
 }
-function updateAudioBlockEmptyState() {
-    const empty = document.getElementById('audioBlockEmpty');
-    if (!empty) return;
-    empty.style.display = 'none';
+function selectAudioBlockList(button) {
+    activeAudioList = button?.closest('.tl-panel')?.querySelector('.audio-block-list') || null;
 }
-function openAudioFilePicker() {
+function updateAudioBlockEmptyState(list) {
+    const empty = list?.querySelector('.audio-block-empty');
+    if (empty) empty.hidden = !empty.textContent.trim() || !!list.querySelector('.audio-block-item');
+}
+function openAudioFilePicker(button) {
+    selectAudioBlockList(button);
     const modal = document.getElementById('audioFilePickerModal');
     const backdrop = document.getElementById('audioFilePickerBackdrop');
     if (modal) modal.classList.add('open');
@@ -707,10 +829,11 @@ function createAudioBlockElement(data) {
 function appendAudioBlockItem(item) {
     const list = audioBlockList();
     if (!list || !item) return;
-    const empty = document.getElementById('audioBlockEmpty');
-    if (empty && empty.parentNode === list) list.insertBefore(item, empty);
+    const empty = list.querySelector('.audio-block-empty');
+    item.querySelector('input[type="hidden"]').name = list.dataset.field || 'audio_files[]';
+    if (empty) list.insertBefore(item, empty);
     else list.appendChild(item);
-    updateAudioBlockEmptyState();
+    updateAudioBlockEmptyState(list);
 }
 function addAudioFileBlockFromPicker(button) {
     const name = String(button && button.getAttribute('data-name') || '').trim();
@@ -734,9 +857,11 @@ function addPluginAudioLanguagePicker(item) {
     item.querySelector('.audio-block-content').appendChild(picker);
 }
 function addPluginAudioBlock(button) {
+    selectAudioBlockList(button);
     appendAudioBlockItem(createAudioBlockElement({kind: 'plugin', title: button.dataset.label, value: button.dataset.clip}));
 }
-function addAudioSilenceBlock() {
+function addAudioSilenceBlock(button) {
+    selectAudioBlockList(button);
     const template = document.getElementById('audioSilenceTemplate');
     const item = template.content.firstElementChild.cloneNode(true);
     appendAudioBlockItem(item);
@@ -756,8 +881,9 @@ function updateAudioSilenceBlock(control) {
 function removeAudioBlock(button) {
     const item = button && button.closest('.audio-block-item');
     if (!item) return;
+    const list = item.parentElement;
     item.remove();
-    updateAudioBlockEmptyState();
+    updateAudioBlockEmptyState(list);
 }
 function audioBlockDragStart(event) {
     const item = event.target && event.target.closest('.audio-block-item');
@@ -789,10 +915,10 @@ function getAudioBlockAfterElement(container, y) {
 function dropAudioBlock(event) {
     event.preventDefault();
     if (!draggedAudioBlock) return;
-    const list = audioBlockList();
-    if (!list) return;
+    const list = event.currentTarget;
+    if (draggedAudioBlock.parentElement !== list) return;
     const afterElement = getAudioBlockAfterElement(list, event.clientY);
-    if (!afterElement) list.appendChild(draggedAudioBlock);
+    if (!afterElement) list.insertBefore(draggedAudioBlock, list.querySelector(".audio-block-empty"));
     else list.insertBefore(draggedAudioBlock, afterElement);
 }
 function audioTtsModalElements() {
@@ -861,7 +987,8 @@ function updateAudioTtsActionState() {
     if (elements.testButton) elements.testButton.disabled = disabled;
     if (elements.saveButton) elements.saveButton.disabled = disabled;
 }
-function openAudioTtsModal() {
+function openAudioTtsModal(button) {
+    selectAudioBlockList(button);
     activeAudioTtsItem = null;
     const elements = audioTtsModalElements();
     if (elements.title) elements.title.textContent = 'Add TTS';
@@ -887,6 +1014,7 @@ function closeAudioTtsModal() {
     if (elements.backdrop) elements.backdrop.classList.remove('open');
 }
 function editAudioTtsBlock(button) {
+    selectAudioBlockList(button);
     const item = button && button.closest('.audio-block-item');
     if (!item) return;
     activeAudioTtsItem = item;
@@ -951,9 +1079,12 @@ function saveAudioTtsBlock() {
         voiceLabel: built.payload.voice_label,
         voiceId: built.voiceId
     });
-    if (activeAudioTtsItem && activeAudioTtsItem.parentNode) activeAudioTtsItem.parentNode.replaceChild(item, activeAudioTtsItem);
-    else appendAudioBlockItem(item);
-    updateAudioBlockEmptyState();
+    if (activeAudioTtsItem?.parentNode) {
+        item.querySelector('input[type="hidden"]').name = activeAudioTtsItem.querySelector('input[type="hidden"]').name;
+        activeAudioTtsItem.replaceWith(item);
+    } else {
+        appendAudioBlockItem(item);
+    }
     closeAudioTtsModal();
 }
 async function testAudioTts() {
@@ -1003,7 +1134,9 @@ const variableWizardTitles = {
 };
 const publicMessageToggle = document.getElementById('usePublicMessage');
 publicMessageToggle?.addEventListener('change', () => {
-    document.getElementById('publicMessageFields').hidden = !publicMessageToggle.checked;
+    const fields = document.getElementById('publicMessageFields');
+    fields.hidden = !publicMessageToggle.checked;
+    fields.disabled = !publicMessageToggle.checked;
 });
 function openVariableGuide(fieldId) {
     activeVariableFieldId = fieldId || '';
@@ -1169,14 +1302,16 @@ async function testVariableApi() {
         statusLine.classList.add('open');
     }
 }
-function messageIconElements() {
+let publicIconPicker = false;
+function messageIconElements(isPublic = publicIconPicker) {
+    const prefix = isPublic ? "public_" : "";
     return {
-        input: document.getElementById('messageIconValue'),
-        preview: document.getElementById('messageIconPreview'),
-        name: document.getElementById('messageIconName'),
-        meta: document.getElementById('messageIconMeta'),
-        note: document.getElementById('messageIconTransparencyNote'),
-        clear: document.getElementById('messageIconClear'),
+        input: document.getElementById(prefix + 'messageIconValue'),
+        preview: document.getElementById(prefix + 'messageIconPreview'),
+        name: document.getElementById(prefix + 'messageIconName'),
+        meta: document.getElementById(prefix + 'messageIconMeta'),
+        note: document.getElementById(prefix + 'messageIconTransparencyNote'),
+        clear: document.getElementById(prefix + 'messageIconClear'),
         modal: document.getElementById('messageIconPickerModal'),
         backdrop: document.getElementById('messageIconPickerBackdrop')
     };
@@ -1201,8 +1336,8 @@ function setMessageIconSelectedCard(name) {
         }
     });
 }
-function updateMessageIconWarning(name, transparent, previewKind) {
-    const note = messageIconElements().note;
+function updateMessageIconWarning(name, transparent, previewKind, isPublic) {
+    const note = messageIconElements(isPublic).note;
     if (!note) return;
     const show = !!name && previewKind === 'image' && !transparent;
     note.classList.toggle('open', show);
@@ -1210,8 +1345,8 @@ function updateMessageIconWarning(name, transparent, previewKind) {
 function clearMessageIconPickerMessage() {
     return;
 }
-function setMessageIconSelection(name, url, transparent, previewKind, metaText) {
-    const elements = messageIconElements();
+function setMessageIconSelection(name, url, transparent, previewKind, metaText, isPublic = publicIconPicker) {
+    const elements = messageIconElements(isPublic);
     if (!elements.input || !elements.preview || !elements.name || !elements.meta) return;
     const hasValue = !!name;
     elements.input.value = hasValue ? name : '';
@@ -1219,15 +1354,17 @@ function setMessageIconSelection(name, url, transparent, previewKind, metaText) 
     elements.input.dataset.transparent = transparent ? '1' : '0';
     elements.input.dataset.previewKind = hasValue ? (previewKind || 'image') : 'empty';
     elements.input.dataset.meta = hasValue ? (metaText || '') : '';
-    elements.preview.innerHTML = hasValue ? messageIconPreviewHtml(previewKind || 'image', url || '', name) : '<i class="fa-solid fa-image"></i>';
-    elements.name.textContent = hasValue ? name : 'No icon selected';
+    elements.preview.innerHTML = hasValue ? messageIconPreviewHtml(previewKind || 'image', escapeHtml(url || ''), escapeHtml(name)) : '<i class="fa-solid fa-image"></i>';
+    elements.name.textContent = hasValue ? name : (isPublic ? 'Inherit from main' : 'No icon selected');
     elements.meta.textContent = hasValue ? (metaText || '') : '';
     if (elements.clear) elements.clear.disabled = !hasValue;
     setMessageIconSelectedCard(hasValue ? name : '');
-    updateMessageIconWarning(hasValue ? name : '', !!transparent, hasValue ? (previewKind || 'image') : 'empty');
+    updateMessageIconWarning(hasValue ? name : '', !!transparent, hasValue ? (previewKind || 'image') : 'empty', isPublic);
 }
-function openMessageIconPicker() {
+function openMessageIconPicker(isPublic = false) {
+    publicIconPicker = isPublic;
     const elements = messageIconElements();
+    setMessageIconSelectedCard(elements.input?.value);
     if (!elements.modal || !elements.backdrop) return;
     clearMessageIconPickerMessage();
     elements.modal.classList.add('open');
@@ -1239,8 +1376,8 @@ function closeMessageIconPicker() {
     elements.modal.classList.remove('open');
     elements.backdrop.classList.remove('open');
 }
-function clearMessageIconSelection() {
-    setMessageIconSelection('', '', false, 'empty', '');
+function clearMessageIconSelection(isPublic = false) {
+    setMessageIconSelection('', '', false, 'empty', '', isPublic);
 }
 function chooseMessageIconAsset(button) {
     if (!button) return;
@@ -1255,15 +1392,18 @@ function chooseMessageIconAsset(button) {
     );
     closeMessageIconPicker();
 }
-function toggleMessageImagePicker(open) {
+let publicImagePicker = false;
+function toggleMessageImagePicker(open, isPublic = false) {
+    if (open) publicImagePicker = isPublic;
     for (const id of ['messageImagePickerModal', 'messageImagePickerBackdrop']) {
         document.getElementById(id)?.classList.toggle('open', open);
     }
 }
-function setMessageImageSelection(name, url) {
-    document.getElementById('messageImageValue').value = name;
-    document.getElementById('messageImageName').textContent = name || 'No image selected';
-    const preview = document.getElementById('messageImagePreview');
+function setMessageImageSelection(name, url, isPublic = publicImagePicker) {
+    const prefix = isPublic ? 'public_' : '';
+    document.getElementById(prefix + 'messageImageValue').value = name;
+    document.getElementById(prefix + 'messageImageName').textContent = name || (isPublic ? 'Inherit from main' : 'No image selected');
+    const preview = document.getElementById(prefix + 'messageImagePreview');
     const element = document.createElement(url ? 'img' : 'i');
     if (url) {
         element.src = url;
@@ -1290,12 +1430,11 @@ document.addEventListener('keydown', function(event) {
 document.addEventListener('DOMContentLoaded', function() {
     document.querySelectorAll('.audio-block-item[data-kind="plugin"]').forEach(addPluginAudioLanguagePicker);
     syncMessageExpiration();
-    const fontPicker = document.getElementById('font');
-    if (fontPicker) {
+    for (const fontPicker of document.querySelectorAll('#font, #public_font')) {
         const updateFontPreview = () => {
             const family = fontPicker.selectedOptions[0]?.style.fontFamily || '';
             fontPicker.style.fontFamily = family;
-            fontPicker.form?.style.setProperty('--message-preview-font', family);
+            (fontPicker.id === 'public_font' ? document.getElementById('publicMessageFields') : fontPicker.form)?.style.setProperty('--message-preview-font', family);
         };
         fontPicker.addEventListener('change', updateFontPreview);
         fontPicker.form?.addEventListener('reset', () => requestAnimationFrame(updateFontPreview));
@@ -1339,20 +1478,24 @@ def message_multiline_text(value):
     return str(value or "").replace("\r\n", "\n").replace("\r", "\n")
 
 
-def message_font_field_html(selected=""):
+def message_font_field_html(selected="", *, public=False):
     from srv.web.font_support import message_font_picker
 
     options, faces = message_font_picker(selected)
+    field = "public_font" if public else "font"
+    label = "Public Font" if public else "Font"
+    if public:
+        options = options.replace("System default", "Inherit from main", 1)
     return f'''            <div class="form-group">
                 <style>
                     {faces}
                     @supports (appearance: base-select) {{
-                        #font, #font::picker(select) {{ appearance: base-select; }}
-                        #font::picker(select) {{ max-height: min(60vh, 32rem); overflow: auto; font-family: var(--ops-ui-font, system-ui); }}
+                        #{field}, #{field}::picker(select) {{ appearance: base-select; }}
+                        #{field}::picker(select) {{ max-height: min(60vh, 32rem); overflow: auto; font-family: var(--ops-ui-font, system-ui); }}
                     }}
                 </style>
-                <label class="main-label" for="font">Font</label>
-                <select name="font" id="font" class="form-control">{options}</select>
+                <label class="main-label" for="{field}">{label}</label>
+                <select name="{field}" id="{field}" class="form-control">{options}</select>
             </div>
 '''
 
@@ -1381,37 +1524,107 @@ def public_message_form_fields(form):
         return None
     return {
         "shortmessage": form.get("public_shortmessage", ""),
+        "audio": ":".join(value.strip() for value in form.getlist("public_audio_files[]") if value.strip()),
+        "icon": form.get("public_icon", ""),
+        "image": form.get("public_image", ""),
+        "font": normalize_message_font(form.get("public_font", "")),
+        "color": form.get("public_color", "") if form.get("public_color_mode") == "custom" else "",
         "longmessage": message_multiline_text(form.get("public_longmessage", "")),
     }
 
 
-def public_message_from_form(form):
+def public_message_from_form(form, saved=None):
     fields = public_message_form_fields(form)
-    return json.dumps(fields) if fields is not None else None
+    if fields is None:
+        return None
+    current = public_message_values(saved) or {}
+    entries = split_audio_entries(fields["audio"])
+    if entries:
+        allowed = {item["name"] for item in _audio_picker_options() if item["supported"]}
+        allowed.update(split_audio_entries(current.get("audio")))
+        if any(entry not in allowed and not decode_tts_token(entry)
+               and silence_duration(entry) is None for entry in entries):
+            raise RuntimeError("Select public audio from Assets.")
+    fields["audio"] = join_audio_entries(entries)
+    fields["icon"] = resolve_message_icon_value(fields["icon"], current.get("icon"))
+    fields["image"] = resolve_message_image_value(fields["image"], current.get("image"))
+    color = fields["color"].lstrip("#")
+    fields["color"] = color.upper() if re.fullmatch(r"[A-Fa-f0-9]{6}", color) else ""
+    return json.dumps(fields)
 
 
-def public_message_fields_html(saved=None, *, form=None):
+def message_color_picker_html(value="", *, public=False, disabled=False):
+    color = str(value or "").strip().lstrip("#").upper()
+    color = color if re.fullmatch(r"[A-F0-9]{6}", color) else ""
+    swatch = color or "000000"
+    field = "public_color" if public else "color"
+    field_id = "publicColorHex" if public else "colorHex"
+    swatch_id = "publicColor" if public else "colorPicker"
+    label = "Public color" if public else "Color"
+    hex_input = f"""<input type="text" class="form-control" id="{field_id}" name="{field}" value="{swatch if public else color}"
+           aria-label="{label} hex value" placeholder="000000" style="width:150px"
+           autocomplete="off" spellcheck="false" maxlength="6"{' pattern="[A-Fa-f0-9]{6}" required' if public else ''}{' disabled' if disabled else ''}>"""
+    controls = "".join(
+        f'<label>{channel}<input type="range" min="0" max="255" value="{int(swatch[index:index + 2], 16)}"></label>'
+        for channel, index in (("Red", 0), ("Green", 2), ("Blue", 4))
+    )
+    return f"""<div class="color-picker-container" data-message-color>
+    <button type="button" id="{swatch_id}" class="color-picker-input" popovertarget="{swatch_id}Popover"
+            aria-label="Choose {label.lower()}" style="background-color:#{swatch}"></button>
+    {'' if public else hex_input}
+    <div class="message-color-popover" id="{swatch_id}Popover" popover>
+        {hex_input if public else ''}
+        <div class="message-color-channels">{controls}</div>
+    </div>
+</div>"""
+
+
+def public_message_fields_html(saved=None, *, form=None, shared_audio=True):
     fields = public_message_values(saved) if form is None else public_message_form_fields(form)
     checked = " checked" if fields is not None else ""
     hidden = "" if fields is not None else " hidden"
     values = fields or {}
     short_field = (
-        '<input type="text" id="public_shortmessage" name="public_shortmessage" class="form-control" '
+        '<input type="text" id="public_shortmessage" name="public_shortmessage" class="form-control" placeholder="Inherit from main" '
         f'value="{h(values.get("shortmessage", ""))}">'
     )
-    short_html = message_variable_field_html("public_shortmessage", "Public Short Message", short_field, without_divider=True)
+    short_html = message_variable_field_html("public_shortmessage", "Public Short Message", short_field)
     long_html = message_variable_field_html(
-        "public_longmessage", "Public Long Message", long_message_editor_html(values.get("longmessage"), field_id="public_longmessage"),
+        "public_longmessage", "Public Long Message", long_message_editor_html(values.get("longmessage"), field_id="public_longmessage", placeholder="Inherit from main"),
     )
-    return f"""<section class="form-group">
+    entries = split_audio_entries(values.get("audio"))
+    audio = audio_transfer_html([], entries, public=True, shared=shared_audio)
+    icon = message_icon_field_html(values.get("icon"), public=True)
+    image = message_image_field_html(values.get("image"), public=True)
+    font = message_font_field_html(values.get("font"), public=True)
+    color = str(values.get("color") or "").lstrip("#")
+    custom = bool(re.fullmatch(r"[A-Fa-f0-9]{6}", color))
+    return f"""<section class="message-public-section">
 <label class="md-checkbox-container">
     <input type="checkbox" name="use_public_message" id="usePublicMessage" value="1"
            aria-controls="publicMessageFields" aria-describedby="publicMessageDescription"{checked}>
     <span class="md-checkmark" aria-hidden="true"></span>
     <span>Use a separate message for public endpoints</span>
 </label>
-<p class="help-text" id="publicMessageDescription">Use a separate message for web widgets. For example, the main message may say to take action, while the public messages simply states the current incident.</p>
-<div class="public-message-fields" id="publicMessageFields"{hidden}>{short_html}{long_html}</div>
+<p class="help-text" id="publicMessageDescription">Set overrides for web widgets and outbound calls configured for the public audience.</p>
+<fieldset class="public-message-fields" id="publicMessageFields"{hidden}{' disabled' if hidden else ''}>
+<div class="form-group"><label class="main-label">Public Audio</label>{audio}</div>
+{short_html}{long_html}{icon}{image}{font}
+<div class="form-group public-color-group">
+    <div class="main-label" id="publicColorLabel">Public Color</div>
+    <div class="md-radio-group" role="radiogroup" aria-labelledby="publicColorLabel">
+        <label class="md-radio-option">
+            <input type="radio" name="public_color_mode" value="inherit"{'' if custom else ' checked'}>
+            <span>Inherit from main</span>
+        </label>
+        <label class="md-radio-option">
+            <input type="radio" id="publicColorCustom" name="public_color_mode" value="custom"{' checked' if custom else ''}>
+            <span>Custom color</span>
+        </label>
+    </div>
+    {message_color_picker_html(color or "000000", public=True, disabled=not custom)}
+</div>
+</fieldset>
 </section>"""
 
 
@@ -1892,7 +2105,11 @@ def _message_icon_preview_html(meta, *, picker=False):
     return '<i class="fa-solid fa-image"></i>'
 
 
-def message_icon_field_html(current_value=""):
+def message_icon_field_html(current_value="", *, public=False):
+    prefix = "public_" if public else ""
+    label = "Public Icon" if public else "Icon"
+    empty = "Inherit from main" if public else "No icon selected"
+    public_arg = "true" if public else "false"
     selected_name, selected_meta, options = _message_icon_summary(current_value)
     note_open = bool(selected_meta and selected_name and selected_meta.get("preview_kind") == "image" and not selected_meta.get("transparent"))
     preview_kind = selected_meta.get("preview_kind") if selected_meta else "empty"
@@ -1920,24 +2137,7 @@ def message_icon_field_html(current_value=""):
         if asset_cards
         else '<div class="message-icon-picker-empty">No assets are stored on the server yet.</div>'
     )
-    return f"""            <div class="form-group">
-                <label class="main-label" for="messageIconValue">Icon</label>
-                <p class="help-text">Max: 1080x1080px</p>
-                <input type="hidden" name="icon" id="messageIconValue" value="{h(selected_name or '')}" data-url="{h(preview_url or '')}" data-transparent="{'1' if selected_meta and selected_meta.get('transparent') else '0'}" data-preview-kind="{h(preview_kind)}" data-meta="{h(meta_text)}">
-                <div class="message-icon-selection">
-                    <div class="message-icon-summary">
-                        <div id="messageIconPreview" class="message-icon-preview">{_message_icon_preview_html(selected_meta)}</div>
-                        <div class="message-icon-text">
-                            <div id="messageIconName" class="message-icon-name">{h(selected_meta.get("name") if selected_meta else "No icon selected")}</div>
-                            <div id="messageIconMeta" class="message-icon-meta">{h(meta_text)}</div>
-                        </div>
-                    </div>
-                    <div class="message-icon-actions">
-                        <button type="button" class="btn-primary" onclick="openMessageIconPicker()">Select Icon</button>
-                        <button type="button" class="message-icon-clear" id="messageIconClear" onclick="clearMessageIconSelection()"{" disabled" if not selected_name else ""}>Clear</button>
-                    </div>
-                </div>
-                <div id="messageIconTransparencyNote" class="message-icon-note{' open' if note_open else ''}">This icon is not tranpsernt. It's recommended to sue transpernt icons.</div>
+    picker = f"""
                 <div id="messageIconPickerBackdrop" class="message-icon-picker-backdrop" onclick="closeMessageIconPicker()"></div>
                 <div id="messageIconPickerModal" class="message-icon-picker-modal" role="dialog" aria-modal="true" aria-labelledby="messageIconPickerTitle">
                     <div class="message-icon-picker-header">
@@ -1950,6 +2150,26 @@ def message_icon_field_html(current_value=""):
                         </div>
                     </div>
                 </div>
+"""
+    return f"""            <div class="form-group">
+                <label class="main-label" for="{prefix}messageIconValue">{label}</label>
+                <p class="help-text">Max: 1080x1080px</p>
+                <input type="hidden" name="{prefix}icon" id="{prefix}messageIconValue" value="{h(selected_name or '')}" data-url="{h(preview_url or '')}" data-transparent="{'1' if selected_meta and selected_meta.get('transparent') else '0'}" data-preview-kind="{h(preview_kind)}" data-meta="{h(meta_text)}">
+                <div class="message-icon-selection">
+                    <div class="message-icon-summary">
+                        <div id="{prefix}messageIconPreview" class="message-icon-preview">{_message_icon_preview_html(selected_meta)}</div>
+                        <div class="message-icon-text">
+                            <div id="{prefix}messageIconName" class="message-icon-name">{h(selected_meta.get("name") if selected_meta else empty)}</div>
+                            <div id="{prefix}messageIconMeta" class="message-icon-meta">{h(meta_text)}</div>
+                        </div>
+                    </div>
+                    <div class="message-icon-actions">
+                        <button type="button" class="btn-primary" onclick="openMessageIconPicker({public_arg})">Select Icon</button>
+                        <button type="button" class="message-icon-clear" id="{prefix}messageIconClear" onclick="clearMessageIconSelection({public_arg})"{" disabled" if not selected_name else ""}>Clear</button>
+                    </div>
+                </div>
+                <div id="{prefix}messageIconTransparencyNote" class="message-icon-note{' open' if note_open else ''}">This icon is not tranpsernt. It's recommended to sue transpernt icons.</div>
+{picker if not public else ""}
             </div>
 """
 
@@ -2006,7 +2226,11 @@ def _audio_picker_options():
     return options
 
 
-def message_image_field_html(current_value=""):
+def message_image_field_html(current_value="", *, public=False):
+    prefix = "public_" if public else ""
+    label = "Public Image" if public else "Image"
+    empty = "Inherit from main" if public else "No image selected"
+    public_arg = "true" if public else "false"
     items = []
     selected_name = str(current_value or "").strip()
     preview = None
@@ -2018,21 +2242,7 @@ def message_image_field_html(current_value=""):
             preview = item
         items.append(_audio_file_picker_item_html(item, "chooseMessageImageAsset"))
     cards = "".join(items) or '<p class="message-icon-picker-empty">No image assets are available.</p>'
-    return f"""
-            <div class="form-group">
-                <label class="main-label">Image</label>
-                <p class="help-text">Select an image up to 1920 × 1080 pixels.</p>
-                <input type="hidden" name="image" id="messageImageValue" value="{h(selected_name)}">
-                <div class="message-icon-selection">
-                    <div class="message-icon-summary">
-                        <div id="messageImagePreview" class="message-icon-preview">{_message_icon_preview_html(preview)}</div>
-                        <div class="message-icon-name" id="messageImageName">{h(selected_name or "No image selected")}</div>
-                    </div>
-                    <div class="message-icon-actions">
-                        <button type="button" class="btn-primary" onclick="toggleMessageImagePicker(true)">Select Image</button>
-                        <button type="button" class="message-icon-clear" onclick="setMessageImageSelection('', '')">Clear</button>
-                    </div>
-                </div>
+    picker = f"""
                 <div id="messageImagePickerBackdrop" class="message-icon-picker-backdrop" onclick="toggleMessageImagePicker(false)"></div>
                 <div id="messageImagePickerModal" class="message-icon-picker-modal" role="dialog" aria-modal="true" aria-labelledby="messageImagePickerTitle">
                     <div class="message-icon-picker-header">
@@ -2041,6 +2251,23 @@ def message_image_field_html(current_value=""):
                     </div>
                     <div class="message-icon-picker-body"><div class="message-icon-picker-grid">{cards}</div></div>
                 </div>
+"""
+    return f"""
+            <div class="form-group">
+                <label class="main-label">{label}</label>
+                <p class="help-text">Select an image up to 1920 × 1080 pixels.</p>
+                <input type="hidden" name="{prefix}image" id="{prefix}messageImageValue" value="{h(selected_name)}">
+                <div class="message-icon-selection">
+                    <div class="message-icon-summary">
+                        <div id="{prefix}messageImagePreview" class="message-icon-preview">{_message_icon_preview_html(preview)}</div>
+                        <div class="message-icon-name" id="{prefix}messageImageName">{h(selected_name or empty)}</div>
+                    </div>
+                    <div class="message-icon-actions">
+                        <button type="button" class="btn-primary" onclick="toggleMessageImagePicker(true, {public_arg})">Select Image</button>
+                        <button type="button" class="message-icon-clear" onclick="setMessageImageSelection('', '', {public_arg})">Clear</button>
+                    </div>
+                </div>
+{picker if not public else ""}
             </div>"""
 
 
@@ -2116,21 +2343,24 @@ def _audio_block_item_html(value, tts_voices, plugin_clips=None):
                     </div>"""
 
 
-def audio_transfer_html(available_files, selected_files=None, *, offline_only=False, plugin_clips=None, addon=""):
+def audio_transfer_html(available_files, selected_files=None, *, offline_only=False, plugin_clips=None, addon="", public=False, shared=False):
     selected_files = selected_files or []
     tts_voices = available_tts_voices()
     if offline_only:
         tts_voices = [voice for voice in tts_voices if voice.get("engine") != "google"]
     selected_items = "\n".join(_audio_block_item_html(value, tts_voices, plugin_clips) for value in selected_files)
-    picker_options = _audio_picker_options()
+    field = "public_audio_files[]" if public else "audio_files[]"
+    if public:
+        selected_items = selected_items.replace('name="audio_files[]"', f'name="{field}"')
+    picker_options = _audio_picker_options() if not shared else []
     if offline_only:
         allowed = set(available_files)
         picker_options = [item for item in picker_options if item["name"] in allowed]
     tts_help = "Install a local TTS voice to add speech" if offline_only and not tts_voices else "Add TTS"
     extra_controls = (
-        f'<button type="button" class="audio-block-header-button" onclick="openAudioTtsModal()"'
+        f'<button type="button" class="audio-block-header-button" onclick="openAudioTtsModal(this)"'
         f'{"" if tts_voices else " disabled"} title="{tts_help}" aria-label="Add TTS"><i class="fa-solid fa-head-side-cough"></i></button>'
-        '<button type="button" class="audio-block-header-button" onclick="addAudioSilenceBlock()" title="Add Silence" aria-label="Add Silence">'
+        '<button type="button" class="audio-block-header-button" onclick="addAudioSilenceBlock(this)" title="Add Silence" aria-label="Add Silence">'
         '<i class="fa-solid fa-volume-xmark" aria-hidden="true"></i></button>'
     )
     file_items = "\n".join(_audio_file_picker_item_html(item) for item in picker_options)
@@ -2139,20 +2369,7 @@ def audio_transfer_html(available_files, selected_files=None, *, offline_only=Fa
         if file_items
         else '<div class="message-icon-picker-empty">No assets are stored on the server yet.</div>'
     )
-    return f"""
-                <div class="tl-panel">
-                    <div class="tl-header audio-block-header">
-                        <span class="audio-block-header-actions">
-                            <button type="button" class="audio-block-header-button" onclick="openAudioFilePicker()" title="Add Audio File" aria-label="Add Audio File"><i class="fa-solid fa-file-audio"></i></button>
-                            {extra_controls}
-                            {addon}
-                        </span>
-                    </div>
-                    <div id="audioBlockList" class="tl-list audio-block-list" ondragover="allowAudioBlockDrop(event)" ondrop="dropAudioBlock(event)">
-{selected_items}
-                        <div id="audioBlockEmpty" class="audio-block-empty"></div>
-                    </div>
-                </div>
+    dialogs = f"""
                 <template id="audioSilenceTemplate">{_silence_block_html("silence/1000/seconds", 1000, "seconds")}</template>
                 <script type="application/json" id="audioTtsVoiceMap">{_audio_tts_voice_map_json(tts_voices)}</script>
                 <div id="audioFilePickerBackdrop" class="message-icon-picker-backdrop" onclick="closeAudioFilePicker()"></div>
@@ -2191,6 +2408,21 @@ def audio_transfer_html(available_files, selected_files=None, *, offline_only=Fa
                         <button type="button" class="btn-primary" id="audioTtsSaveButton" onclick="saveAudioTtsBlock()" disabled>Add TTS</button>
                     </div>
                 </div>"""
+    return f"""
+                <div class="tl-panel">
+                    <div class="tl-header audio-block-header">
+                        <span class="audio-block-header-actions">
+                            <button type="button" class="audio-block-header-button" onclick="openAudioFilePicker(this)" title="Add Audio File" aria-label="Add Audio File"><i class="fa-solid fa-file-audio"></i></button>
+                            {extra_controls}
+                            {addon}
+                        </span>
+                    </div>
+                    <div id="{'publicAudioBlockList' if public else 'audioBlockList'}" data-field="{field}" class="tl-list audio-block-list" ondragover="allowAudioBlockDrop(event)" ondrop="dropAudioBlock(event)">
+{selected_items}
+                        <div class="audio-block-empty"{' hidden' if selected_files or not public else ''}>{'Inherit from main' if public else ''}</div>
+                    </div>
+                </div>
+{dialogs if not shared else ""}"""
 
 
 VENDOR_FIELD_PREFIX = "vendor_specific__"

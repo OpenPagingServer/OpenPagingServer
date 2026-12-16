@@ -746,6 +746,11 @@ class OutboundSipCall:
         self.failed = False
         self.failure_reason = ""
         self.answered_event = threading.Event()
+        self.replay_requested = threading.Event()
+        self.replay_deadline = 0
+        self.replay_rtp_event = None
+        self.replay_info_cseq = -1
+        self.telephone_event_payload = None
         self.finished_event = threading.Event()
         self.disconnected_event = threading.Event()
         self.lock = threading.Lock()
@@ -754,8 +759,11 @@ class OutboundSipCall:
         self.acked_invite_cseqs = set()
         self.pracked_rseqs = set()
         self.invite_route = {}
+        self.invite_state = None
         self.invite_route_headers = []
+        self.invite_to_h = ""
         self.invite_provisional = False
+        self.invite_cancel_sent = False
         self.hangup_reason = ""
         self.next_local_cseq = 2
         self.rtp_sequence = random.randrange(0, 65536)
@@ -767,6 +775,15 @@ class OutboundSipCall:
         self.negotiated_payload_type = 0
         self.rtp_encoder = None
         self.rtp_encoder_codec = ""
+
+    def note_replay_digit(self):
+        if time.monotonic() < self.replay_deadline:
+            self.replay_requested.set()
+
+    def set_telephone_event_payload(self, sdp):
+        audio = re.search(r"(?im)^m=audio [^\r\n]+[\s\S]*?(?=^m=|\Z)", sdp)
+        match = re.search(r"(?im)^a=rtpmap:(\d+) telephone-event/8000\s*$", audio[0]) if audio else None
+        self.telephone_event_payload = int(match[1]) if match else None
 
     def wait_answer(self, timeout=None):
         return self.answered_event.wait(timeout)
@@ -3380,7 +3397,8 @@ class SipServer:
         contact = f"<sip:{contact_user}@{local_ip}:{call.local_sip_port};{self.sip_contact_transport_param(route_transport)}>"
         call.request_uri = target_uri
         call.from_h = from_h + f";tag={call.local_tag}"
-        call.to_h = to_h
+        call.to_h = call.invite_to_h = to_h
+        call.invite_provisional = False
         call.invite_branch = uuid.uuid4().hex[:10]
         call.invite_route_headers = self.initial_route_headers(route)
         direct_offer = getattr(call, "direct_offer", None)
@@ -3516,6 +3534,7 @@ class SipServer:
                 call.remote_media_port = remote_media_port
                 call.negotiated_codec = negotiated_codec
                 call.negotiated_payload_type = negotiated_payload_type
+                call.set_telephone_event_payload(body)
                 call.rtp_latching_enabled = True
                 sip_debug(
                     f"outbound rtp target call={getattr(call, 'call_id', '')} "
@@ -3776,20 +3795,12 @@ class SipServer:
             return
         status_code = safe_int((response or {}).get("status_code"), 0)
         use_dialog_route = 200 <= status_code < 300
-        route = {"host": call.remote_sip_ip, "port": call.remote_sip_port or 5060, "transport": call.transport or "udp"}
-        state = None
-        trunk = self.fetch_trunk_row(call.trunk_id)
-        if trunk:
-            selected_route, state = self.choose_outbound_route(trunk)
-            if use_dialog_route:
-                route = self.outbound_dialog_route(call, fallback_route=selected_route or route)
-            else:
-                route = self.outbound_invite_route(call, fallback_route=selected_route or route)
-        ack = self.build_outbound_ack(call, route, dialog=use_dialog_route)
-        if self.outbound_state_matches_route(state, route):
-            self.send_trunk_payload(state, route, ack)
+        if use_dialog_route:
+            route = self.outbound_dialog_route(call, fallback_route=call.invite_route)
         else:
-            self.send_trunk_payload({"id": call.trunk_id, "conn": None, "send_lock": threading.Lock()}, route, ack)
+            route = self.outbound_invite_route(call)
+        ack = self.build_outbound_ack(call, route, dialog=use_dialog_route)
+        self.send_outbound_dialog_payload(call, route, ack)
         call.acked_invite_cseqs.add(invite_cseq)
 
     def build_outbound_ack(self, call, route, dialog=True):
@@ -3823,7 +3834,7 @@ class SipServer:
             f"CANCEL {call.request_uri} SIP/2.0",
             f"Via: SIP/2.0/{transport.upper()} {local_ip}:{call.local_sip_port};branch=z9hG4bK{call.invite_branch}{self.sip_via_params(transport)}",
             f"From: {call.from_h}",
-            f"To: {call.to_h}",
+            f"To: {call.invite_to_h}",
             f"Call-ID: {call.call_id}",
             f"CSeq: {call.cseq} CANCEL",
             "Max-Forwards: 70",
@@ -3898,11 +3909,21 @@ class SipServer:
         return mapping.get(status_code, f"Call failed ({status_code})" if status_code else "Call failed")
 
     def wait_for_outbound_invite_final_response(self, txn, call, state, timeout):
-        deadline = time.time() + max(0.1, float(timeout))
+        deadline = time.monotonic() + max(0.1, float(timeout))
         responses = []
+        cancelling = False
         cancel_event = getattr(call, "cancel_event", None)
-        while time.time() < deadline and not self.stop_event.is_set() and not (cancel_event and cancel_event.is_set()):
-            remaining = max(0.05, deadline - time.time())
+        while time.monotonic() < deadline and not self.stop_event.is_set():
+            if cancel_event and cancel_event.is_set():
+                if call.transparent:
+                    break
+                if call.invite_provisional and not call.invite_cancel_sent:
+                    self.cancel_outbound_invite(call)
+                    deadline = time.monotonic() + 5
+                elif not cancelling:
+                    deadline = min(deadline, time.monotonic() + 5)
+                cancelling = True
+            remaining = max(0.05, deadline - time.monotonic())
             try:
                 response = txn.get(timeout=min(remaining, 0.1) if cancel_event else remaining)
             except queue.Empty:
@@ -3973,7 +3994,7 @@ class SipServer:
                 return dict(routes[0]), state
         return None, state
 
-    def place_outbound_call(self, trunk_id, number, caller_id_number="", caller_id_name="", alert_info_value="", custom_headers=None, answer_timeout=45, trunk_fallback=None, direct_offer=None, cancel_event=None, max_forwards=70, codec_preferences=None, on_progress=None, caller_identity=None):
+    def place_outbound_call(self, trunk_id, number, caller_id_number="", caller_id_name="", alert_info_value="", custom_headers=None, answer_timeout=45, trunk_fallback=None, direct_offer=None, cancel_event=None, max_forwards=70, codec_preferences=None, on_progress=None, caller_identity=None, transparent_call=False):
         trunk = self.fetch_trunk_row(trunk_id)
         if not trunk and isinstance(trunk_fallback, dict):
             trunk = dict(trunk_fallback)
@@ -4010,12 +4031,15 @@ class SipServer:
         call.peer_agent = self.cisco_cucm_agent(peer_agent) or self.cisco_cucm_agent(trunk.get("status"))
         call.cucm_narrowband = self.platform_specific_optimizations_enabled() and (bool(state.get("cucm_narrowband")) if state is not None else bool(call.peer_agent))
         call.invite_route = dict(route)
+        call.invite_state = state if state is not None else {
+            "id": call.trunk_id, "conn": None, "send_lock": threading.Lock(), "active_route": call.invite_route,
+        }
         call.cancel_event = cancel_event
         call.max_forwards = max_forwards
         call.codec_preferences = codec_preferences
         call.on_progress = on_progress
         call.caller_identity = caller_identity
-        call.transparent = cancel_event is not None
+        call.transparent = transparent_call
         if (
             direct_offer
             and not self.sip_nat_should_advertise(route.get("host"), local_media_ip, nat_mode=nat_mode)
@@ -4050,6 +4074,8 @@ class SipServer:
         try:
             challenge_header = None
             for attempt in range(2):
+                if cancel_event and cancel_event.is_set():
+                    return self.fail_outbound_call(call, "Cancelled")
                 auth_header = None
                 if challenge_header:
                     proxy = challenge_header[0] == 407
@@ -4065,10 +4091,7 @@ class SipServer:
                 cseq = f"{call.cseq} INVITE"
                 txn = self.start_client_transaction(call.call_id, cseq)
                 try:
-                    if state is not None:
-                        self.send_trunk_payload(state, route, request)
-                    else:
-                        self.send_trunk_payload({"id": trunk.get("id"), "conn": None, "send_lock": threading.Lock()}, route, request)
+                    self.send_trunk_payload(call.invite_state, route, request)
                     response, _responses = self.wait_for_outbound_invite_final_response(
                         txn,
                         call,
@@ -4078,12 +4101,10 @@ class SipServer:
                 finally:
                     self.finish_client_transaction(call.call_id, cseq)
                 if response is None:
-                    if timeout_value != 0 and call.invite_provisional:
-                        cancel = self.build_outbound_cancel(call, route)
-                        if state is not None:
-                            self.send_trunk_payload(state, route, cancel)
-                        else:
-                            self.send_trunk_payload({"id": trunk.get("id"), "conn": None, "send_lock": threading.Lock()}, route, cancel)
+                    if (timeout_value != 0 or (cancel_event and cancel_event.is_set())) and call.invite_provisional:
+                        self.cancel_outbound_invite(call)
+                    if cancel_event and cancel_event.is_set():
+                        return self.fail_outbound_call(call, "Cancelled")
                     sip_debug(
                         f"outbound invite timeout call={call.call_id} trunk={trunk.get('id')} "
                         f"number={number} route={route.get('host')}:{route.get('port')} provisional={call.invite_provisional}"
@@ -4098,6 +4119,14 @@ class SipServer:
                 )
                 if status_code >= 200:
                     self.send_outbound_ack(call, response=response)
+                if cancel_event and cancel_event.is_set():
+                    if 200 <= status_code < 300:
+                        call.mark_answered()
+                        self.finish_outbound_call(call.call_id)
+                        call.answered = False
+                        call.mark_failed("Cancelled")
+                        return call
+                    return self.fail_outbound_call(call, "Cancelled")
                 if status_code in {401, 407} and attempt == 0:
                     header_name = "Proxy-Authenticate" if status_code == 407 else "WWW-Authenticate"
                     challenge_value = response.get("headers", {}).get(header_name.lower()) or ""
@@ -4109,13 +4138,11 @@ class SipServer:
                 if status_code != 200:
                     return self.fail_outbound_call(call, self.response_reason_text(status_code))
                 if not call.remote_media_port:
-                    if cancel_event is not None:
-                        call.mark_answered()
-                        self.finish_outbound_call(call.call_id)
-                        call.answered = False
-                        call.mark_failed("Remote endpoint did not offer audio")
-                        return call
-                    return self.fail_outbound_call(call, "Remote endpoint did not offer audio")
+                    call.mark_answered()
+                    self.finish_outbound_call(call.call_id)
+                    call.answered = False
+                    call.mark_failed("Remote endpoint did not offer audio")
+                    return call
                 if not getattr(call, "direct_offer", None) and not call.media_path_primed:
                     self.prime_outbound_media_path(call)
                     call.media_path_primed = True
@@ -4131,6 +4158,18 @@ class SipServer:
             print_developer_log(f"Outbound SIP call failed on trunk {trunk_id}: {exc}")
             return self.fail_outbound_call(call, "Call failed")
 
+    def send_outbound_dialog_payload(self, call, route, payload):
+        state = call.invite_state
+        if not self.outbound_state_matches_route(state, route):
+            state = {"id": call.trunk_id, "conn": None, "send_lock": threading.Lock()}
+        self.send_trunk_payload(state, route, payload)
+
+    def cancel_outbound_invite(self, call):
+        if not call.invite_cancel_sent:
+            route = self.outbound_invite_route(call)
+            self.send_trunk_payload(call.invite_state, route, self.build_outbound_cancel(call, route))
+            call.invite_cancel_sent = True
+
     def finish_outbound_call(self, call_id):
         with self.outbound_lock:
             call = self.outbound_calls.pop(str(call_id), None)
@@ -4138,31 +4177,19 @@ class SipServer:
             return
         call.released = True
         call.mark_disconnected()
-        route = {"host": call.remote_sip_ip, "port": call.remote_sip_port or 5060, "transport": call.transport or "udp"}
         try:
-            trunk = self.fetch_trunk_row(call.trunk_id)
-            if trunk:
-                selected_route, state = self.choose_outbound_route(trunk)
-                if call.answered:
-                    route = self.outbound_dialog_route(call, fallback_route=selected_route or route)
-                    bye = self.build_outbound_bye(call, route)
-                    if self.outbound_state_matches_route(state, route):
-                        self.send_trunk_payload(state, route, bye)
-                    else:
-                        self.send_trunk_payload({"id": trunk.get("id"), "conn": None, "send_lock": threading.Lock()}, route, bye)
-                elif call.invite_provisional:
-                    route = self.outbound_invite_route(call, fallback_route=selected_route or route)
-                    cancel = self.build_outbound_cancel(call, route)
-                    if self.outbound_state_matches_route(state, route):
-                        self.send_trunk_payload(state, route, cancel)
-                    else:
-                        self.send_trunk_payload({"id": trunk.get("id"), "conn": None, "send_lock": threading.Lock()}, route, cancel)
-        except Exception:
-            pass
-        try:
-            call.rtp_socket.close()
-        except Exception:
-            pass
+            if call.answered:
+                route = self.outbound_dialog_route(call, fallback_route=call.invite_route)
+                self.send_outbound_dialog_payload(call, route, self.build_outbound_bye(call, route))
+            elif call.invite_provisional:
+                self.cancel_outbound_invite(call)
+        except Exception as exc:
+            sip_debug(f"outbound hangup failed call={call.call_id}: {exc}")
+        finally:
+            try:
+                call.rtp_socket.close()
+            except OSError:
+                pass
 
     def fail_outbound_call(self, call, reason):
         with self.outbound_lock:
@@ -5635,7 +5662,7 @@ class SipServer:
                     return self.place_outbound_call(
                         rule["outbound_trunk"], destination, caller_identity=caller_identity,
                         direct_offer=media_offer, cancel_event=cancel, max_forwards=max_forwards - 1,
-                        codec_preferences=outbound_preferences, on_progress=on_progress,
+                        codec_preferences=outbound_preferences, on_progress=on_progress, transparent_call=True,
                     )
 
                 outbound = dial(direct_offer)
@@ -5936,6 +5963,7 @@ class SipServer:
                         outbound_call.remote_media_port = remote_media_port
                         outbound_call.negotiated_codec = negotiated_codec
                         outbound_call.negotiated_payload_type = negotiated_payload_type
+                        outbound_call.set_telephone_event_payload(body)
                         outbound_call.rtp_latching_enabled = True
                         sip_debug(
                             f"outbound rtp target call={getattr(outbound_call, 'call_id', '')} "
@@ -6065,6 +6093,14 @@ class SipServer:
             call_id = self.get_first(headers, "Call-ID")
             if call_id:
                 with self.lock:
+                    outbound = self.outbound_calls.get(call_id)
+                    if outbound and outbound.answered and addr[0] == outbound.remote_sip_ip:
+                        tag = re.search(r";\s*tag=([^;\s]+)", self.get_first(headers, "To") or "", re.IGNORECASE)
+                        cseq = safe_int(self.get_first(headers, "CSeq").partition(" ")[0], -1)
+                        if tag and tag[1] == outbound.local_tag and cseq > outbound.replay_info_cseq:
+                            outbound.replay_info_cseq = cseq
+                            if re.search(r"(?im)^\s*Signal\s*=\s*1\s*$", body):
+                                outbound.note_replay_digit()
                     call = self.calls.get(call_id)
                     if call and self.parse_trigger(call.get("trigger"))[0] == "disa":
                         to_header = self.get_first(headers, "To")

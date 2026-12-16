@@ -12,6 +12,7 @@ from srv.web.pages.messages.form_common import (
     message_image_field_html,
     resolve_message_image_value,
     resolve_message_icon_value,
+    message_color_picker_html,
     message_expiration_field_html,
     message_expiration_from_form,
     message_variable_field_html,
@@ -75,7 +76,7 @@ def handle_request():
                 if "longmessage" in columns:
                     updates["longmessage"] = longmessage
                 if "public_message" in columns:
-                    updates["public_message"] = public_message_from_form(request.form)
+                    updates["public_message"] = public_message_from_form(request.form, row.get("public_message"))
                 if "color" in columns:
                     color = request.form.get("color", "").strip().lstrip("#").upper()
                     if color and not re.fullmatch(r"[A-F0-9]{6}", color):
@@ -116,7 +117,6 @@ def handle_request():
         ),
     )
     color_value = str(row.get("color") or "").strip().lstrip("#").upper()
-    color_picker = "#" + color_value if re.fullmatch(r"[A-Fa-f0-9]{6}", color_value) else "#000000"
     error_html = f'<div class="error">{h(error)}</div>' if error else ""
     audio_html = ""
     if show_audio:
@@ -130,13 +130,11 @@ def handle_request():
     visual_html = ""
     if show_visual:
         visual_html = f"""
-            <div id="visual-fields">
 {message_variable_field_html(
     "shortmessage",
     "Short Message",
     f'<input type="text" name="shortmessage" id="shortmessage" class="form-control" value="{h(row.get("shortmessage"))}">',
     "Enter the short text message. Usually shown on previews and on wall-mounted devices. This should be brief. You can use variables.",
-    without_divider=True,
 )}
 {message_variable_field_html(
     "longmessage",
@@ -144,19 +142,19 @@ def handle_request():
     long_message_editor_html(row.get("longmessage")),
     'Enter the long text message. Usually shown on apps, and in a "more details" section. This should contain as much information as a user would need to know about the situation or incident associated with the message.',
 )}
-{public_message_fields_html(row.get("public_message"), form=request.form if request.method == "POST" else None)}
 {message_icon_field_html(row.get("icon") or "")}
 {message_image_field_html(row.get("image") or "")}
 {message_font_field_html(row.get("font") or "")}
                 <div class="form-group">
-                    <label class="main-label">Color</label>
+                    <label class="main-label" for="colorHex">Color</label>
                     <p class="help-text">Certain endpoints can show a color-coded message.</p>
-                    <div class="color-picker-container">
-                        <input type="color" id="colorPicker" value="{h(color_picker)}" class="color-picker-input">
-                        <input type="text" name="color" id="colorHex" class="form-control" style="width: 150px;" placeholder="000000" maxlength="6" value="{h(color_value)}">
-                    </div>
-                </div>
-            </div>"""
+                    {message_color_picker_html(color_value)}
+                </div>"""
+    message_sections = f'<div class="message-main-section">{audio_html}{visual_html}</div>' if audio_html or visual_html else ""
+    if show_visual:
+        message_sections += public_message_fields_html(
+            row.get("public_message"), form=request.form if request.method == "POST" else None, shared_audio=show_audio,
+        )
     vendor_specific_html = vendor_specific_editor_html(
         row.get("vendor_specific") or "",
         message=row,
@@ -177,8 +175,7 @@ def handle_request():
                 <input type="text" name="name" id="name" class="form-control" value="{h(row.get("name"))}" required>
             </div>
 
-            {audio_html}
-            {visual_html}
+            {message_sections}
 
             {message_expiration_field_html(expiration_messages, row.get("expires") or "manual")}
 

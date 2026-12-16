@@ -2,7 +2,9 @@ from colorsys import rgb_to_hsv
 from io import BytesIO
 import json
 import re
+import wave
 from subprocess import TimeoutExpired
+from tempfile import SpooledTemporaryFile
 from html import escape
 from urllib.parse import urlencode
 
@@ -258,6 +260,7 @@ data-fullscreen-emergencies="{str(options['fullscreen_emergencies']).lower()}">
                 "title": alert["shortmessage"] or alert["name"] or alert["type"],
                 "message_html": render_message_markdown(alert["longmessage"], allow_images=False),
                 "font": font_info,
+                "color": alert.get("color", ""),
                 "priority": alert["priority"],
                 "sender": alert["sender"],
                 "fallback_icon": fallback_icon(alert),
@@ -294,6 +297,33 @@ data-fullscreen-emergencies="{str(options['fullscreen_emergencies']).lower()}">
         if kind == "audio":
             if not options["include_audio"]:
                 abort(404)
+            if alert.get("public_audio"):
+                from endpoints import ENDPOINT_PCM_CHANNELS, ENDPOINT_PCM_SAMPLE_RATE, endpoint_pcm_audio_frames
+                def resolve_public_asset(name):
+                    if publishable_name(name):
+                        path = asset_path(name)
+                        if path.is_file() and path.suffix.lower() in AUDIO_MIMES:
+                            return path
+                    return None
+
+                data = SpooledTemporaryFile(max_size=1024 * 1024)
+                try:
+                    with wave.open(data, "wb") as audio:
+                        audio.setnchannels(ENDPOINT_PCM_CHANNELS)
+                        audio.setsampwidth(2)
+                        audio.setframerate(ENDPOINT_PCM_SAMPLE_RATE)
+                        for frame in endpoint_pcm_audio_frames(alert.get("audio"), resolve_file=resolve_public_asset):
+                            audio.writeframesraw(frame)
+                    length = data.tell()
+                    if length <= 44:
+                        abort(404)
+                    data.seek(0)
+                    response = send_file(data, mimetype="audio/wav", conditional=False)
+                    response.content_length = length
+                except Exception:
+                    data.close()
+                    raise
+                return private_response(response)
             path, mime, pending = audio_source(item, alert)
             if pending:
                 return private_response(Response(status=202, headers={"Retry-After": "3"}))

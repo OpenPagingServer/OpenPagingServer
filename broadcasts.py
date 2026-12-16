@@ -681,7 +681,10 @@ def public_message_values(value):
         return None
     if not isinstance(data, dict):
         return None
-    return {field: str(data.get(field) or "") for field in ("shortmessage", "longmessage")}
+    return {
+        field: str(data.get(field) or "")
+        for field in ("shortmessage", "longmessage", "audio", "icon", "image", "font", "color")
+    }
 
 
 def format_message_recipients(rows, option):
@@ -779,20 +782,23 @@ def expand_broadcast_record_variables(cursor, record, source_values=None):
     for key in ("shortmessage", "longmessage"):
         if key in record:
             record[key] = expand(record[key], allow_status=key == "longmessage")
+    def expand_audio(value):
+        entries = []
+        for entry in split_audio_entries(value):
+            payload = decode_tts_token(entry)
+            if payload:
+                payload["text"] = expand(payload.get("text"))
+                entry = encode_tts_token(payload)
+            entries.append(entry)
+        return join_audio_entries(entries)
+
     if public := public_message_values(record.get("public_message")):
-        for key, text in public.items():
-            public[key] = expand(text, allow_status=key == "longmessage")
+        for key in ("shortmessage", "longmessage"):
+            public[key] = expand(public[key], allow_status=key == "longmessage")
+        public["audio"] = expand_audio(public["audio"])
         record["public_message"] = json.dumps(public)
     if "audio" in record:
-        audio_entries = []
-        for entry in split_audio_entries(record.get("audio")):
-            payload = decode_tts_token(entry)
-            if not payload:
-                audio_entries.append(entry)
-                continue
-            payload["text"] = expand(payload.get("text"))
-            audio_entries.append(encode_tts_token(payload))
-        record["audio"] = join_audio_entries(audio_entries)
+        record["audio"] = expand_audio(record["audio"])
     return record
 
 

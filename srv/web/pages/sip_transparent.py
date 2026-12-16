@@ -153,11 +153,10 @@ def render_profile(request, page, user, profile_id=None, action="edit"):
         if not rows:
             return page(LABEL, "<p>Profile not found.</p>", "endpoints", user, status=404)
         profile = rows[0]
-    saved = "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>"
     if action == "delete":
         if request.method == "POST":
             endpoints.sip_execute(f"DELETE FROM `{PROFILE_TABLE}` WHERE id=%s", (profile_id,))
-            return page(LABEL, saved, "endpoints", user)
+            return endpoints.sip_endpoint_saved(request, page, user)
         return page(LABEL, f'<form method="post"><p>Delete {h(profile["name"])}?</p><button>Delete</button></form>', "endpoints", user)
 
     trunks = endpoints.sip_trunk_output_choices()
@@ -185,6 +184,11 @@ def render_profile(request, page, user, profile_id=None, action="edit"):
         try:
             if not profile["name"] or len(profile["name"]) > 255 or profile["inbound_trunk"] not in trunk_ids:
                 raise ValueError("Enter a profile name and select an inbound trunk.")
+            if endpoints.sip_query_all(
+                f"SELECT id FROM `{PROFILE_TABLE}` WHERE inbound_trunk=%s AND name=%s AND id<>%s LIMIT 1",
+                (profile["inbound_trunk"], profile["name"], profile_id or 0),
+            ):
+                raise ValueError("A profile with that name already exists for this inbound trunk.")
             if not rules:
                 raise ValueError("Add at least one routing rule.")
             for rule in rules:
@@ -218,7 +222,7 @@ def render_profile(request, page, user, profile_id=None, action="edit"):
                     f"INSERT INTO `{PROFILE_TABLE}` (name, inbound_trunk, direct_media, record_calls, rules) VALUES (%s,%s,%s,%s,%s)",
                     values,
                 )
-            return page(LABEL, saved, "endpoints", user)
+            return endpoints.sip_endpoint_saved(request, page, user)
         except (ValueError, RuntimeError) as exc:
             error = f'<p class="error" role="alert">{h(exc)}</p>'
 

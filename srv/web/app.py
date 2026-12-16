@@ -4832,11 +4832,15 @@ def legacy_sidebar_html(ctx, active):
     if ctx.get("is_desktop_client"):
         desktop_settings_button = '<a class="desktop-app-settings-btn" href="/desktop/app-settings"><span class="nav-icon"><i class="fa-solid fa-sliders"></i></span><span class="nav-label">App Settings</span></a>'
     if ctx.get("is_guest"):
-        cls = ' class="active"' if active == "dashboard" else ""
+        dashboard_cls = ' class="active"' if active == "dashboard" else ""
+        broadcasts_cls = ' class="active"' if active == "broadcasts" else ""
         nav_links = [
-            f'<a href="/dashboard"{cls}><span class="nav-icon"><i class="fa-solid fa-house"></i></span><span class="nav-label">Dashboard</span></a>'
+            f'<a href="/dashboard"{dashboard_cls}><span class="nav-icon"><i class="fa-solid fa-house"></i></span><span class="nav-label">Dashboard</span></a>'
         ]
         if guest_receiver_enabled(ctx["settings"]):
+            nav_links.append(
+                f'<a href="/broadcasts/"{broadcasts_cls}><span class="nav-icon"><i class="fa-solid fa-tower-broadcast"></i></span><span class="nav-label">Broadcasts</span></a>'
+            )
             nav_links.extend(plugin_sidebar_links(active=active))
         if ctx.get("show_online_docs") == "1":
             nav_links.append(
@@ -7101,11 +7105,11 @@ def dashboard_server_time():
     return response
 
 
-def dashboard_authorized_user_id():
+def dashboard_authorized_user_id(*, allow_web_guest=False):
     user = current_user()
     if isinstance(user, dict) and user:
         return user.get("id"), user
-    if desktop_guest_session_active() and guest_receiver_enabled():
+    if (allow_web_guest or desktop_guest_session_active()) and guest_receiver_enabled():
         return GUEST_MEMBER_TOKEN, {"id": GUEST_MEMBER_TOKEN, "username": "Guest", "role": "guest"}
     return None, None
 
@@ -7135,9 +7139,7 @@ def message_font_file(font_id):
         abort(404)
     authorized = preview or is_admin_user(user)
     if not authorized:
-        user_id, _dashboard_user = dashboard_authorized_user_id()
-        if user_id is None and guest_receiver_enabled():
-            user_id = GUEST_MEMBER_TOKEN
+        user_id, _dashboard_user = dashboard_authorized_user_id(allow_web_guest=True)
         if user_id is not None:
             matching_font_names = {name for name, item in system_fonts().items() if item.get("id") == font_id}
             authorized = any(
@@ -7180,7 +7182,7 @@ def dashboard_ws_session():
 
 @alias("/dashboard/broadcast-icon")
 def dashboard_broadcast_icon():
-    user_id, _user = dashboard_authorized_user_id()
+    user_id, _user = dashboard_authorized_user_id(allow_web_guest=True)
     if user_id is None:
         abort(403)
     broadcast = fetch_active_broadcast(request.args.get("bid") or "")
@@ -7196,7 +7198,7 @@ def dashboard_broadcast_icon():
 
 @alias("/dashboard/broadcast-image")
 def dashboard_broadcast_image():
-    user_id, _user = dashboard_authorized_user_id()
+    user_id, _user = dashboard_authorized_user_id(allow_web_guest=True)
     if user_id is None:
         abort(403)
     broadcast = fetch_active_broadcast(request.args.get("bid") or "")
@@ -7213,7 +7215,7 @@ def dashboard_broadcast_image():
 
 @alias("/dashboard/broadcast-audio")
 def dashboard_broadcast_audio():
-    user_id, _user = dashboard_authorized_user_id()
+    user_id, _user = dashboard_authorized_user_id(allow_web_guest=True)
     if user_id is None:
         abort(403)
     broadcast = fetch_active_broadcast(request.args.get("bid") or "")

@@ -10,6 +10,7 @@ from srv.web.pages.messages.form_common import (
     MESSAGE_FORM_SCRIPT,
     MESSAGE_FORM_STYLE,
     audio_transfer_html,
+    message_color_picker_html,
     message_expiration_field_html,
     message_expiration_from_form,
     message_icon_field_html,
@@ -237,10 +238,7 @@ def handle_request():
 {message_font_field_html(form_state["font"])}
                 <div class="form-group">
                     <label class="main-label">Color</label>
-                <div class="color-picker-container">
-                    <input type="color" id="colorPicker" value="{h('#' + form_state["color"] if re.fullmatch(r'[A-F0-9]{6}', form_state['color']) else '#000000')}" class="color-picker-input">
-                    <input type="text" name="color" id="colorHex" class="form-control" style="width:150px;" placeholder="000000" maxlength="6" value="{h(form_state["color"])}">
-                </div>
+                {message_color_picker_html(form_state["color"])}
             </div>
             </div>
             {message_expiration_field_html(expiration_messages, expires_rule)}
