@@ -30,6 +30,8 @@ import wave
 import xml.etree.ElementTree as ET
 import ast
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta as _timedelta
 from pathlib import Path, PurePosixPath
 
@@ -243,6 +245,7 @@ class StreamState:
         self.ready_modules = set()
         self.failed_modules = set()
         self.ready_event = threading.Event()
+        self.ending = False
 
     def mark_ready(self, module_name):
         if module_name in self.pending_modules:
@@ -1144,10 +1147,24 @@ MULTICAST_GATEWAY_PORT = int(os.getenv("OPS_MULTICAST_GATEWAY_PORT", "8710"))
 HTTP_REQUEST_MODULE = "httprequest"
 HTTP_REQUEST_TABLE = "endpoints-output-httprequest"
 HTTP_REQUEST_NAME = "HTTP Request"
-HTTP_REQUEST_DESCRIPTION = "Send messages via HTTP requests"
+HTTP_REQUEST_DESCRIPTION = "Send broadcasts and control multicast audio via HTTP requests"
 HTTP_REQUEST_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD")
 HTTP_REQUEST_AUTH_TYPES = {"none", "basic", "digest", "apikey"}
 HTTP_REQUEST_DEFAULT_TIMEOUT = 30
+HTTP_REQUEST_MULTICAST_PORT_RANGE = (20000, 49999)
+HTTP_REQUEST_MULTICAST_DELAY_MS = 80
+HTTP_REQUEST_MULTICAST_MAX_DELAY_MS = 5000
+HTTP_REQUEST_MULTICAST_RANGE = ("224.0.0.0", "239.255.255.255")
+HTTP_REQUEST_SIMULTANEOUS_MODES = {
+    "allow": "Allow starting simultaneous broadcasts if needed",
+    "mix": "Always mix audio (may cause broadcasts to be heard by unintended groups)",
+    "deny": "Do not allow simultaneous broadcasts",
+}
+HTTP_REQUEST_MULTICAST_RE = re.compile(r"\$\{multicast(ip|address|port)\}", re.IGNORECASE)
+HTTP_REQUEST_MEDIA_RE = re.compile(r"\$\{(hasaudio|hasvisual|isaudible|isvisual)\}", re.IGNORECASE)
+HTTP_REQUEST_MEDIA_SECTION_RE = re.compile(
+    r"\$\{(?:if:(!?(?:hasaudio|hasvisual|isaudible|isvisual))|(endif))\}", re.IGNORECASE
+)
 HTTP_REQUEST_VARIABLE_RE = re.compile(r"\$\{(shortmessage|longmessage|color|fontname)(?::([^}]+))?\}", re.IGNORECASE)
 HTTP_REQUEST_MESSAGE_VARIABLE_RE = re.compile(r"\$\{vs:([^{}]*)\}", re.IGNORECASE)
 SERVICE_MONITOR_MODULE = "servicemonitor"
@@ -2533,6 +2550,19 @@ def multicast_rtp_rows_for_targets(targets):
     return [row for row in rows if str(row.get("id")) in wanted_ids]
 
 
+HTTP_REQUEST_AUDIO_COLUMNS = {
+    "audio_stop_url": "TEXT DEFAULT NULL",
+    "multicast_codec": "VARCHAR(16) NOT NULL DEFAULT 'PCMU'",
+    "multicast_range_start": "VARCHAR(15) NOT NULL DEFAULT '224.0.0.0'",
+    "multicast_range_end": "VARCHAR(15) NOT NULL DEFAULT '239.255.255.255'",
+    "multicast_port_start": f"INT NOT NULL DEFAULT {HTTP_REQUEST_MULTICAST_PORT_RANGE[0]}",
+    "multicast_port_end": f"INT NOT NULL DEFAULT {HTTP_REQUEST_MULTICAST_PORT_RANGE[1]}",
+    "multicast_start_delay_ms": f"INT NOT NULL DEFAULT {HTTP_REQUEST_MULTICAST_DELAY_MS}",
+    "simultaneous_mode": "VARCHAR(8) NOT NULL DEFAULT 'allow'",
+}
+HTTP_REQUEST_AUDIO_COLUMN_LIST = ", ".join(f"`{name}`" for name in HTTP_REQUEST_AUDIO_COLUMNS)
+
+
 def ensure_httprequest_schema():
     conn = get_dict_db_connection()
     try:
@@ -2552,6 +2582,7 @@ def ensure_httprequest_schema():
                 "`headers_json` LONGTEXT DEFAULT NULL, "
                 "`timeout` INT NOT NULL DEFAULT 30, "
                 "`include_audio_only` TINYINT NOT NULL DEFAULT 1, "
+                + ", ".join(f"`{name}` {spec}" for name, spec in HTTP_REQUEST_AUDIO_COLUMNS.items()) + ", "
                 "PRIMARY KEY (`id`)"
                 ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"
             )
@@ -2569,10 +2600,15 @@ def ensure_httprequest_schema():
                 "headers_json": "`headers_json` LONGTEXT DEFAULT NULL",
                 "timeout": "`timeout` INT NOT NULL DEFAULT 30",
                 "include_audio_only": "`include_audio_only` TINYINT NOT NULL DEFAULT 1",
+                **{name: f"`{name}` {spec}" for name, spec in HTTP_REQUEST_AUDIO_COLUMNS.items()},
             }
             for column, sql in additions.items():
                 if column not in columns:
-                    cur.execute(f"ALTER TABLE `{HTTP_REQUEST_TABLE}` ADD COLUMN {sql}")
+                    try:
+                        cur.execute(f"ALTER TABLE `{HTTP_REQUEST_TABLE}` ADD COLUMN {sql}")
+                    except pymysql.err.OperationalError as exc:
+                        if not exc.args or exc.args[0] != pymysql.constants.ER.DUP_FIELDNAME:
+                            raise
         conn.commit()
     finally:
         conn.close()
@@ -2621,8 +2657,43 @@ def http_request_form_headers(form, row=None):
     return headers or [{"name": "", "value": ""}]
 
 
+def http_request_multicast_range(start, end):
+    start = str(start or "").strip()
+    end = str(end or "").strip()
+    if not (start or end):
+        start, end = HTTP_REQUEST_MULTICAST_RANGE
+    try:
+        first, last = ipaddress.IPv4Address(start or end), ipaddress.IPv4Address(end or start)
+    except ipaddress.AddressValueError as exc:
+        raise ValueError("Enter an IPv4 multicast address or address range.") from exc
+    if not first.is_multicast or not last.is_multicast or first > last:
+        raise ValueError("Enter an IPv4 multicast range with the start at or before the end.")
+    return first, last
+
+
+def http_request_multicast_port_range(start, end):
+    first, last = multicast_rtp_clean_port(start), multicast_rtp_clean_port(end)
+    if first > last:
+        raise ValueError("Enter a UDP port range with the start at or before the end.")
+    if first == last and first % 2:
+        raise ValueError("The UDP port range must contain an even port.")
+    return first, last
+
+
+def http_request_multicast_delay_ms(value):
+    try:
+        delay = int(str(value).strip())
+    except ValueError as exc:
+        raise ValueError("Enter a valid RTP start delay in milliseconds.") from exc
+    if not 0 <= delay <= HTTP_REQUEST_MULTICAST_MAX_DELAY_MS:
+        raise ValueError(f"RTP start delay must be between 0 and {HTTP_REQUEST_MULTICAST_MAX_DELAY_MS} ms.")
+    return delay
+
+
 def http_request_form_values(form, row=None):
     row = row or {}
+    range_start = row.get("multicast_range_start")
+    range_end = row.get("multicast_range_end")
     include_audio_only_default = row.get("include_audio_only")
     if include_audio_only_default is None:
         include_audio_only_default = "1"
@@ -2640,10 +2711,22 @@ def http_request_form_values(form, row=None):
         "auth_header_value": str(row.get("auth_header_value") or ""),
         "timeout": str(row.get("timeout") or HTTP_REQUEST_DEFAULT_TIMEOUT),
         "include_audio_only": include_audio_only_default,
+        "audio_stop_url": str(row.get("audio_stop_url") or ""),
+        "multicast_codec": row.get("multicast_codec") or "PCMU",
+        "multicast_range_start": range_start or range_end or HTTP_REQUEST_MULTICAST_RANGE[0],
+        "multicast_range_end": range_end or range_start or HTTP_REQUEST_MULTICAST_RANGE[1],
+        "multicast_port_start": row.get("multicast_port_start") or HTTP_REQUEST_MULTICAST_PORT_RANGE[0],
+        "multicast_port_end": row.get("multicast_port_end") or HTTP_REQUEST_MULTICAST_PORT_RANGE[1],
+        "multicast_start_delay_ms": row.get("multicast_start_delay_ms", HTTP_REQUEST_MULTICAST_DELAY_MS),
+        "simultaneous_mode": row.get("simultaneous_mode") or "allow",
         "headers": http_request_form_headers(None, row),
     }
     if form is None:
         return values
+    audio_values = {key: str(form.get(key, values[key])).strip() for key in HTTP_REQUEST_AUDIO_COLUMNS}
+    if "multicast_addresses" in form:
+        start, _, end = str(form.get("multicast_addresses") or "").partition("-")
+        audio_values.update(multicast_range_start=start.strip(), multicast_range_end=end.strip())
     return {
         "name": str(form.get("name", values["name"])).strip(),
         "method": str(form.get("method", values["method"])).strip().upper(),
@@ -2655,7 +2738,8 @@ def http_request_form_values(form, row=None):
         "auth_header_name": str(form.get("auth_header_name", values["auth_header_name"])).strip(),
         "auth_header_value": str(form.get("auth_header_value", values["auth_header_value"])),
         "timeout": str(form.get("timeout", values["timeout"])).strip(),
-        "include_audio_only": "1" if form.get("include_audio_only") else "0",
+        "include_audio_only": "0" if form.get("skip_audio_only") else "1",
+        **audio_values,
         "headers": http_request_form_headers(form, row),
     }
 
@@ -2667,6 +2751,30 @@ def http_request_clean_values(values):
         raise ValueError("Name is required.")
     if not url:
         raise ValueError("URL is required.")
+    http_request_media_sections(url, {})
+    audio_stop_url = ""
+    codec = "PCMU"
+    range_start, range_end = HTTP_REQUEST_MULTICAST_RANGE
+    port_start, port_end = HTTP_REQUEST_MULTICAST_PORT_RANGE
+    start_delay_ms = HTTP_REQUEST_MULTICAST_DELAY_MS
+    mode = "allow"
+    if HTTP_REQUEST_MULTICAST_RE.search(url):
+        audio_stop_url = str(values.get("audio_stop_url") or "").strip()
+        if audio_stop_url.lower() == "none":
+            audio_stop_url = ""
+        http_request_media_sections(audio_stop_url, {})
+        codec = multicast_rtp_clean_codec(values.get("multicast_codec"))
+        range_start, range_end = http_request_multicast_range(
+            values.get("multicast_range_start"), values.get("multicast_range_end"),
+        )
+        port_start, port_end = http_request_multicast_port_range(
+            values.get("multicast_port_start", port_start),
+            values.get("multicast_port_end", port_end),
+        )
+        start_delay_ms = http_request_multicast_delay_ms(values.get("multicast_start_delay_ms", start_delay_ms))
+        mode = values.get("simultaneous_mode") or mode
+        if mode not in HTTP_REQUEST_SIMULTANEOUS_MODES:
+            raise ValueError("Choose a valid simultaneous broadcast mode.")
     auth_type = http_request_clean_auth_type(values.get("auth_type"))
     auth_username = str(values.get("auth_username") or "").strip()
     auth_password = str(values.get("auth_password") or "")
@@ -2693,7 +2801,15 @@ def http_request_clean_values(values):
         "auth_header_value": auth_header_value,
         "headers": sip_clean_headers(values.get("headers") or []),
         "timeout": http_request_clean_timeout(values.get("timeout")),
-        "include_audio_only": 1 if str(values.get("include_audio_only") or "1") == "1" else 0,
+        "include_audio_only": 0 if values.get("include_audio_only") in (0, "0") else 1,
+        "audio_stop_url": audio_stop_url,
+        "multicast_codec": codec,
+        "multicast_range_start": str(range_start),
+        "multicast_range_end": str(range_end),
+        "multicast_port_start": port_start,
+        "multicast_port_end": port_end,
+        "multicast_start_delay_ms": start_delay_ms,
+        "simultaneous_mode": mode,
     }
 
 
@@ -2701,7 +2817,7 @@ def http_request_rows():
     ensure_httprequest_schema()
     return sip_query_all(
         f"SELECT `id`, `name`, `method`, `url`, `body`, `auth_type`, `auth_username`, `auth_password`, "
-        f"`auth_header_name`, `auth_header_value`, `headers_json`, `timeout`, `include_audio_only` "
+        f"`auth_header_name`, `auth_header_value`, `headers_json`, `timeout`, `include_audio_only`, {HTTP_REQUEST_AUDIO_COLUMN_LIST} "
         f"FROM `{HTTP_REQUEST_TABLE}` ORDER BY `name` ASC, `id` ASC"
     )
 
@@ -2710,7 +2826,7 @@ def http_request_row(row_id):
     ensure_httprequest_schema()
     rows = sip_query_all(
         f"SELECT `id`, `name`, `method`, `url`, `body`, `auth_type`, `auth_username`, `auth_password`, "
-        f"`auth_header_name`, `auth_header_value`, `headers_json`, `timeout`, `include_audio_only` "
+        f"`auth_header_name`, `auth_header_value`, `headers_json`, `timeout`, `include_audio_only`, {HTTP_REQUEST_AUDIO_COLUMN_LIST} "
         f"FROM `{HTTP_REQUEST_TABLE}` WHERE id=%s LIMIT 1",
         (row_id,),
     )
@@ -2803,7 +2919,7 @@ def http_request_message_variable_definition(raw):
 def http_request_message_variable_definitions(rows=None):
     definitions = {}
     for row in rows if rows is not None else http_request_rows():
-        sources = [row.get("url"), row.get("body"), row.get("auth_header_value")]
+        sources = [row.get("url"), row.get("audio_stop_url"), row.get("body"), row.get("auth_header_value")]
         for header in sip_clean_headers(row.get("headers_json")):
             sources.extend((header.get("name"), header.get("value")))
         for source in sources:
@@ -5415,7 +5531,6 @@ if (window.parent === window) {
 
 @contextlib.contextmanager
 def sip_endpoint_write_lock():
-    # Serialize web edits across workers without changing existing endpoint IDs.
     conn = get_dict_db_connection()
     lock_name = "ops-sip-endpoints-" + hashlib.sha256((DB_NAME or "").encode()).hexdigest()[:32]
     try:
@@ -8370,7 +8485,7 @@ def build_standby_engine(row):
 
 
 class MulticastRTPEndpointChannel:
-    def __init__(self, row, on_idle):
+    def __init__(self, row, on_idle, *, send_enabled=None):
         self.key = str(row.get("id") or "")
         self.lock = threading.Lock()
         self.sender = MulticastRTPSender(row)
@@ -8381,6 +8496,7 @@ class MulticastRTPEndpointChannel:
         self.idle_since = None
         self.closing = False
         self.on_idle = on_idle
+        self.send_enabled = send_enabled
         self.standby = build_standby_engine(row)
         self.persistent = self.standby is not None
         self.codec_restart_until = 0.0
@@ -8685,12 +8801,15 @@ class MulticastRTPEndpointChannel:
                     source_items = list(self.sources.items())
                     standby = self.standby
                 in_effect = bool(source_items)
+                can_send = self.send_enabled is None or self.send_enabled.is_set()
                 if source_items:
                     with self.lock:
                         self.idle_since = None
                     emergency_active = any(source.is_emergency() for _stream_id, source in source_items)
                     for stream_id, source in source_items:
-                        discard = emergency_active and not source.is_emergency()
+                        if not can_send and not source.closed:
+                            continue
+                        discard = not can_send or (emergency_active and not source.is_emergency())
                         frame, finished = source.next_frame(discard=discard)
                         if frame is not None:
                             message_frames.append(frame)
@@ -8720,12 +8839,12 @@ class MulticastRTPEndpointChannel:
                 mixed_frame = self.compose_frame(
                     standby, message_frames, in_effect, dominant_class, audio_msg_priority, msg_lifetime_priority
                 )
-                if not in_codec_restart and mixed_frame is not None:
+                if can_send and not in_codec_restart and mixed_frame is not None:
                     try:
                         self.sender.send_frame(mixed_frame)
                     except OSError as exc:
                         log(f"multicast rtp send error channel={self.key}: {exc}")
-                elif not in_codec_restart:
+                elif can_send and not in_codec_restart:
                     try:
                         self.sender.suppress_frame()
                     except OSError as exc:
@@ -8733,11 +8852,15 @@ class MulticastRTPEndpointChannel:
                 for stream_id in ready_sources:
                     self.on_idle("ready", self.key, stream_id, self)
                 if finished_stream_ids:
+                    detached_stream_ids = []
                     with self.lock:
                         for stream_id in finished_stream_ids:
                             source = self.sources.get(stream_id)
                             if source is not None and source.closed:
                                 self.sources.pop(stream_id, None)
+                                detached_stream_ids.append(stream_id)
+                    for stream_id in detached_stream_ids:
+                        self.on_idle("finished", self.key, stream_id, self)
                 if standby is None:
                     with self.lock:
                         if not self.sources:
@@ -8755,6 +8878,7 @@ class MulticastRTPEndpointChannel:
                     next_send = time.monotonic()
         finally:
             with self.lock:
+                self.closing = True
                 standby = self.standby
             try:
                 self.sender.close()
@@ -9240,6 +9364,9 @@ def http_request_headers_rows_html(headers):
 
 
 def http_request_form_html(values, error, submit_label):
+    range_start = str(values.get("multicast_range_start") or "")
+    range_end = str(values.get("multicast_range_end") or "")
+    addresses = f"{range_start} - {range_end}" if range_start and range_end and range_start != range_end else range_start or range_end
     error_html = f'<div class="error">{h(error)}</div>' if error else ""
     method = http_request_clean_method(values.get("method") or "POST")
     auth_type = http_request_clean_auth_type(values.get("auth_type") or "none")
@@ -9252,10 +9379,26 @@ def http_request_form_html(values, error, submit_label):
         for item in ("none", "basic", "digest", "apikey")
     )
     headers_html = http_request_headers_rows_html(values.get("headers"))
+    codec_options = "".join(
+        f'<option value="{h(codec)}"{" selected" if values.get("multicast_codec") == codec else ""}>{h(label)}</option>'
+        for codec, label in MULTICAST_RTP_CODEC_OPTIONS
+    )
+    mode_options = "".join(
+        f'<option value="{h(mode)}"{" selected" if values.get("simultaneous_mode") == mode else ""}>{h(label)}</option>'
+        for mode, label in HTTP_REQUEST_SIMULTANEOUS_MODES.items()
+    )
     return f"""{error_html}<form method="post" class="grid form-surface" id="httpRequestForm">
 <div class="row"><label>Name <span style="color:#C62828">*</span></label><input class="control" name="name" value="{h(values.get("name"))}" required></div>
 <div class="row"><label>HTTP Method</label><select class="control short-control" name="method">{method_options}</select></div>
 <div class="row"><label>URL <span style="color:#C62828">*</span></label><div class="http-var-wrap"><input class="control" id="httpUrl" name="url" value="{h(values.get("url"))}" placeholder="ex: https://api.example.com/sendmsg/${{shortmessage}}/${{longmessage}}" required><button type="button" class="http-var-badge" onclick="openHttpVarPicker('httpUrl')" title="Insert Variable">&#36;&#123;x&#125;</button></div></div>
+<div id="httpMulticastFields" style="display:none;gap:14px">
+<div class="row"><label for="httpAudioStopUrl">Audio stop URL</label><div class="http-var-wrap"><input class="control" id="httpAudioStopUrl" name="audio_stop_url" value="{h(values.get("audio_stop_url"))}" placeholder="None"><button type="button" class="http-var-badge" onclick="openHttpVarPicker('httpAudioStopUrl')" title="Insert Variable">&#36;&#123;x&#125;</button></div></div>
+<div class="row"><label for="httpMulticastCodec">Multicast Codec</label><select class="control" id="httpMulticastCodec" name="multicast_codec">{codec_options}</select></div>
+<div class="row"><label for="httpMulticastAddresses">Multicast address or range</label><input class="control" id="httpMulticastAddresses" name="multicast_addresses" value="{h(addresses)}" placeholder="239.255.0.1 or 239.255.0.1 - 239.255.0.10"></div>
+<div class="row"><label>Port Range</label><div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px"><input class="control short-control" type="number" min="1" max="65535" name="multicast_port_start" aria-label="First UDP port" value="{h(values.get("multicast_port_start"))}"><span>to</span><input class="control short-control" type="number" min="1" max="65535" name="multicast_port_end" aria-label="Last UDP port" value="{h(values.get("multicast_port_end"))}"></div></div>
+<div class="row"><label for="httpRtpStartDelay">RTP start delay (ms)</label><input class="control short-control" id="httpRtpStartDelay" name="multicast_start_delay_ms" type="number" min="0" max="{HTTP_REQUEST_MULTICAST_MAX_DELAY_MS}" value="{h(values.get("multicast_start_delay_ms"))}"></div>
+<div class="row"><label for="httpSimultaneousMode">Simultaneous Broadcast Mode</label><select class="control" id="httpSimultaneousMode" name="simultaneous_mode">{mode_options}</select></div>
+</div>
 <div class="row"><label>Body</label><div class="http-var-wrap http-var-wrap-long"><textarea class="control" id="httpBody" name="body" rows="6">{h(values.get("body"))}</textarea><button type="button" class="http-var-badge" onclick="openHttpVarPicker('httpBody')" title="Insert Variable">&#36;&#123;x&#125;</button></div></div>
 <div class="row"><label>Authentication</label><select class="control short-control" id="httpAuthType" name="auth_type">{auth_options}</select></div>
 <div id="httpAuthUserFields" style="display:none;gap:14px">
@@ -9271,7 +9414,7 @@ def http_request_form_html(values, error, submit_label):
 <button class="button" type="button" id="addHttpHeaderRow">Add Header</button>
 </div></details>
 <div class="row"><label>Timeout (seconds)</label><input class="control short-control" type="number" name="timeout" value="{h(values.get("timeout") or HTTP_REQUEST_DEFAULT_TIMEOUT)}" min="1" max="600" required></div>
-<div class="row"><label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" name="include_audio_only" value="1"{"" if values.get("include_audio_only") == "0" else " checked"} style="width:16px;height:16px;margin:0;cursor:pointer"> Include audio only messages</label></div>
+<div class="row"><label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" name="skip_audio_only" value="1"{" checked" if values.get("include_audio_only") == "0" else ""} style="width:16px;height:16px;margin:0;cursor:pointer"> Don't send audio only broadcasts</label></div>
 <button class="button" type="submit">{h(submit_label)}</button>
 </form>
 <div id="httpVarBackdrop" class="http-var-modal-backdrop" onclick="closeHttpVarPicker()"></div>
@@ -9294,6 +9437,12 @@ def http_request_form_html(values, error, submit_label):
 <button type="button" class="http-var-choice" onclick="httpVarWizard('time')">Time</button>
 <button type="button" class="http-var-choice" onclick="httpVarWizard('sender')">Sender</button>
 <button type="button" class="http-var-choice" onclick="httpVarInsert('${{productname}}')">Product Name</button>
+<button type="button" class="http-var-choice" onclick="httpVarInsert('${{hasaudio}}')">Has Audio (true/false)</button>
+<button type="button" class="http-var-choice" onclick="httpVarInsert('${{hasvisual}}')">Has Visual (true/false)</button>
+<button type="button" class="http-var-choice" onclick="httpVarInsert('${{if:hasaudio}}${{endif}}', 8)">If Has Audio</button>
+<button type="button" class="http-var-choice" onclick="httpVarInsert('${{if:hasvisual}}${{endif}}', 8)">If Has Visual</button>
+<button type="button" class="http-var-choice" onclick="httpVarInsert('${{multicastip}}')">Multicast RTP IP</button>
+<button type="button" class="http-var-choice" onclick="httpVarInsert('${{multicastport}}')">Multicast RTP Port</button>
 <button type="button" class="http-var-choice" onclick="httpVarWizard('messagespecific')">Message Specific</button>
 </div>
 <div id="httpVarWizardMessagespecific" class="http-var-wizard">
@@ -9421,6 +9570,11 @@ var httpAuthType = document.getElementById('httpAuthType');
 var httpAuthUserFields = document.getElementById('httpAuthUserFields');
 var httpAuthApiKeyFields = document.getElementById('httpAuthApiKeyFields');
 var httpHeaderRows = document.getElementById('httpHeaderRows');
+var httpUrl = document.getElementById('httpUrl');
+function syncHttpMulticastFields() {{
+  var usesMulticast = /\\$\\{{multicast(?:ip|address|port)\\}}/i.test(httpUrl.value);
+  document.getElementById('httpMulticastFields').style.display = usesMulticast ? 'grid' : 'none';
+}}
 function syncHttpAuthFields() {{
   var authType = (httpAuthType.value || 'none').toLowerCase();
   httpAuthUserFields.style.display = authType === 'basic' || authType === 'digest' ? 'grid' : 'none';
@@ -9468,15 +9622,16 @@ function httpVarInsertLongMessage(spaceFormat) {{
   var filter = document.getElementById('httpVarFilterMarkdown').checked ? ':filtermd' : '';
   httpVarInsert('${{longmessage:' + spaceFormat + filter + '}}');
 }}
-function httpVarInsert(snippet) {{
+function httpVarInsert(snippet, trailingChars = 0) {{
   if (!httpVarTargetField) {{ closeHttpVarPicker(); return; }}
   var field = httpVarTargetField;
   var val = field.value || '';
   var start = typeof field.selectionStart === 'number' ? field.selectionStart : val.length;
   var end = typeof field.selectionEnd === 'number' ? field.selectionEnd : val.length;
   field.value = val.slice(0, start) + snippet + val.slice(end);
-  var caret = start + snippet.length;
+  var caret = start + snippet.length - trailingChars;
   if (typeof field.setSelectionRange === 'function') field.setSelectionRange(caret, caret);
+  field.dispatchEvent(new Event('input', {{bubbles: true}}));
   field.focus();
   closeHttpVarPicker();
 }}
@@ -9546,12 +9701,16 @@ function addHttpHeaderRow(name, value) {{
 document.getElementById('addHttpHeaderRow').addEventListener('click', function() {{ addHttpHeaderRow(); }});
 httpAuthType.addEventListener('change', syncHttpAuthFields);
 syncHttpAuthFields();
+httpUrl.addEventListener('input', syncHttpMulticastFields);
+syncHttpMulticastFields();
 document.addEventListener('keydown', function(e) {{ if (e.key === 'Escape') closeHttpVarPicker(); }});
 </script>"""
 
 
-def http_request_space_value(text, space_format="%20"):
+def http_request_space_value(text, space_format="%20", *, location="body"):
     raw_text = str(text or "")
+    if location == "url":
+        raw_text = urllib.parse.quote(raw_text, safe=" ")
     token = str(space_format or "%20").strip().lower() or "%20"
     if token == "_":
         return raw_text.replace(" ", "_")
@@ -9571,11 +9730,46 @@ def http_request_color_value(value):
     return raw.upper() if len(raw) == 6 else ""
 
 
+def http_request_media_sections(text, media):
+    parts = []
+    visible = [True]
+    start = 0
+    for match in HTTP_REQUEST_MEDIA_SECTION_RE.finditer(text):
+        if visible[-1]:
+            parts.append(text[start:match.start()])
+        condition, end = match.groups()
+        if end:
+            if len(visible) == 1:
+                raise ValueError("HTTP request template has an unmatched ${endif}.")
+            visible.pop()
+        else:
+            negated = condition.startswith("!")
+            flag = media.get(condition.lstrip("!").lower(), False)
+            visible.append(visible[-1] and (flag != negated))
+        start = match.end()
+    if len(visible) != 1:
+        raise ValueError("HTTP request template is missing ${endif}.")
+    parts.append(text[start:])
+    return "".join(parts)
+
+
 def http_request_expand_variables_with_cursor(text, metadata, cursor, space_format="%20", *, location="body"):
     raw_text = str(text or "")
     if not raw_text:
         return raw_text
     payload = metadata if isinstance(metadata, dict) else {}
+    has_audio = bool(payload.get("hasaudio"))
+    has_visual = bool(payload.get("hasvisual"))
+    media = {"hasaudio": has_audio, "isaudible": has_audio,
+             "hasvisual": has_visual, "isvisual": has_visual}
+    raw_text = http_request_media_sections(raw_text, media)
+    raw_text = HTTP_REQUEST_MEDIA_RE.sub(
+        lambda match: "true" if media[match.group(1).lower()] else "false", raw_text
+    )
+    raw_text = HTTP_REQUEST_MULTICAST_RE.sub(
+        lambda match: str(payload.get("multicastport" if match.group(1).lower() == "port" else "multicastip") or ""),
+        raw_text,
+    )
     issued = payload.get("issued")
     if not isinstance(issued, datetime):
         issued = datetime.now()
@@ -9594,7 +9788,7 @@ def http_request_expand_variables_with_cursor(text, metadata, cursor, space_form
             return match.group(0)
         value = message_values.get(definition["key"], definition["default"])
         value = definition["default"] if value in (None, "") else value
-        return http_request_space_value(value, space_format)
+        return http_request_space_value(value, space_format, location=location)
 
     def replace(match):
         key = str(match.group(1) or "").strip().lower()
@@ -9603,17 +9797,15 @@ def http_request_expand_variables_with_cursor(text, metadata, cursor, space_form
             options = [part.strip() for part in option.lower().split(":")]
             if "filtermd" in options:
                 value = filter_message_markdown(payload.get(key))
-                if location == "url":
-                    value = urllib.parse.quote(value, safe=" ")
-                elif location == "header":
+                if location == "header":
                     value = value.replace("\n", "%0A")
                 selected_space_format = next(
                     (part for part in options if part in {"%20", "_", "+", "nospace"}),
                     space_format,
                 )
-                return http_request_space_value(value, selected_space_format)
+                return http_request_space_value(value, selected_space_format, location=location)
         if key in {"shortmessage", "longmessage"}:
-            return http_request_space_value(payload.get(key) or "", option or space_format)
+            return http_request_space_value(payload.get(key) or "", option or space_format, location=location)
         if key == "color":
             return http_request_color_value(payload.get("color"))
         if key == "fontname":
@@ -9707,8 +9899,8 @@ class BuiltinHttpRequestWeb:
             try:
                 clean = http_request_clean_values(values)
                 sip_execute(
-                    f"INSERT INTO `{HTTP_REQUEST_TABLE}` (`name`, `method`, `url`, `body`, `auth_type`, `auth_username`, `auth_password`, `auth_header_name`, `auth_header_value`, `headers_json`, `timeout`, `include_audio_only`) "
-                    f"VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    f"INSERT INTO `{HTTP_REQUEST_TABLE}` (`name`, `method`, `url`, `body`, `auth_type`, `auth_username`, `auth_password`, `auth_header_name`, `auth_header_value`, `headers_json`, `timeout`, `include_audio_only`, {HTTP_REQUEST_AUDIO_COLUMN_LIST}) "
+                    "VALUES (" + ",".join(["%s"] * (12 + len(HTTP_REQUEST_AUDIO_COLUMNS))) + ")",
                     (
                         clean["name"],
                         clean["method"],
@@ -9722,6 +9914,7 @@ class BuiltinHttpRequestWeb:
                         json.dumps(clean["headers"]),
                         clean["timeout"],
                         clean["include_audio_only"],
+                        *(clean[key] for key in HTTP_REQUEST_AUDIO_COLUMNS),
                     ),
                 )
                 return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
@@ -9747,7 +9940,8 @@ class BuiltinHttpRequestWeb:
             try:
                 clean = http_request_clean_values(values)
                 sip_execute(
-                    f"UPDATE `{HTTP_REQUEST_TABLE}` SET `name`=%s, `method`=%s, `url`=%s, `body`=%s, `auth_type`=%s, `auth_username`=%s, `auth_password`=%s, `auth_header_name`=%s, `auth_header_value`=%s, `headers_json`=%s, `timeout`=%s, `include_audio_only`=%s WHERE id=%s",
+                    f"UPDATE `{HTTP_REQUEST_TABLE}` SET `name`=%s, `method`=%s, `url`=%s, `body`=%s, `auth_type`=%s, `auth_username`=%s, `auth_password`=%s, `auth_header_name`=%s, `auth_header_value`=%s, `headers_json`=%s, `timeout`=%s, `include_audio_only`=%s, "
+                    + ", ".join(f"`{key}`=%s" for key in HTTP_REQUEST_AUDIO_COLUMNS) + " WHERE id=%s",
                     (
                         clean["name"],
                         clean["method"],
@@ -9761,6 +9955,7 @@ class BuiltinHttpRequestWeb:
                         json.dumps(clean["headers"]),
                         clean["timeout"],
                         clean["include_audio_only"],
+                        *(clean[key] for key in HTTP_REQUEST_AUDIO_COLUMNS),
                         row_id,
                     ),
                 )
@@ -9781,69 +9976,335 @@ class BuiltinHttpRequestWeb:
         return page(HTTP_REQUEST_NAME, "<p>No additional settings are required for HTTP Request.</p>", "endpoints", user)
 
 
+@dataclass(frozen=True)
+class HttpRequestMulticastRange:
+    first_address: ipaddress.IPv4Address
+    last_address: ipaddress.IPv4Address
+    first_port: int
+    last_port: int
+
+    def contains(self, address, port):
+        return self.first_address <= address <= self.last_address and self.first_port <= port <= self.last_port
+
+    def intersection(self, other):
+        return HttpRequestMulticastRange(
+            max(self.first_address, other.first_address), min(self.last_address, other.last_address),
+            max(self.first_port, other.first_port), min(self.last_port, other.last_port),
+        )
+
+    @staticmethod
+    def random_free_index(size, occupied):
+        if len(occupied) >= size:
+            return None
+        index = random.randrange(size - len(occupied))
+        for reserved in sorted(occupied):
+            if reserved > index:
+                break
+            index += 1
+        return index
+
+    def available_destination(self, used, previous=None):
+        first_even_port = self.first_port + self.first_port % 2
+        if self.first_address > self.last_address or first_even_port > self.last_port:
+            return None
+        first = int(self.first_address)
+        address_count = int(self.last_address) - first + 1
+        port_count = (self.last_port - first_even_port) // 2 + 1
+        occupied_addresses = {
+            int(address) - first for address in used if self.first_address <= address <= self.last_address
+        }
+        previous_index = None
+        if previous and self.contains(*previous):
+            address_index = int(previous[0]) - first
+            previous_index = address_index * port_count + (previous[1] - first_even_port) // 2
+            if len(occupied_addresses) + 1 < address_count:
+                occupied_addresses.add(address_index)
+        address_index = self.random_free_index(address_count, occupied_addresses)
+        if address_index is not None:
+            skipped = {previous_index % port_count} if (
+                previous_index is not None
+                and (port_count > 1 or previous_index // port_count == address_index)
+            ) else set()
+            port_index = self.random_free_index(port_count, skipped)
+            if port_index is not None:
+                return ipaddress.IPv4Address(first + address_index), first_even_port + 2 * port_index
+
+        occupied_pairs = {
+            (int(address) - first) * port_count + (port - first_even_port) // 2
+            for address, ports in used.items()
+            for port in ports
+            if self.contains(address, port) and port % 2 == 0
+        }
+        total = address_count * port_count
+        if previous_index is not None and len(occupied_pairs | {previous_index}) < total:
+            occupied_pairs.add(previous_index)
+        index = self.random_free_index(total, occupied_pairs)
+        if index is None:
+            return None
+        address_index, port_index = divmod(index, port_count)
+        return ipaddress.IPv4Address(first + address_index), first_even_port + 2 * port_index
+
+
+class HttpRequestMulticast:
+    def __init__(self, address, port, codec, on_event):
+        self.address = address
+        self.port = port
+        self.codec = codec
+        self.audiences = set()
+        self.requests = {}
+        self.stream_ids = set()
+        self.closing = False
+        self.send_enabled = threading.Event()
+        self.channel = MulticastRTPEndpointChannel(
+            {"id": f"{address}:{port}", "address": str(address), "port": port, "codec": codec},
+            on_event,
+            send_enabled=self.send_enabled,
+        )
+
+
 class BuiltinHttpRequestModule:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.streams = {}
+        self.channels = {}
+        self.last_multicast_destination = None
+        self.requests = ThreadPoolExecutor(max_workers=16, thread_name_prefix="http-endpoint")
+
     def get_endpoint_status(self):
         return get_http_request_endpoint_status()
 
     def handle_dispatch(self, action, stream_id, msg_id, sub_targets, metadata=None):
-        if action in {"prepare_audio", "prepare_livepage"}:
+        if action not in {"prepare_audio", "prepare_livepage", "sendmsg"}:
+            return
+        has_audio = action != "sendmsg"
+        payload = dict(metadata or {})
+        if msg_id and "type" not in payload:
+            payload = {**(fetch_broadcast(msg_id) or {}), **payload}
+        has_visual = any(str(payload.get(key) or "").strip() for key in ("shortmessage", "longmessage", "image"))
+        payload.update(hasaudio=has_audio, hasvisual=has_visual)
+        audio_only = (has_audio or is_audio_type(payload.get("type"))) and not has_visual
+        rows = [
+            row for row in http_request_rows_for_targets(sub_targets)
+            if not (audio_only and row.get("include_audio_only") in (0, "0"))
+        ]
+        managed = {
+            row["id"]: row for row in rows if has_audio and HTTP_REQUEST_MULTICAST_RE.search(row.get("url") or "")
+        }
+        for row in rows:
+            if row["id"] not in managed:
+                self.requests.submit(self.dispatch_request, row, payload, stream_id)
+        if not has_audio:
+            return
+        if not managed:
             mark_ready(HTTP_REQUEST_MODULE, stream_id)
-        if action == "prepare_livepage":
             return
-        if action not in {"prepare_audio", "sendmsg"}:
-            return
-        rows = http_request_rows_for_targets(sub_targets)
-        if not rows:
-            if action == "prepare_audio":
-                mark_ready(HTTP_REQUEST_MODULE, stream_id)
-            return
-        threading.Thread(
-            target=self.dispatch_requests,
-            args=(stream_id, msg_id, rows, dict(metadata or {})),
-            daemon=True,
-        ).start()
-
-    def dispatch_requests(self, stream_id, msg_id, rows, metadata):
-        msg_type = str(metadata.get("type") or "").strip()
-        msg_type_lower = msg_type.lower()
-        if msg_type_lower in {"page", "liveaudio"}:
+        reserved = multicast_rtp_rows()
+        with self.lock:
+            with stream_states_lock:
+                dispatch_state = stream_states.get(stream_id)
+                if dispatch_state is None or dispatch_state.ending:
+                    return
+            starts = self.prepare_multicast(stream_id, managed.values(), payload, reserved)
+        done, pending = wait(starts, timeout=8.0)
+        for future in pending:
+            future.add_done_callback(lambda _, sid=stream_id: self.enable_ready_multicast(sid))
+        audio_ready = self.enable_ready_multicast(stream_id)
+        if len(managed) < len(rows) or has_visual or audio_ready or any(future.result() is False for future in done):
             mark_ready(HTTP_REQUEST_MODULE, stream_id)
-            return
-        has_text = bool(str(metadata.get("shortmessage") or "").strip() or str(metadata.get("longmessage") or "").strip())
-        if msg_type_lower == "audiomessage" and not has_text:
-            return
-        is_audio_only = msg_type_lower in ("audio", "audiomessage") or (
-            is_audio_type(msg_type) and not has_text
-        )
-        any_failed = False
-        conn = None
-        try:
-            conn = get_db_connection()
-            with conn.cursor() as cur:
-                for row in rows:
-                    iao = row.get("include_audio_only")
-                    if is_audio_only and not int(iao if iao is not None else 1):
-                        continue
-                    try:
-                        self.send_request(row, metadata, cur)
-                        log(f"http request sent endpoint={row.get('id')} stream={stream_id} msg={msg_id}")
-                    except Exception as exc:
-                        any_failed = True
-                        log(f"http request failed endpoint={row.get('id')} stream={stream_id} msg={msg_id}: {exc}")
-        except Exception as exc:
-            any_failed = True
-            log(f"http request dispatch error stream={stream_id} msg={msg_id}: {exc}")
-        finally:
-            if conn is not None:
-                conn.close()
-        if any_failed:
+        else:
             mark_failed(HTTP_REQUEST_MODULE, stream_id)
 
-    def send_request(self, row, metadata, cursor):
+    def enable_ready_multicast(self, stream_id):
+        ready = False
+        with self.lock:
+            if stream_id not in self.streams:
+                return False
+            for stream in self.channels.values():
+                if stream.closing or stream_id not in stream.stream_ids:
+                    continue
+                futures = [future for _, _, future in stream.requests.values()]
+                if all(future.done() for future in futures) and any(future.result() is True for future in futures):
+                    stream.send_enabled.set()
+                ready |= stream.send_enabled.is_set()
+        return ready
+
+    def prepare_multicast(self, stream_id, rows, metadata, reserved):
+        """Reserve destinations and schedule subscriptions with the runtime lock held."""
+        audience = frozenset(row["id"] for row in rows)
+        pending = {}
+        starts = []
+        state = MulticastRTPStreamState(stream_id)
+        self.streams[stream_id] = state
+        for row in rows:
+            endpoint_id = row["id"]
+            mode = row["simultaneous_mode"]
+            limits = HttpRequestMulticastRange(
+                *http_request_multicast_range(row["multicast_range_start"], row["multicast_range_end"]),
+                *http_request_multicast_port_range(
+                    row.get("multicast_port_start", HTTP_REQUEST_MULTICAST_PORT_RANGE[0]),
+                    row.get("multicast_port_end", HTTP_REQUEST_MULTICAST_PORT_RANGE[1]),
+                ),
+            )
+            blocked = any(
+                endpoint_id in stream.requests
+                and (mode == "deny" or stream.requests[endpoint_id][0]["simultaneous_mode"] == "deny")
+                and (stream.closing or stream.audiences != {audience}
+                     or stream.codec != row["multicast_codec"] or not limits.contains(stream.address, stream.port))
+                for stream in self.channels.values()
+            )
+            if blocked:
+                log(f"http multicast busy endpoint={endpoint_id} stream={stream_id}")
+                self.dispatch_visual(row, metadata, stream_id)
+                continue
+            pending[endpoint_id] = (row, limits)
+
+        for stream in sorted(self.channels.values(), key=lambda stream: stream.audiences != {audience}):
+            if stream.closing:
+                continue
+            matching_audience = stream.audiences == {audience}
+            can_mix = all(
+                row["simultaneous_mode"] == "mix" for row, _, _ in stream.requests.values()
+            )
+            compatible = [
+                endpoint_id for endpoint_id, (row, limits) in pending.items()
+                if row["multicast_codec"] == stream.codec and limits.contains(stream.address, stream.port)
+                and (matching_audience or (can_mix and row["simultaneous_mode"] == "mix"))
+            ]
+            if compatible:
+                subscribers = [pending.pop(endpoint_id)[0] for endpoint_id in compatible]
+                starts.extend(self.attach_multicast(stream, state, audience, subscribers, metadata))
+
+        used = {}
+        for row in reserved:
+            if row.get("address") and row.get("port"):
+                address = ipaddress.ip_address(row["address"])
+                if address.version == 4:
+                    used.setdefault(address, set()).add(int(row["port"]))
+        for stream in self.channels.values():
+            used.setdefault(stream.address, set()).add(stream.port)
+        while pending:
+            endpoint_id = min(pending, key=lambda key: (pending[key][1].last_address, pending[key][1].last_port))
+            row, limits = pending.pop(endpoint_id)
+            destination = limits.available_destination(used, self.last_multicast_destination)
+            if destination is None:
+                log(f"http multicast address or port range exhausted endpoint={endpoint_id} stream={stream_id}")
+                self.dispatch_visual(row, metadata, stream_id)
+                continue
+            codec = row["multicast_codec"]
+            subscribers = [row]
+            for key, (candidate, candidate_limits) in list(pending.items()):
+                if candidate["multicast_codec"] != codec:
+                    continue
+                shared_limits = limits.intersection(candidate_limits)
+                shared_destination = shared_limits.available_destination(used, self.last_multicast_destination)
+                if shared_destination is not None:
+                    limits, destination = shared_limits, shared_destination
+                    subscribers.append(pending.pop(key)[0])
+            address, port = destination
+            try:
+                stream = HttpRequestMulticast(address, port, codec, self.handle_multicast_event)
+            except (ValueError, OSError) as exc:
+                log(f"http multicast start failed stream={stream_id}: {exc}")
+                for candidate in subscribers:
+                    self.dispatch_visual(candidate, metadata, stream_id)
+                continue
+            self.channels[stream.channel.key] = stream
+            self.last_multicast_destination = destination
+            used.setdefault(address, set()).add(port)
+            starts.extend(self.attach_multicast(stream, state, audience, subscribers, metadata))
+        return starts
+
+    def attach_multicast(self, stream, state, audience, rows, metadata):
+        source = stream.channel.attach_source(state.stream_id)
+        if source is None:
+            for row in rows:
+                self.dispatch_visual(row, metadata, state.stream_id)
+            return []
+        stream.audiences.add(audience)
+        stream.stream_ids.add(state.stream_id)
+        state.add_source(stream.channel.key, source)
+        payload = {**metadata, "multicastip": str(stream.address), "multicastport": stream.port}
+        starts = []
+        for row in rows:
+            previous = stream.requests.get(row["id"])
+            if previous and not (previous[2].done() and previous[2].result() is not True):
+                starts.append(previous[2])
+                self.dispatch_visual(row, metadata, state.stream_id)
+                continue
+            future = self.requests.submit(self.start_multicast, stream, row, payload, state.stream_id, time.monotonic() + 7)
+            stream.requests[row["id"]] = (row, payload, future)
+            starts.append(future)
+        return starts
+
+    def start_multicast(self, stream, row, payload, stream_id, deadline):
+        if stream.closing or time.monotonic() >= deadline:
+            return None
+        delay_ms = http_request_multicast_delay_ms(
+            row.get("multicast_start_delay_ms", HTTP_REQUEST_MULTICAST_DELAY_MS)
+        )
+        sent = self.dispatch_request(row, payload, stream_id, start=True)
+        if sent:
+            stream.channel.stop_event.wait(delay_ms / 1000)
+        elif sent is None and not stream.closing:
+            self.dispatch_visual(row, payload, stream_id)
+        return sent
+
+    def dispatch_visual(self, row, metadata, stream_id):
+        if metadata["hasvisual"]:
+            payload = {**metadata, "hasaudio": False, "multicastip": "", "multicastport": ""}
+            self.requests.submit(self.dispatch_request, row, payload, stream_id)
+
+    def dispatch_request(self, row, metadata, stream_id, *, start=False, stop=False):
+        try:
+            conn = get_db_connection()
+            try:
+                with conn.cursor() as cur:
+                    sent = self.send_request(row, metadata, cur, start=start, stop=stop)
+            finally:
+                conn.close()
+            if sent:
+                action = "stop" if stop else "start" if start else "send"
+                log(f"http request {action} sent endpoint={row['id']} stream={stream_id}")
+            return sent
+        except Exception as exc:
+            log(f"http request failed endpoint={row['id']} stream={stream_id}: {exc}")
+            return None
+
+    def handle_multicast_event(self, action, channel_key, stream_id, channel):
+        if action not in {"finished", "close"}:
+            return
+        with self.lock:
+            stream = self.channels.get(channel_key)
+            if stream is None or stream.channel is not channel or stream.closing:
+                return
+            stream.stream_ids.discard(stream_id)
+            if action == "close" or not stream.stream_ids:
+                self.retire_multicast(stream)
+
+    def retire_multicast(self, stream):
+        stream.closing = True
+        stream.channel.stop()
+        threading.Thread(target=self.stop_multicast, args=(stream,), daemon=True).start()
+
+    def stop_multicast(self, stream):
+        stream.channel.thread.join()
+        wait([future for _, _, future in stream.requests.values()])
+        stops = [
+            self.requests.submit(self.dispatch_request, row, {**payload, "hasvisual": False}, stream.channel.key, stop=True)
+            for row, payload, future in stream.requests.values()
+            if row.get("audio_stop_url") and future.result() is not False
+        ]
+        wait(stops)
+        with self.lock:
+            self.channels.pop(stream.channel.key, None)
+
+    def send_request(self, row, metadata, cursor, *, start=False, stop=False):
         method = http_request_clean_method(row.get("method") or "POST")
-        url = http_request_expand_variables_with_cursor(row.get("url"), metadata or {}, cursor, location="url")
+        url = http_request_expand_variables_with_cursor(
+            row.get("audio_stop_url" if stop else "url"), metadata or {}, cursor, location="url"
+        )
         if not str(url or "").strip():
-            raise ValueError("URL is empty after variable expansion.")
+            return False
         headers = {"User-Agent": "OpenPagingServer"}
         for item in sip_clean_headers(row.get("headers_json")):
             name = http_request_expand_variables_with_cursor(item.get("name"), metadata or {}, cursor, space_format="_").strip()
@@ -9859,9 +10320,12 @@ class BuiltinHttpRequestModule:
             api_header_value = http_request_expand_variables_with_cursor(row.get("auth_header_value"), metadata or {}, cursor, location="header")
             if api_header_name and ":" not in api_header_name and "\r" not in api_header_name and "\n" not in api_header_name and "\r" not in api_header_value and "\n" not in api_header_value:
                 headers[api_header_name] = api_header_value
-        body = http_request_expand_variables_with_cursor(row.get("body"), metadata or {}, cursor)
+        body = "" if stop else http_request_expand_variables_with_cursor(row.get("body"), metadata or {}, cursor)
         body_bytes = body.encode("utf-8") if body != "" else None
         timeout = http_request_clean_timeout(row.get("timeout"))
+        if start:
+            delay_ms = row.get("multicast_start_delay_ms", HTTP_REQUEST_MULTICAST_DELAY_MS)
+            timeout = min(timeout, 7 - http_request_multicast_delay_ms(delay_ms) / 1000)
         request_obj = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
         if auth_type == "basic":
             credentials = f"{str(row.get('auth_username') or '')}:{str(row.get('auth_password') or '')}"
@@ -9884,6 +10348,9 @@ class BuiltinHttpRequestModule:
                 status_code = int(getattr(response, "status", 0) or response.getcode() or 0)
                 if status_code >= 400:
                     raise RuntimeError(f"HTTP {status_code}")
+                if urllib.parse.urlsplit(url).path in {"/broadcast", "/signmsg"}:
+                    http_request_check_speaker_response(response)
+                return True
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"HTTP {exc.code} {exc.reason}") from exc
         except urllib.error.URLError as exc:
@@ -9894,13 +10361,41 @@ class BuiltinHttpRequestModule:
             raise RuntimeError(str(exc) or "request failed") from exc
 
     def receive_audio(self, chunk, stream_id):
-        pass
+        with self.lock:
+            state = self.streams.get(stream_id)
+        if state is not None:
+            state.receive_audio(chunk)
 
     def end_stream(self, stream_id):
-        pass
+        with self.lock:
+            state = self.streams.pop(stream_id, None)
+        if state is not None:
+            state.close()
 
     def shutdown(self):
-        pass
+        with self.lock:
+            self.streams.clear()
+            for stream in self.channels.values():
+                if not stream.closing:
+                    self.retire_multicast(stream)
+
+
+def http_request_check_speaker_response(response):
+    content_type = response.headers.get_content_type()
+    if content_type not in {"text/xml", "application/xml"}:
+        return
+    try:
+        root = ET.fromstring(response.read(16384))
+    except ET.ParseError:
+        return
+    if root.tag.casefold() not in {"speakerresponse", "ipspeakerresponse"}:
+        return
+    for element in root:
+        if element.tag.casefold() == "error":
+            code = element.get("code", "").strip()
+            description = " ".join(element.get("description", "").split())
+            detail = " ".join(part for part in (code, description) if part)[:180]
+            raise RuntimeError(f"Speaker rejected the request ({detail})" if detail else "Speaker rejected the request")
 
 
 SERVICE_MONITOR_PRIORITIES = ("Low", "Normal", "High", "Emergency")
@@ -14654,6 +15149,10 @@ def mark_failed(module_name, stream_id):
 
 
 def finish_stream(stream_id, stopped=False):
+    with stream_states_lock:
+        state = stream_states.get(stream_id)
+        if state is not None:
+            state.ending = True
     with loaded_modules_lock:
         modules_snapshot = list(loaded_modules.items())
     log(f"finish_stream stream={stream_id} modules={[name for name, _ in modules_snapshot]}")
@@ -15232,6 +15731,10 @@ def finish_claimed_broadcast_delivery(stream_id, broadcast_id, source):
             mark_active_broadcast_delivery(broadcast_id, "failed")
             log(f"{source} dispatch_failed broadcast={broadcast_id} stream={stream_id}")
     finally:
+        with stream_states_lock:
+            unfinished = stream_id in stream_states
+        if unfinished:
+            finish_stream(stream_id, stopped=True)
         with broadcast_delivery_lock:
             broadcast_delivery_ids.discard(broadcast_id)
 
@@ -15696,6 +16199,7 @@ def handle_list_endpoint_modules(conn):
 
 
 def handle_ipc_client(conn):
+    parts = []
     try:
         line = recv_line(conn)
         if not line:
@@ -15822,5 +16326,10 @@ def handle_ipc_client(conn):
             conn.sendall(b"ERROR\n")
     except Exception as exc:
         log(f"IPC connection handler error: {exc}")
+        if len(parts) >= 4 and parts[0] in {"PREPARE", "PREPAREPCM", "PREPARELIVE", "PREPARELIVEPCM"}:
+            with stream_states_lock:
+                unfinished = parts[1] in stream_states
+            if unfinished:
+                finish_stream(parts[1], stopped=True)
     finally:
         conn.close()

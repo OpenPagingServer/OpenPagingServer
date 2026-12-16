@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import threading
 import time
@@ -12,6 +13,8 @@ import endpoints
 from group_features import apply_all_recipients_policy
 from broadcasts import (
     image_web_url,
+    normalize_message_expiration_value,
+    public_message_values,
     create_custom_broadcast,
     expire_any_message_rule_broadcasts,
     expire_message_rule_broadcasts,
@@ -23,11 +26,37 @@ from srv.web.app import (
     create_broadcast,
     db,
     ensure_api_token_schema,
+    ensure_identity_access_schema,
     ensure_message_vendor_schema,
+    can_access_page,
+    can_create_messages,
+    can_delete_messages,
+    can_edit_messages,
+    can_manage_broadcasts,
+    can_manage_groups,
+    can_manage_messages,
+    can_send_messages,
+    accessible_group_ids_for_user,
+    accessible_message_ids_for_user,
+    delete_message_access_records,
+    demo_mode_enabled,
+    execute,
+    filter_group_rows_for_user,
+    filter_message_rows_for_user,
+    asset_filename,
+    asset_path,
+    next_message_id,
     query_all,
     query_one,
+    table_columns,
+    user_can_access_asset,
+    user_can_access_group,
+    user_can_access_message,
     verify_api_token_value,
 )
+from srv.broadcast_engagement import normalize_form
+from srv.web.font_support import normalize_message_font
+from srv.web.pages.messages.form_common import message_icon_asset_metadata
 
 
 from srv import filter_developer_log
@@ -160,7 +189,8 @@ def current_token():
     rows = query_all(
         """
         SELECT
-            t.id, t.user_id, t.token_hash, t.expires_at, u.username, u.role
+            t.id, t.user_id, t.token_hash, t.expires_at, u.username, u.role,
+            u.adminperm, u.userperm, u.restrict_messages, u.restrict_groups
         FROM api_tokens t
         JOIN users u ON u.id = t.user_id
         ORDER BY t.created_at DESC, t.id DESC
@@ -234,6 +264,30 @@ def validate_groups(group_value):
     if missing:
         return "", "Group not found: " + ", ".join(missing)
     return groups, ""
+
+
+def token_can_target_groups(token, group_value):
+    allowed = accessible_group_ids_for_user(token)
+    if allowed is None:
+        return True
+    if group_value == "0":
+        return False
+    return all(user_can_access_group(token, group_id) for group_id in group_value.split("."))
+
+
+def token_can_view_broadcast(token, broadcast_row):
+    allowed_groups = accessible_group_ids_for_user(token)
+    if allowed_groups is not None:
+        group_ids = {
+            part.strip()
+            for part in str(broadcast_row.get("groups") or "").replace(",", ".").split(".")
+            if part.strip()
+        }
+        if "0" not in group_ids and not group_ids.intersection(allowed_groups):
+            return False
+    allowed_messages = accessible_message_ids_for_user(token)
+    message_id = str(broadcast_row.get("template_id") or "").strip()
+    return not message_id or allowed_messages is None or message_id in allowed_messages
 
 
 def resolve_module(payload):
@@ -324,6 +378,160 @@ def create_api_custom_broadcast(values, groups, sender):
         conn.close()
 
 
+def message_payload_values(payload, token, existing=None):
+    existing = existing or {}
+    columns = table_columns("messages")
+    values = {}
+    supported_fields = {
+        "name", "type", "shortmessage", "longmessage", "audio", "image", "icon",
+        "color", "expires", "priority", "font", "public_message", "response_form",
+        "vendor_specific",
+    }
+    unsupported_fields = set(payload) - supported_fields
+    if unsupported_fields:
+        raise ValueError("Unsupported message fields: " + ", ".join(sorted(unsupported_fields)))
+    string_fields = {
+        "name", "shortmessage", "longmessage", "image", "icon", "color",
+        "expires", "priority", "font",
+    }
+    for field in string_fields:
+        if field not in payload:
+            continue
+        value = payload[field]
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise ValueError(f"{field} must be a string")
+        values[field] = value.strip() if field in {"name", "image", "icon", "color", "expires", "priority", "font"} else value
+
+    if "audio" in payload:
+        audio = payload["audio"]
+        if isinstance(audio, (list, tuple)):
+            if not all(isinstance(item, str) for item in audio):
+                raise ValueError("audio entries must be strings")
+            audio = ":".join(item.strip() for item in audio if item.strip())
+        elif audio is None:
+            audio = ""
+        elif not isinstance(audio, str):
+            raise ValueError("audio must be a string or an array of strings")
+        values["audio"] = audio
+
+    if "type" in payload:
+        message_type = payload["type"]
+        allowed_types = {"text", "audio", "text+audio"}
+        if not isinstance(message_type, str) or message_type not in allowed_types:
+            raise ValueError("type must be text, audio, or text+audio")
+        values["type"] = message_type
+
+    if "name" in values and (not values["name"] or len(values["name"]) > 255):
+        raise ValueError("name is required and must be 255 characters or fewer")
+    if "priority" in values and values["priority"] not in VALID_PRIORITIES:
+        raise ValueError("priority must be one of " + ", ".join(sorted(VALID_PRIORITIES)))
+    if "color" in values:
+        color = values["color"].lstrip("#").upper()
+        if color and (len(color) != 6 or any(char not in "0123456789ABCDEF" for char in color)):
+            raise ValueError("color must be a 6 character hex value")
+        values["color"] = color
+    if "expires" in values:
+        values["expires"] = normalize_message_expiration_value(values["expires"]) or "manual"
+    if "font" in values:
+        font = normalize_message_font(values["font"])
+        if values["font"] and not font:
+            raise ValueError("font is not supported")
+        values["font"] = font
+
+    for field in ("image", "icon"):
+        if field not in values or not values[field]:
+            continue
+        value = values[field]
+        if field == "image" and image_web_url(value):
+            continue
+        if any(char in value for char in "/\\:"):
+            raise ValueError(f"{field} must be an asset name" + (" or web URL" if field == "image" else ""))
+        asset_name = asset_filename(value)
+        path = asset_path(asset_name) if asset_name else None
+        if not path or not path.is_file() or not user_can_access_asset(token, path.name):
+            raise ValueError(f"{field} asset is unavailable")
+        metadata = message_icon_asset_metadata(Path(path), image=field == "image")
+        if not metadata.get("supported"):
+            raise ValueError(metadata.get("reason") or f"{field} asset is unsupported")
+        values[field] = path.name
+
+    if "public_message" in payload:
+        public_message = payload["public_message"]
+        if public_message is None:
+            values["public_message"] = None
+        elif isinstance(public_message, dict):
+            if set(public_message) - {"shortmessage", "longmessage", "audio", "icon", "image", "font", "color"}:
+                raise ValueError("public_message contains unsupported fields")
+            if not all(isinstance(value, str) for value in public_message.values()):
+                raise ValueError("public_message values must be strings")
+            values["public_message"] = json.dumps(
+                public_message,
+                ensure_ascii=False,
+            )
+        elif isinstance(public_message, str) and public_message_values(public_message) is not None:
+            values["public_message"] = public_message
+        else:
+            raise ValueError("public_message must be an object or a valid public-message JSON string")
+
+    if "response_form" in payload:
+        response_form = payload["response_form"]
+        if isinstance(response_form, str):
+            if len(response_form) > 65536:
+                raise ValueError("response_form is too large")
+            try:
+                response_form = json.loads(response_form)
+            except ValueError:
+                raise ValueError("response_form must be valid JSON") from None
+        normalized = normalize_form(response_form)
+        values["response_form"] = json.dumps(normalized, ensure_ascii=False) if normalized else None
+
+    if "vendor_specific" in payload:
+        values["vendor_specific"] = request_vendor_specific(payload) or ""
+
+    has_media_fields = any(field in payload for field in ("audio", "shortmessage", "longmessage", "image"))
+    if existing:
+        combined = {**existing, **values}
+        if has_media_fields or "type" in values:
+            has_audio = bool(combined.get("audio"))
+            has_text = bool(
+                str(combined.get("shortmessage") or "").strip()
+                or str(combined.get("longmessage") or "").strip()
+                or str(combined.get("image") or "").strip()
+            )
+            if not has_audio and not has_text:
+                raise ValueError("Enter a message or add audio or an image")
+            derived_type = "text+audio" if has_audio and has_text else ("audio" if has_audio else "text")
+            if "type" in values and values["type"] != derived_type:
+                raise ValueError("type must match the message's text and audio content")
+            if "type" not in values and str(existing.get("type") or "") in {"text", "audio", "text+audio"}:
+                values["type"] = derived_type
+    elif "type" in columns:
+        has_audio = bool(values.get("audio"))
+        has_text = bool(
+            str(values.get("shortmessage") or "").strip()
+            or str(values.get("longmessage") or "").strip()
+            or str(values.get("image") or "").strip()
+        )
+        if not has_audio and not has_text:
+            raise ValueError("Enter a message or add audio or an image")
+        derived_type = "text+audio" if has_audio and has_text else ("audio" if has_audio else "text")
+        if "type" in values and values["type"] != derived_type:
+            raise ValueError("type must match the message's text and audio content")
+        values["type"] = derived_type
+
+    if not existing and not values.get("name"):
+        raise ValueError("name is required")
+    if not existing:
+        values.setdefault("expires", "manual")
+        values.setdefault("priority", "Normal")
+        values.setdefault("vendor_specific", "")
+    if values and not (values.keys() & columns):
+        raise ValueError("No supported message fields were provided")
+    return values
+
+
 @app.errorhandler(404)
 def not_found(_exc):
     return jsonify(error="Not found"), 404
@@ -344,6 +552,8 @@ def messages():
     token = require_token()
     if not isinstance(token, dict):
         return token
+    if not (can_send_messages(token) or can_manage_messages(token)):
+        return jsonify(error="Forbidden"), 403
     ensure_message_vendor_schema()
     rows = query_all(
         """
@@ -352,7 +562,7 @@ def messages():
         ORDER BY name ASC
         """
     )
-    return jsonify(messages=rows)
+    return jsonify(messages=filter_message_rows_for_user(token, rows))
 
 
 @app.route("/groups")
@@ -360,8 +570,109 @@ def groups():
     token = require_token()
     if not isinstance(token, dict):
         return token
+    if not (can_send_messages(token) or can_manage_groups(token)):
+        return jsonify(error="Forbidden"), 403
     rows = query_all("SELECT id, name, members FROM `groups` ORDER BY name ASC")
-    return jsonify(groups=rows)
+    return jsonify(groups=filter_group_rows_for_user(token, rows))
+
+
+@app.route("/messages/<message_id>")
+def message(message_id):
+    token = require_token()
+    if not isinstance(token, dict):
+        return token
+    if not (can_send_messages(token) or can_manage_messages(token)):
+        return jsonify(error="Forbidden"), 403
+    ensure_message_vendor_schema()
+    row = query_one("SELECT * FROM messages WHERE messageid=%s LIMIT 1", (message_id,))
+    if not row:
+        return jsonify(error="Message not found"), 404
+    if not user_can_access_message(token, message_id):
+        return jsonify(error="Forbidden"), 403
+    return jsonify(message=row)
+
+
+@app.route("/messages", methods=["POST"])
+def create_message():
+    token = require_token()
+    if not isinstance(token, dict):
+        return token
+    if not can_create_messages(token):
+        return jsonify(error="Forbidden"), 403
+    if demo_mode_enabled():
+        return jsonify(error="Message changes are unavailable in Demo Mode"), 403
+    payload = payload_dict()
+    try:
+        ensure_message_vendor_schema()
+        ensure_identity_access_schema()
+        values = message_payload_values(payload, token)
+    except (RuntimeError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+    columns = table_columns("messages")
+    values["messageid"] = next_message_id()
+    if "owner_user_id" in columns:
+        values["owner_user_id"] = token.get("user_id")
+    insert = {key: value for key, value in values.items() if key in columns}
+    if not {"messageid", "name"}.issubset(insert):
+        return jsonify(error="Message storage is missing required fields"), 500
+    execute(
+        f"INSERT INTO messages ({', '.join('`' + key + '`' for key in insert)}) "
+        f"VALUES ({', '.join(['%s'] * len(insert))})",
+        tuple(insert.values()),
+    )
+    return jsonify(status="created", message_id=str(values["messageid"])), 201
+
+
+@app.route("/messages/<message_id>", methods=["PATCH"])
+def edit_message(message_id):
+    token = require_token()
+    if not isinstance(token, dict):
+        return token
+    if not can_edit_messages(token):
+        return jsonify(error="Forbidden"), 403
+    if demo_mode_enabled():
+        return jsonify(error="Message changes are unavailable in Demo Mode"), 403
+    ensure_message_vendor_schema()
+    row = query_one("SELECT * FROM messages WHERE messageid=%s LIMIT 1", (message_id,))
+    if not row:
+        return jsonify(error="Message not found"), 404
+    if not user_can_access_message(token, message_id):
+        return jsonify(error="Forbidden"), 403
+    try:
+        values = message_payload_values(payload_dict(), token, existing=row)
+    except (RuntimeError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+    if not values:
+        return jsonify(error="At least one supported message field is required"), 400
+    columns = table_columns("messages")
+    updates = {key: value for key, value in values.items() if key in columns}
+    if not updates:
+        return jsonify(error="No supported message fields were provided"), 400
+    execute(
+        f"UPDATE messages SET {', '.join('`' + key + '`=%s' for key in updates)} WHERE messageid=%s",
+        tuple(updates.values()) + (message_id,),
+    )
+    return jsonify(status="updated", message_id=message_id)
+
+
+@app.route("/messages/<message_id>", methods=["DELETE"])
+def delete_message(message_id):
+    token = require_token()
+    if not isinstance(token, dict):
+        return token
+    if not can_delete_messages(token):
+        return jsonify(error="Forbidden"), 403
+    if demo_mode_enabled():
+        return jsonify(error="Message changes are unavailable in Demo Mode"), 403
+    ensure_identity_access_schema()
+    row = query_one("SELECT messageid FROM messages WHERE messageid=%s LIMIT 1", (message_id,))
+    if not row:
+        return jsonify(error="Message not found"), 404
+    if not user_can_access_message(token, message_id):
+        return jsonify(error="Forbidden"), 403
+    delete_message_access_records(message_id)
+    execute("DELETE FROM messages WHERE messageid=%s", (message_id,))
+    return jsonify(status="deleted", message_id=message_id)
 
 
 @app.route("/broadcasts")
@@ -369,6 +680,8 @@ def broadcasts():
     token = require_token()
     if not isinstance(token, dict):
         return token
+    if not (can_access_page(token, "history") or can_manage_broadcasts(token)):
+        return jsonify(error="Forbidden"), 403
     try:
         limit = int(request.args.get("limit", "50"))
         offset = int(request.args.get("offset", "0"))
@@ -388,7 +701,8 @@ def broadcasts():
         """,
         (limit, offset),
     )
-    return jsonify(broadcasts=rows, limit=limit, offset=offset)
+    visible_rows = [row for row in rows if token_can_view_broadcast(token, row)]
+    return jsonify(broadcasts=visible_rows, limit=limit, offset=offset)
 
 
 @app.route("/broadcasts/<broadcast_id>")
@@ -396,6 +710,8 @@ def broadcast(broadcast_id):
     token = require_token()
     if not isinstance(token, dict):
         return token
+    if not (can_access_page(token, "history") or can_manage_broadcasts(token)):
+        return jsonify(error="Forbidden"), 403
     row = query_one(
         """
         SELECT id, name, shortmessage, longmessage, type, priority, sender,
@@ -408,7 +724,33 @@ def broadcast(broadcast_id):
     )
     if not row:
         return jsonify(error="Broadcast not found"), 404
+    if not token_can_view_broadcast(token, row):
+        return jsonify(error="Broadcast not found"), 404
     return jsonify(broadcast=row)
+
+
+@app.route("/history")
+def history():
+    token = require_token()
+    if not isinstance(token, dict):
+        return token
+    if not can_access_page(token, "history"):
+        return jsonify(error="Forbidden"), 403
+    try:
+        limit = int(request.args.get("limit", "50"))
+        offset = int(request.args.get("offset", "0"))
+    except (TypeError, ValueError):
+        return jsonify(error="limit and offset must be integers"), 400
+    if limit < 1 or limit > 100:
+        return jsonify(error="limit must be between 1 and 100"), 400
+    if offset < 0:
+        return jsonify(error="offset must not be negative"), 400
+    rows = query_all(
+        "SELECT timestamp, message, icon FROM history "
+        "ORDER BY timestamp DESC LIMIT %s OFFSET %s",
+        (limit, offset),
+    )
+    return jsonify(history=rows, limit=limit, offset=offset)
 
 
 @app.route("/endpoint-modules")
@@ -440,6 +782,8 @@ def send_message():
     token = require_token()
     if not isinstance(token, dict):
         return token
+    if not can_send_messages(token):
+        return jsonify(error="Forbidden"), 403
     payload = payload_dict()
     module_id, module_error = resolve_module(payload)
     if module_error:
@@ -454,11 +798,15 @@ def send_message():
     group_id, group_error = validate_groups(payload.get("group_id") or payload.get("groups") or payload.get("group_ids"))
     if group_error:
         return jsonify(error=group_error), 400
+    if not token_can_target_groups(token, group_id):
+        return jsonify(error="Forbidden: one or more recipient groups are not accessible to this user"), 403
     if not message_id:
         return send_custom_message_payload(payload, token, module_id, sender, group_id)
     message = query_one("SELECT messageid, name FROM messages WHERE messageid=%s LIMIT 1", (message_id,))
     if not message:
         return jsonify(error="Message not found"), 404
+    if not user_can_access_message(token, message_id):
+        return jsonify(error="Forbidden"), 403
     ensure_message_vendor_schema()
     priority, priority_error = request_priority(payload)
     if priority_error:
@@ -526,6 +874,8 @@ def send_custom_message():
     token = require_token()
     if not isinstance(token, dict):
         return token
+    if not can_send_messages(token):
+        return jsonify(error="Forbidden"), 403
     payload = payload_dict()
     module_id, module_error = resolve_module(payload)
     if module_error:
@@ -539,6 +889,8 @@ def send_custom_message():
     group_id, group_error = validate_groups(payload.get("group_id") or payload.get("groups") or payload.get("group_ids"))
     if group_error:
         return jsonify(error=group_error), 400
+    if not token_can_target_groups(token, group_id):
+        return jsonify(error="Forbidden: one or more recipient groups are not accessible to this user"), 403
     return send_custom_message_payload(payload, token, module_id, sender, group_id)
 
 

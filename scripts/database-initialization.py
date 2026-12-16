@@ -445,7 +445,7 @@ def execute_schema(cursor):
         """
         CREATE TABLE IF NOT EXISTS broadcasts (
             id VARCHAR(100) DEFAULT NULL,
-            shortmessage VARCHAR(100) DEFAULT NULL,
+            shortmessage TEXT DEFAULT NULL,
             longmessage TEXT DEFAULT NULL,
             icon VARCHAR(100) DEFAULT NULL,
             color VARCHAR(100) DEFAULT NULL,

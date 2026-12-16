@@ -48,7 +48,6 @@ def usb_call(package, command):
     if device is None:
         raise ValueError("The selected USB device is unavailable or outside the plugin's allowlist.")
     try:
-        # Verify identity on the opened handle before issuing a plugin-selected transfer.
         descriptor = device.ctrl_transfer(0x80, 6, 0x0100, 0, 18, timeout=TIMEOUT_MS)
         if (len(descriptor) != 18 or descriptor[1] != 1
                 or struct.unpack_from("<HH", descriptor, 8) != (device.idVendor, device.idProduct)):

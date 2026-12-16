@@ -76,6 +76,18 @@ def get_db_connection():
     )
 
 
+def ensure_broadcast_shortmessage_schema():
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SHOW COLUMNS FROM broadcasts LIKE 'shortmessage'")
+            column = cursor.fetchone()
+            if column and column[1].lower().startswith("varchar("):
+                cursor.execute("ALTER TABLE broadcasts MODIFY COLUMN shortmessage TEXT DEFAULT NULL")
+    finally:
+        conn.close()
+
+
 def sync_bell_worker():
     global belld_proc
     try:
@@ -1166,6 +1178,9 @@ def main():
     global scheduled_plugins_proc
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
+
+    if all([DB_HOST, DB_USER, DB_NAME]):
+        ensure_broadcast_shortmessage_schema()
 
     import sip.index as sip_module
     from srv import plugin_sip, plugin_sound
