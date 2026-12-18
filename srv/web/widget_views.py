@@ -25,6 +25,7 @@ ASSETS = {
     "web-widget.js": "web-widget.js",
     "web-widget-frame.js": "web-widget-frame.js",
     "web-widget.css": "web-widget.css",
+    "material-buttons.css": "material-buttons.css",
     "roboto/Roboto.ttf": "roboto/Roboto.ttf",
     "fontawesome/css/all.min.css": "fontawesome/css/all.min.css",
     "fontawesome/webfonts/fa-solid-900.woff2": "fontawesome/webfonts/fa-solid-900.woff2",
@@ -140,6 +141,7 @@ def register_widget_routes(app, *, db, query_one, query_all, assets, asset_path,
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title><link rel="stylesheet" href="{ASSET_URL}/web-widget.css">
+<link rel="stylesheet" href="{ASSET_URL}/material-buttons.css">
 <link rel="stylesheet" href="{ASSET_URL}/fontawesome/css/all.min.css">{custom_styles}
 <script defer src="{ASSET_URL}/web-widget-frame.js"></script>
 </head>

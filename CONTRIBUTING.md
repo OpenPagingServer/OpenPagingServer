@@ -36,6 +36,40 @@ Please provide as much context as possible. Including how you found the bug and 
 1. You must have be the author or have the right to use the content.
 1. By contributing, you agree that the content you contribute will be provided under the Open Paging Server project's license (GPL 2.0).
 
+## Plugin dashboard widgets
+
+Plugins using API 1 can declare dashboard widgets in `manifest.xml`. Widgets appear in the dashboard's Add widget menu for signed-in users with access to the enabled plugin. Each user can add, move, resize, rename and remove them from their personal layout.
+
+```xml
+<user-permissions>
+    <permission id="view-status" label="View service status" />
+</user-permissions>
+<widgets>
+    <widget id="status" title="Service status" roles="admin user" permission="view-status" />
+</widgets>
+```
+
+The `id` must be unique within the plugin's widgets. The `roles` attribute defaults to `admin`, and the optional `permission` must refer to a declared plugin user permission. Administrators have access to all widgets in enabled plugins. A plugin may declare widgets without declaring pages.
+
+When a widget is displayed, the host invokes `ops_handle` with a JSON event such as the following.
+
+```json
+{"widget":"status","method":"GET","fields":{},"user":{"role":"user","permissions":["view-status"]}}
+```
+
+Return a JSON object with any of the following fields.
+
+```json
+{
+  "summary": [{"label":"Service","value":"Online","detail":"Last check completed"}],
+  "paragraphs": ["All services are operational."],
+  "links": ["details"],
+  "refresh_seconds": 30
+}
+```
+
+The host renders summary cards and plain text, and resolves `links` to accessible plugin pages by their IDs. Widget requests use the same GET host operations and user permissions as plugin pages. The refresh interval defaults to 60 seconds and accepts whole numbers from 15 through 300. Removing a widget stops its refresh requests.
+
 ## Questions, Comments, Concerns? Contact the Open Paging Server project.
 
 Email: contact@openpagingserver.org

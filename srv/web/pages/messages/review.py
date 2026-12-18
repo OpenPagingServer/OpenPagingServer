@@ -288,7 +288,12 @@ def render_review(user, token, review, groups):
     edit_link = ""
     if review["draft"] is not None:
         edit_url = message_url("/messages/custom", return_path, draft=token)
-        edit_link = f'<a href="{h(edit_url)}">Edit message</a>'
+        edit_onclick = h(f"window.location.href={json.dumps(edit_url)}")
+        edit_link = (
+            f'<button type="button" class="btn-edit" '
+            f'onclick="{edit_onclick}">'
+            '<i class="fa-solid fa-pen-to-square" aria-hidden="true"></i>Edit Message</button>'
+        )
     card = _cards_html(
         [{**record, "expires": None}], preview=True, image_url=review_url(token, media="image"),
         audio_preview=review_audio_button(token, record),

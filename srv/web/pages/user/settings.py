@@ -35,6 +35,7 @@ def notification_csrf_token():
 def notification_panel(user_id, email_enabled):
     prefs = saved_notification_preferences(user_id)
     csrf = notification_csrf_token()
+    demo_form_attr = ' onsubmit="openDemoModePopup(\'user-settings\'); return false;"' if demo_mode_enabled() else ""
     headers = "".join(
         f'<th scope="col"><i class="fa-solid fa-{icon}" aria-hidden="true"></i> {label}</th>'
         for _, label, icon in NOTIFICATION_CHANNELS
@@ -61,7 +62,7 @@ def notification_panel(user_id, email_enabled):
     </style>
     <section class="card">
       <h2>Notifications</h2>
-      <form method="post" action="/user/settings?tab=notifications">
+      <form method="post" action="/user/settings?tab=notifications"{demo_form_attr}>
         <input type="hidden" name="action" value="save_notifications">
         <input type="hidden" name="csrf" value="{h(csrf)}">
         <div class="notification-grid-wrap"><table class="notification-grid">
@@ -419,6 +420,13 @@ def handle_request():
 
     if request.method == "POST":
         action = str(request.form.get("action") or "").strip()
+        if demo_mode_enabled():
+            current_logout = (
+                action == "logout_current_session"
+                and request.form.get("session_id") == session.get("web_session_id")
+            )
+            if action != "save_low_data_mode" and not current_logout:
+                return demo_mode_iframe_html("user-settings"), 403
         if action == "save_notifications":
             supplied_token = request.form.get("csrf", "")
             if forced_password_change or not hmac.compare_digest(
@@ -450,8 +458,6 @@ def handle_request():
             active_tab = "general"
         if active_tab == "sessions":
             history_limit = session_history_limit_value(request.form.get("limit") or history_limit)
-        if demo_mode_enabled() and action in {"change_password", "create_api_token", "delete_api_token"}:
-            return demo_mode_iframe_html("user-settings")
         if action == "save_style":
             theme = str(request.form.get("theme") or "system").strip().lower()
             accent_color = str(request.form.get("accent_color") or "orange").strip().lower()
@@ -655,7 +661,6 @@ def handle_request():
     custom_css_allowed = str(ctx["settings"].get("allow_user_custom_css", "0")) == "1"
     accent_choices = (
         ("orange", "Open Paging Orange (Default)", "#C8654C"),
-        ("generated-purple", "Generated Purple", "#BB86FC"),
         ("blue", "Private-equity Blue", "#1976D2"),
         ("blue-green", "Calm Blue-Green", "#00897B"),
         ("green", "Go Green", "#388E3C"),
@@ -700,7 +705,7 @@ def handle_request():
     general_panel += f"""
     <div class="card">
         <h2>Style</h2>
-        <form class="style-form" method="POST" action="/user/settings">
+        <form class="style-form" method="POST" action="/user/settings"{demo_form_attr}>
             <input type="hidden" name="action" value="save_style">
             <input type="hidden" name="tab" value="general">
             <div class="field">
@@ -745,13 +750,14 @@ def handle_request():
     api_panel = ""
     if api_enabled:
         token_rows = fetch_api_tokens(user.get("id"))
+        delete_token_form_attr = demo_form_attr or ' onsubmit="return confirm(\'Delete this API key? This action cannot be undone.\');"'
         token_items = "".join(
             f"""<div class="token-item">
                 <div class="token-head">
                     <div>
                         <div class="token-name">{h(row.get("token_label") or "Untitled key")}</div>
                     </div>
-                    <form method="POST" action="/user/settings" onsubmit="return confirm('Delete this API key? This action cannot be undone.');">
+                    <form method="POST" action="/user/settings"{delete_token_form_attr}>
                         <input type="hidden" name="action" value="delete_api_token">
                         <input type="hidden" name="tab" value="api-keys">
                         <input type="hidden" name="api_token_id" value="{h(row.get('id'))}">
@@ -917,7 +923,7 @@ def handle_request():
                     <div class="session-cell" data-label="IP Address">{h(row.get("ip") or "Unknown")}</div>
                     <div class="session-cell" data-label="Client">{h(session_agent_label(row))}</div>
                     <div class="session-actions" data-label="Actions">
-                        <form method="POST" action="/user/settings">
+                        <form method="POST" action="/user/settings"{demo_form_attr if not is_current else ""}>
                             <input type="hidden" name="action" value="{action_name}">
                             <input type="hidden" name="tab" value="sessions">
                             <input type="hidden" name="limit" value="{h(history_limit)}">

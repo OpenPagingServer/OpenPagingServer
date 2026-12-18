@@ -1381,6 +1381,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const remove = document.getElementById('chromeosDeleteKey');
         const status = document.getElementById('chromeosKeyStatus');
         async function updateKey(action) {
+            if (blockDemoSettingsChange()) return;
             const data = new FormData();
             data.append('chromeos_key_action', action);
             data.append('chromeos_settings_csrf', chromeosAutoLogin.form.elements.chromeos_settings_csrf.value);
@@ -1406,7 +1407,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 upload.disabled = remove.disabled = false;
             }
         }
-        upload.addEventListener('click', () => file.click());
+        upload.addEventListener('click', () => { if (!blockDemoSettingsChange()) file.click(); });
         file.addEventListener('change', () => { if (file.files.length) updateKey('upload'); });
         remove.addEventListener('click', () => updateKey('delete'));
     }
@@ -1420,6 +1421,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const remove = document.getElementById('kerberosDeleteKeytab');
         const status = document.getElementById('kerberosKeytabStatus');
         async function updateKeytab(action) {
+            if (blockDemoSettingsChange()) return;
             const data = new FormData();
             data.append('kerberos_key_action', action);
             data.append('chromeos_settings_csrf', kerberosAutoLogin.form.elements.chromeos_settings_csrf.value);
@@ -1448,6 +1450,7 @@ document.addEventListener('DOMContentLoaded', function() {
             }
         }
         upload.addEventListener('click', () => {
+            if (blockDemoSettingsChange()) return;
             if (!document.getElementById('kerberosSpn').value.trim() || !document.getElementById('kerberosRealm').value.trim()) {
                 status.textContent = 'Enter the realm and SPN before uploading its keytab.';
                 return;
@@ -2259,10 +2262,7 @@ document.addEventListener('DOMContentLoaded', function() {
     postSettings('identitySettingsForm','saveIdentityBtn','save-status','Settings saved successfully.', true);
     const resetButton = document.getElementById('resetIdentityBtn');
     resetButton?.addEventListener('click', async () => {
-        if (window.openDemoModePopup && document.querySelector('[data-demo-mode="1"]')) {
-            openDemoModePopup('settings');
-            return;
-        }
+        if (blockDemoSettingsChange()) return;
         if (!window.confirm('Clear all synced users and reset SSO settings? This cannot be undone.')) return;
         const status = document.getElementById('save-status');
         const detail = document.getElementById('resetIdentityDetail');
@@ -2319,6 +2319,7 @@ document.addEventListener('DOMContentLoaded', function() {
         setInterval(refreshSyncActivity, 5000);
     }
     syncButton.addEventListener('click', async () => {
+        if (blockDemoSettingsChange()) return;
         const status = document.getElementById('ldapSyncStatus');
         syncButton.disabled = true;
         status.textContent = 'Syncing directory users…';

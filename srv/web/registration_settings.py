@@ -43,11 +43,22 @@ def normalize(form, config, valid_ids):
         }
     default = _access(access, valid_ids, active_plugin_keys, role=role)
     normalized_questions = _questions(questions, valid_ids, active_plugin_keys)
+    restricted_emails = registration.normalize_rules(
+        form.get("registration_restricted_emails", "\n".join(previous.get("restricted_emails", [])))
+    )
+    domain_input = form.get("registration_default_domain", previous.get("default_domain", "")).strip()
+    default_domain = registration.domain_name(domain_input.removeprefix("@"))
+    if domain_input and not default_domain:
+        raise ValueError("Enter a valid default email domain.")
+    if default_domain and not registration.default_domain_allowed(restricted_emails, default_domain):
+        raise ValueError("The default domain must be allowed by the restricted email addresses.")
     encoded = registration.encode_policy({
         "enabled": enabled,
         "role": role,
         **default,
         "questions": normalized_questions,
+        **({"restricted_emails": restricted_emails} if restricted_emails else {}),
+        **({"default_domain": default_domain} if default_domain else {}),
     })
     if len(encoded.encode()) > 48000:
         raise ValueError("Shorten the registration questions or group lists.")
@@ -108,6 +119,9 @@ def _questions(questions, valid_ids, plugin_keys):
             entry["type"] = kind
         if question.get("required") is True:
             entry["required"] = True
+        restricted_domains = registration.normalize_rules(question.get("restricted_domains", ""), domain_only=True)
+        if restricted_domains:
+            entry["restricted_domains"] = restricted_domains
         cleaned.append(entry)
     return cleaned
 
@@ -150,7 +164,34 @@ def panel(config, unavailable_permissions, plugin_packages):
     notice = f'<p>{web.h(warning)}</p>' if warning else ""
     return f"""
     <style>
-        #registrationSettings .ldap-role-user-permissions {{ overflow: visible; }}
+        #registrationSettings .ldap-role-user-permissions {{ overflow:visible; }}
+        #registrationSettings .info-row {{ gap:16px; }}
+        #registrationSettings .switch {{ flex:none; margin:0; }}
+        #registrationSettings .identity-switch-label {{ min-width:0; margin:0; }}
+        #registrationSettings .registration-options {{ display:grid; gap:16px; padding:12px 0 0; }}
+        #registrationSettings .registration-options > p {{ margin:0; }}
+        #registrationSettings #registrationPermissions {{ margin:0; }}
+        #registrationSettings .registration-rules {{ display:grid; gap:14px; }}
+        #registrationSettings .registration-field {{ display:grid; gap:6px; min-width:0; margin:0; }}
+        #registrationSettings .registration-field .info-label {{ margin:0; }}
+        #registrationSettings .registration-field textarea {{ min-height:56px; }}
+        #registrationSettings .registration-field .info-description {{ margin:0; }}
+        #registrationSettings .registration-question-fields {{
+            display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px;
+        }}
+        #registrationSettings .registration-question-domains {{ grid-column:1/-1; }}
+        #registrationSettings .registration-question-actions {{ display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end; margin:12px 0 0; }}
+        #registrationSettings .registration-answers {{ margin:12px 0 0; }}
+        #registrationSettings .registration-answers:empty {{ margin:0; }}
+        #registrationSettings .registration-answers .ldap-role-scope-box {{ min-width:0; }}
+        #registrationSettings .registration-question-required-row {{ margin:12px 0 0; }}
+        #registrationSettings #registrationQuestions {{ margin:12px 0; }}
+        #registrationSettings .registration-questions-section h4 {{ margin:0 0 6px; }}
+        #registrationSettings .registration-questions-section p {{ margin:0 0 8px; }}
+        #registrationSettings :is(input,select,textarea,summary,button):focus-visible {{ outline:2px solid var(--ops-accent); outline-offset:2px; }}
+        @media (max-width:767px) {{
+            #registrationSettings .registration-question-fields {{ grid-template-columns:minmax(0,1fr); }}
+        }}
     </style>
     <section id="registrationSettings" style="margin-top:24px;" aria-labelledby="registrationSettingsTitle">
         <h4 id="registrationSettingsTitle">Self-registration</h4>
@@ -162,47 +203,69 @@ def panel(config, unavailable_permissions, plugin_packages):
                     aria-controls="registrationOptions"{" checked" if value["enabled"] else ""}><span class="slider"></span></label>
             </div>
             {notice}
-            <div id="registrationOptions" class="ldap-settings-panel"{"" if value["enabled"] else " hidden"}>
-                <p>New accounts are created immediately. Users verify their email address before they can sign in.</p>
+            <div id="registrationOptions" class="ldap-settings-panel registration-options"{"" if value["enabled"] else " hidden"}>
+                <p>Accounts are created immediately. Users must verify their email before signing in.</p>
                 <details class="ldap-role-user-permissions" id="registrationPermissions">
-                    <summary><span>Default permissions and recipient groups</span><i class="fa-solid fa-chevron-down"></i></summary>
+                    <summary><span>Default permissions and recipient groups</span><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
                     <div class="ldap-role-user-permissions-body" data-registration-default-access></div>
                 </details>
-                <div class="settings-section-divider" style="margin-top:24px;">
+                <div class="registration-rules">
+                    <div class="registration-field">
+                        <label class="info-label" for="registrationRestrictedEmails">Restricted email addresses</label>
+                        <textarea id="registrationRestrictedEmails" name="registration_restricted_emails"
+                            rows="2" maxlength="{registration.MAX_EMAIL_RULES * (registration.MAX_EMAIL_RULE_LENGTH + 1)}"
+                            placeholder=".*@example.net" spellcheck="false" aria-describedby="registrationRestrictedEmailsHelp">{web.h(chr(10).join(value.get("restricted_emails", [])))}</textarea>
+                        <p id="registrationRestrictedEmailsHelp" class="info-description">Regex is supported. For example, use <code>.*@example.com</code> to restrict sign-ups to email addresses on the example.com domain. Enter one pattern per line or leave blank to allow all addresses.</p>
+                    </div>
+                    <div class="registration-field">
+                        <label class="info-label" for="registrationDefaultDomain">Default domain</label>
+                        <input type="text" id="registrationDefaultDomain" name="registration_default_domain"
+                            value="{web.h(value.get("default_domain", ""))}" placeholder="example.net" maxlength="253"
+                            autocomplete="off" spellcheck="false" aria-describedby="registrationDefaultDomainHelp">
+                        <p id="registrationDefaultDomainHelp" class="info-description">Pre-fill the email domain on the registration page. Users can type @ to enter another domain. Leave blank to require the full email address.</p>
+                    </div>
+                </div>
+                <div class="settings-section-divider registration-questions-section">
                     <h4>Registration questions</h4>
-                    <p>Permissions and recipient groups from matching answers are added to the defaults. When any mapping restricts access, the allowed lists are combined.</p>
-                    <p>New answers default to Receiver. If any matching answer assigns the User role, the account gets the User role.</p>
-                    <p>Text answers match the values below, ignoring capitalization and surrounding spaces.</p>
+                    <p>Matching answers add permissions and recipient groups to the defaults. Restricted access lists are combined. New answers start with the Receiver role; a matching User role takes precedence.</p>
+                    <p>Text answers ignore capitalization and surrounding spaces.</p>
                     <div id="registrationQuestions" class="ldap-role-mapping-list"></div>
-                    <button type="button" id="addRegistrationQuestion">Add question</button>
+                    <button type="button" id="addRegistrationQuestion" aria-controls="registrationQuestions"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add question</button>
                 </div>
             </div>
         <template id="registrationQuestionTemplate">
             <div class="ldap-role-mapping-card">
-                <label class="info-label ldap-role-mapping-field">Question text<input type="text" class="registration-question-label" maxlength="160"></label>
-                <label class="info-label ldap-role-mapping-field">Answer type
-                    <select class="registration-question-type">
-                        <option value="choice">Multiple choice (one answer)</option>
-                        <option value="checkboxes">Checkboxes (multiple answers)</option>
-                        <option value="text">Short text</option>
-                    </select>
-                </label>
-                <label class="md-checkbox-container">
-                    <input type="checkbox" class="registration-question-required">
-                    <span class="md-checkmark"></span><span class="md-checkbox-text">Required question</span>
-                </label>
-                <div class="identity-actions">
-                    <button type="button" class="add-registration-answer">Add answer</button>
-                    <button type="button" class="remove-registration-question identity-delete-button">Remove question</button>
+                <div class="registration-question-fields">
+                    <label class="info-label registration-field">Question text<input type="text" class="registration-question-label" maxlength="160"></label>
+                    <label class="info-label registration-field">Answer type
+                        <select class="registration-question-type">
+                            <option value="choice">Multiple choice (one answer)</option>
+                            <option value="checkboxes">Checkboxes (multiple answers)</option>
+                            <option value="text">Short text</option>
+                        </select>
+                    </label>
+                    <label class="info-label registration-field registration-question-domains">Restricted domains
+                        <textarea class="registration-question-restricted-domains" rows="2" placeholder="example.net"
+                            maxlength="{registration.MAX_EMAIL_RULES * (registration.MAX_EMAIL_RULE_LENGTH + 1)}" spellcheck="false"></textarea>
+                        <span class="info-description">Only show this question for matching email domains. Enter one domain, wildcard, or regex pattern per line. Leave blank for all domains.</span>
+                    </label>
                 </div>
+                <label class="md-checkbox-container registration-question-required-row">
+                    <input type="checkbox" class="registration-question-required">
+                    <span class="md-checkmark" aria-hidden="true"></span><span class="md-checkbox-text">Required question</span>
+                </label>
                 <div class="registration-answers ldap-role-mapping-list"></div>
+                <div class="registration-question-actions">
+                    <button type="button" class="remove-registration-question identity-delete-button">Remove question</button>
+                    <button type="button" class="add-registration-answer"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add answer</button>
+                </div>
             </div>
         </template>
         <template id="registrationAnswerTemplate">
             <div class="ldap-role-scope-box ldap-role-mapping-field">
                 <label class="info-label ldap-role-mapping-field">Answer text<input type="text" class="registration-answer-label" maxlength="160"></label>
                 <details class="ldap-role-user-permissions">
-                    <summary><span>Role, permissions and recipient groups</span><i class="fa-solid fa-chevron-down"></i></summary>
+                    <summary><span>Role, permissions and recipient groups</span><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
                     <div class="ldap-role-user-permissions-body" data-registration-answer-access></div>
                 </details>
                 <div><button type="button" class="remove-registration-answer identity-delete-button">Remove answer</button></div>
@@ -226,7 +289,7 @@ def panel(config, unavailable_permissions, plugin_packages):
     </section>"""
 
 
-SCRIPT = """
+SCRIPT = r"""
 function initRegistrationSettings(catalog, groupDropdown, bindGroupDropdown, scopeChoices) {
     const enabled = document.getElementById('registrationEnabled');
     if (!enabled) return;
@@ -309,6 +372,7 @@ function initRegistrationSettings(catalog, groupDropdown, bindGroupDropdown, sco
         question.querySelector('.registration-question-label').value = record.label;
         question.querySelector('.registration-question-type').value = record.type || 'choice';
         question.querySelector('.registration-question-required').checked = record.required === true;
+        question.querySelector('.registration-question-restricted-domains').value = (record.restricted_domains || []).join('\n');
         const answers = question.querySelector('.registration-answers');
         const addAnswerButton = question.querySelector('.add-registration-answer');
 
@@ -318,8 +382,10 @@ function initRegistrationSettings(catalog, groupDropdown, bindGroupDropdown, sco
             label.value = record.label;
             mountAccess(answer.querySelector('[data-registration-answer-access]'), record);
             answer.querySelector('.remove-registration-answer').addEventListener('click', () => {
+                const nextAnswer = answer.nextElementSibling || answer.previousElementSibling;
                 answer.remove();
                 addAnswerButton.disabled = false;
+                (nextAnswer?.querySelector('.registration-answer-label') || addAnswerButton).focus();
             });
             answers.append(answer);
             addAnswerButton.disabled = answers.children.length >= MAX_ANSWERS;
@@ -329,21 +395,25 @@ function initRegistrationSettings(catalog, groupDropdown, bindGroupDropdown, sco
         for (const answer of record.answers) addAnswer(answer);
         addAnswerButton.addEventListener('click', () => addAnswer().focus());
         question.querySelector('.remove-registration-question').addEventListener('click', () => {
+            const nextQuestion = question.nextElementSibling || question.previousElementSibling;
             question.remove();
             addQuestionButton.disabled = false;
+            (nextQuestion?.querySelector('.registration-question-label') || addQuestionButton).focus();
         });
         questions.append(question);
         addQuestionButton.disabled = questions.children.length >= MAX_QUESTIONS;
+        return question.querySelector('.registration-question-label');
     }
 
     for (const question of saved.questions) addQuestion(question);
-    addQuestionButton.addEventListener('click', () => addQuestion());
+    addQuestionButton.addEventListener('click', () => addQuestion().focus());
     enabled.addEventListener('change', () => { options.hidden = !enabled.checked; });
     form.addEventListener('formdata', event => {
         const value = Array.from(questions.children, question => ({
             label: question.querySelector('.registration-question-label').value,
             type: question.querySelector('.registration-question-type').value,
             required: question.querySelector('.registration-question-required').checked,
+            restricted_domains: question.querySelector('.registration-question-restricted-domains').value,
             answers: Array.from(question.querySelector('.registration-answers').children, answer => ({
                 ...readAccess(answer.querySelector('[data-registration-answer-access]')),
                 label: answer.querySelector('.registration-answer-label').value,

@@ -13,11 +13,22 @@ document.querySelectorAll('[data-package-upload-open]').forEach(button => {
     dialog.addEventListener('click', event => {
         if (event.target === dialog) dialog.close();
     });
+    const fileInput = dialog.querySelector('[data-max-upload-bytes]');
+    if (fileInput) {
+        fileInput.addEventListener('change', () => {
+            const file = fileInput.files[0];
+            const tooLarge = file && file.size > Number(fileInput.dataset.maxUploadBytes);
+            fileInput.setCustomValidity(tooLarge ? 'Choose a file up to ' + fileInput.dataset.uploadLimit + '.' : '');
+        });
+    }
+    if (dialog.querySelector('.package-upload-error')) dialog.showModal();
 });
 """
 
 
-def package_upload_dialog(identifier, title, prompt, extension, limit, file_field, fields):
+def package_upload_dialog(identifier, title, prompt, extension, limit, file_field, fields="", *, error="", max_bytes=None):
+    error_html = f'<p class="package-upload-error" role="alert">{escape(error)}</p>' if error else ""
+    size_attrs = f' data-max-upload-bytes="{max_bytes}" data-upload-limit="{escape(limit)}"' if max_bytes else ""
     return f"""
 <dialog id="{identifier}" class="package-upload" aria-labelledby="{identifier}-title">
     <header class="package-upload-header">
@@ -29,11 +40,12 @@ def package_upload_dialog(identifier, title, prompt, extension, limit, file_fiel
     <form method="post" enctype="multipart/form-data">
         {fields}
         <div class="package-upload-body">
+            {error_html}
             <label class="package-upload-picker">
                 <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i>
                 <span class="package-upload-prompt">{escape(prompt)}</span>
                 <span class="package-upload-hint">Allowed: {escape(extension)}. Limit: {escape(limit)}.</span>
-                <input type="file" name="{file_field}" accept="{escape(extension)}" required>
+                <input type="file" name="{file_field}" accept="{escape(extension)}"{size_attrs} required>
             </label>
         </div>
         <div class="package-upload-actions">

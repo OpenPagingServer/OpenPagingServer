@@ -1143,10 +1143,7 @@ __UNLOCK_RUNTIME_DECLARATIONS__
     installSipCodecDnD();
 
     saveBtn.addEventListener('click', async function() {
-        if (window.openDemoModePopup && document.querySelector('[data-demo-mode="1"]')) {
-            openDemoModePopup('settings');
-            return;
-        }
+        if (blockDemoSettingsChange()) return;
         syncSecurityHiddenValues();
         if (!validateForm()) {
             setStatus('Fix the highlighted SIP settings first.', '#F44336');

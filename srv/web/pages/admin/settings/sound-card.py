@@ -136,6 +136,10 @@ document.addEventListener('DOMContentLoaded', function() {{
     var timer = null;
     var output = deviceSlider.parentElement.querySelector('output');
     deviceSlider.addEventListener('input', function() {{
+      if (blockDemoSettingsChange()) {{
+        deviceSlider.value = deviceSlider.defaultValue;
+        return;
+      }}
       deviceSlider.style.setProperty('--range-fill', deviceSlider.value + '%');
       output.textContent = deviceSlider.value + '%';
       window.clearTimeout(timer);
@@ -154,6 +158,10 @@ document.addEventListener('DOMContentLoaded', function() {{
     }});
   }});
   slider.addEventListener('input', function() {{
+    if (blockDemoSettingsChange()) {{
+      slider.value = slider.defaultValue;
+      return;
+    }}
     volumeValue.value = slider.value + '%';
     slider.style.setProperty('--range-fill', slider.value + '%');
     volumeValue.textContent = slider.value + '%';

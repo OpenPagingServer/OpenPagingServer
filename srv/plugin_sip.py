@@ -42,7 +42,7 @@ def create_trigger(command):
     passcode = str(command.get("passcode") or "").strip().upper()
     if not name or len(name) > 255 or not re.fullmatch(r"[0-9*#]{1,100}", extension):
         raise ValueError("Enter a name and a valid SIP extension.")
-    if not isinstance(kind, str) or kind not in {"page", "message", "panic", "#testtone", "#echotest", "disa"}:
+    if not isinstance(kind, str) or kind not in {"page", "message", "panic", "playstream", "#testtone", "#echotest", "disa"}:
         raise ValueError("Choose a valid SIP trigger type.")
     if passcode and not re.fullmatch(r"[0-9A-D]{1,64}", passcode):
         raise ValueError("The SIP trigger passcode must contain only digits and A–D.")
@@ -61,7 +61,11 @@ def create_trigger(command):
     message_id = str(command.get("message_id") or "").strip()
     if kind == "message" and message_id not in {str(row["id"]) for row in sip_fetch_messages()}:
         raise ValueError("Choose an existing message template.")
-    trigger = sip_dialplan_trigger(kind, message_id)
+    play_stream_kind = str(command.get("play_stream_kind") or "network").strip()
+    play_stream_source = str(command.get("play_stream_source") or "").strip()
+    trigger = sip_dialplan_trigger(
+        kind, message_id, play_stream_kind=play_stream_kind, play_stream_source=play_stream_source,
+    )
     ensure_siptrunks_schema()
     connection = get_dict_db_connection()
     try:

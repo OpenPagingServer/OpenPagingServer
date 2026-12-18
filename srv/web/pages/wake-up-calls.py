@@ -13,12 +13,22 @@ from srv.web.pages.broadcasts.index import BROADCASTS_STYLE
 
 
 STYLE = BROADCASTS_STYLE + """
+.wakeup-page-header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.wakeup-schedule-button { display:inline-flex; align-items:center; gap:8px; }
+.wakeup-dialog { width:min(520px,calc(100vw - 32px)); border:1px solid #d0d0d0; border-radius:14px; padding:0; background:#fff; color:inherit; box-shadow:0 18px 50px rgba(0,0,0,.28); }
+.wakeup-dialog::backdrop { background:rgba(32,33,36,.55); }
+.wakeup-dialog-header { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:16px 18px; border-bottom:1px solid #e0e0e0; }
+.wakeup-dialog-header h2 { margin:0; }
+.wakeup-dialog-close { width:36px; height:36px; padding:0; border:none; border-radius:50%; background:transparent; color:inherit; cursor:pointer; }
+.wakeup-dialog-close:hover { background:#8882; }
+.wakeup-dialog-body { padding:18px; }
 .wakeup-card { border:1px solid #e0e0e0; border-radius:12px; padding:16px; margin:0 0 20px; background:#fff; }
 .wakeup-heading { margin:0 0 12px; font-size:1.1rem; font-weight:500; }
 .wakeup-form { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr)); gap:12px; align-items:end; }
 .wakeup-form label { display:grid; gap:6px; font-size:.9rem; }
 .wakeup-form input,.wakeup-form select,.wakeup-form button { box-sizing:border-box; font:inherit; padding:8px; border:1px solid #aaa; border-radius:8px; min-width:0; }
 .wakeup-form button { color:#fff; background:var(--ops-accent-hover); border-color:transparent; cursor:pointer; }
+.wakeup-dialog-actions { grid-column:1/-1; display:flex; justify-content:flex-end; gap:8px; margin-top:4px; }
 .wakeup-results .broadcast-row { align-items:center; }
 .wakeup-delete { margin:0; }
 .wakeup-delete button { font:inherit; color:inherit; background:transparent; border:1px solid currentColor; border-radius:8px; padding:6px 10px; cursor:pointer; }
@@ -28,6 +38,8 @@ STYLE = BROADCASTS_STYLE + """
 @media(prefers-color-scheme:dark){
   .wakeup-card { background:#1e1e1e; border-color:#333; }
   .wakeup-form input,.wakeup-form select { color:#eee; background:#222; border-color:#555; }
+  .wakeup-dialog { background:#1e1e1e; border-color:#444; }
+  .wakeup-dialog-header { border-bottom-color:#444; }
 }
 """
 
@@ -113,23 +125,63 @@ def handle_request():
     }.get(request.args.get("result", ""))
     status = f'<p role="status">{h(notice)}</p>' if notice else ""
     form = f"""
-    <section class="wakeup-card">
-      <h2 class="wakeup-heading">Schedule a wake-up call</h2>
       {error}
       <form class="wakeup-form" method="post">
         <input type="hidden" name="csrf" value="{h(csrf)}">
         <label>Date/Time (server time)<input type="datetime-local" name="when" value="{h(when_value)}" required></label>
         <label>SIP trunk<select name="trunk" required><option value="">Choose a trunk</option>{options}</select></label>
         <label>Destination<input type="tel" name="destination" maxlength="33" value="{h(destination)}" required></label>
-        <button type="submit">Schedule</button>
-      </form>
-    </section>""" if trunks and not demo else ""
+        <div class="wakeup-dialog-actions">
+          <button type="button" class="btn secondary" onclick="closeWakeupDialog()">Cancel</button>
+          <button type="submit">Schedule</button>
+        </div>
+      </form>""" if trunks and not demo else ""
     if not trunks:
         form = "<p>Configure a SIP trunk to schedule wake-up calls.</p>"
+    schedule_button = (
+        '<button type="button" class="btn wakeup-schedule-button" '
+        'onclick="openDemoModePopup(\'wake-up-calls\')">'
+        '<i class="fa-solid fa-plus" aria-hidden="true"></i>Schedule</button>'
+        if demo else
+        '<button type="button" class="btn wakeup-schedule-button" '
+        'onclick="openWakeupDialog()">'
+        '<i class="fa-solid fa-plus" aria-hidden="true"></i>Schedule</button>'
+    )
+    dialog = f"""
+    <dialog id="wakeup-schedule-dialog" class="wakeup-dialog" aria-labelledby="wakeup-schedule-title">
+      <div class="wakeup-dialog-header">
+        <h2 id="wakeup-schedule-title">Schedule a wake-up call</h2>
+        <button type="button" class="wakeup-dialog-close" onclick="closeWakeupDialog()" aria-label="Close">
+          <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+        </button>
+      </div>
+      <div class="wakeup-dialog-body">{form}</div>
+    </dialog>"""
+    script = """
+    <script>
+      function openWakeupDialog() {
+        const dialog = document.getElementById('wakeup-schedule-dialog');
+        if (dialog && !dialog.open) dialog.showModal();
+      }
+      function closeWakeupDialog() {
+        const dialog = document.getElementById('wakeup-schedule-dialog');
+        if (dialog && dialog.open) dialog.close();
+      }
+      const wakeupDialog = document.getElementById('wakeup-schedule-dialog');
+      if (wakeupDialog) {
+        wakeupDialog.addEventListener('click', event => {
+          if (event.target === wakeupDialog) closeWakeupDialog();
+        });
+      }
+    </script>
+    """
     content = f"""
-    <header class="page-header"><h1>Wake Up Calls</h1></header>
+    <header class="page-header wakeup-page-header"><h1>Wake Up Calls</h1>{schedule_button}</header>
     {status}
-    {form}
+    {dialog}
     <h2 class="wakeup-heading">Scheduled wake-up calls</h2>
     {results}"""
-    return legacy_page("Wake Up Calls", ctx, "wake-up-calls", STYLE, content)
+    extra_after = script
+    if error:
+        extra_after += "<script>openWakeupDialog();</script>"
+    return legacy_page("Wake Up Calls", ctx, "wake-up-calls", STYLE, content, extra_after=extra_after)

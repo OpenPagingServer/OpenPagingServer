@@ -9,6 +9,7 @@ import time
 from threading import Lock
 
 import pymysql
+import regex
 
 from srv import plugins
 from srv.email_delivery import MAIL_WORKER, enabled, mailbox, public_email_origin, send_messages, verification_message
@@ -22,6 +23,11 @@ LOGIN_RESEND_SESSION_KEY = "registration_login_resend"
 DEFAULT_POLICY = {"enabled": False, "permissions": [], "groups": [], "questions": []}
 MAX_QUESTIONS = 12
 MAX_ANSWERS = 12
+MAX_EMAIL_RULES = 12
+MAX_EMAIL_RULE_LENGTH = 256
+EMAIL_NOT_ALLOWED = "You don't have permission to create an account"
+DOMAIN_GLOB = regex.compile(r"[A-Za-z0-9*.-]+")
+DOMAIN_LABEL = regex.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 SCOPE_LABELS = {
     "groups": "Restrict Groups",
     "messages": "Restrict Messages",
@@ -47,12 +53,193 @@ for (const fieldset of document.querySelectorAll('[data-registration-required-ch
 """
 
 
+REGISTRATION_EMAIL_SCRIPT = """
+<script>
+(() => {
+    const email = document.getElementById('email');
+    const suffix = document.getElementById('email-suffix');
+    const form = email.form;
+    const questions = Array.from(form.querySelectorAll('[data-registration-question]'));
+    let lastDomain = null;
+    let version = 0;
+    let timer;
+
+    function syncQuestions(indices) {
+        for (const question of questions) {
+            const show = indices.includes(Number(question.dataset.registrationQuestion));
+            question.hidden = !show;
+            for (const input of question.querySelectorAll('input')) input.disabled = !show;
+        }
+    }
+
+    function syncEmail(initial = false) {
+        const address = email.value.trim();
+        const explicitDomain = address.includes('@');
+        if (suffix) suffix.hidden = explicitDomain;
+        if (!questions.length) return;
+        const domain = explicitDomain ? address.slice(address.lastIndexOf('@') + 1).toLowerCase()
+                                      : (suffix?.textContent.slice(1) || '');
+        if (domain === lastDomain) return;
+        lastDomain = domain;
+        if (initial) return;
+        const requestVersion = ++version;
+        clearTimeout(timer);
+        syncQuestions([]);
+        if (!domain) return;
+        timer = setTimeout(async () => {
+            try {
+                const response = await fetch(form.action, {
+                    method: 'POST',
+                    body: new URLSearchParams({
+                        csrf: form.elements.csrf.value,
+                        registration_action: 'question_preview',
+                        domain
+                    })
+                });
+                if (!response.ok) return;
+                const result = await response.json();
+                if (requestVersion === version && result.policy_digest === form.elements.policy_digest.value)
+                    syncQuestions(result.questions);
+            } catch (_) {}
+        }, 250);
+    }
+
+    email.addEventListener('input', () => syncEmail());
+    email.addEventListener('change', () => syncEmail());
+    window.addEventListener('pageshow', () => syncEmail());
+    syncEmail(true);
+})();
+</script>
+"""
+
+
 def policy(config):
     try:
         value = json.loads(config.get(SETTING) or "{}")
     except (TypeError, ValueError):
         return DEFAULT_POLICY
     return {**DEFAULT_POLICY, **value} if isinstance(value, dict) else DEFAULT_POLICY
+
+
+def domain_name(value):
+    if not isinstance(value, str):
+        return ""
+    try:
+        domain = value.strip().encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return ""
+    if len(domain) > 253 or not all(DOMAIN_LABEL.fullmatch(label) for label in domain.split(".")):
+        return ""
+    return domain
+
+
+def _domain_expression(pattern):
+    if DOMAIN_GLOB.fullmatch(pattern) and ".*" not in pattern:
+        return regex.escape(pattern).replace(r"\*", ".*")
+    return pattern
+
+
+def _rule_expression(pattern, *, domain_only=False):
+    if pattern == "*":
+        return ".*"
+    if domain_only:
+        for prefix in (".*@", "*@", "@"):
+            if pattern.startswith(prefix):
+                pattern = pattern[len(prefix):]
+                break
+        return _domain_expression(pattern)
+    local, separator, domain = pattern.rpartition("@")
+    if separator:
+        if local in ("", "*"):
+            local = ".+"
+        return local + "@" + _domain_expression(domain)
+    if "." in pattern and DOMAIN_GLOB.fullmatch(pattern) and ".*" not in pattern:
+        return ".+@" + _domain_expression(pattern)
+    return pattern
+
+
+def normalize_rules(value, *, domain_only=False):
+    if isinstance(value, str):
+        value = value.splitlines()
+    if not isinstance(value, list) or not all(isinstance(line, str) for line in value):
+        raise ValueError("Enter valid email or domain patterns.")
+    patterns = list(dict.fromkeys(line.strip() for line in value if line.strip()))
+    if len(patterns) > MAX_EMAIL_RULES or any(len(pattern) > MAX_EMAIL_RULE_LENGTH or not pattern.isprintable()
+                                            for pattern in patterns):
+        raise ValueError(f"Enter up to {MAX_EMAIL_RULES} patterns of {MAX_EMAIL_RULE_LENGTH} characters each.")
+    for pattern in patterns:
+        try:
+            expression = _rule_expression(pattern, domain_only=domain_only)
+            if not expression:
+                raise regex.error("Empty pattern")
+            regex.compile(expression, regex.IGNORECASE)
+        except regex.error:
+            raise ValueError(f"Invalid email or domain pattern: {pattern}") from None
+    return patterns
+
+
+def _matches_expression(expression, value):
+    try:
+        return regex.fullmatch(expression, value, regex.IGNORECASE, timeout=0.025) is not None
+    except (regex.error, TimeoutError):
+        return False
+
+
+def _matches_rules(patterns, value, *, domain_only=False):
+    if not patterns:
+        return True
+    return any(_matches_expression(_rule_expression(pattern, domain_only=domain_only), value)
+               for pattern in patterns if isinstance(pattern, str))
+
+
+def email_allowed(value, email):
+    return _matches_rules(value.get("restricted_emails", []), email)
+
+
+def default_domain_allowed(patterns, domain):
+    if not patterns:
+        return True
+    for pattern in patterns:
+        expression = _rule_expression(pattern)
+        local, _, _domain = expression.rpartition("@")
+        candidates = [f"registration@{domain}"]
+        literal_local = local.removeprefix("^")
+        if regex.fullmatch(r"[A-Za-z0-9._%+-]+", literal_local):
+            candidates.append(f"{literal_local}@{domain}")
+        if any(_matches_expression(expression, candidate) for candidate in candidates):
+            return True
+        if regex.search(r"\(\?(?:[=!]|<[=!]|P=|\(|R|[0-9&])|\\(?:[1-9]|g[<{]|k[<{])", expression):
+            continue
+        try:
+            match = regex.fullmatch(expression, f"@{domain}", regex.IGNORECASE | regex.REVERSE,
+                                    partial=True, timeout=0.025)
+            if match and match.partial:
+                return True
+        except (regex.error, TimeoutError):
+            continue
+    return False
+
+
+def registration_address(value, address):
+    address = address.strip()
+    if address and "@" not in address and value.get("default_domain"):
+        address += "@" + value["default_domain"]
+    return mailbox(address) if len(address) <= 255 else ""
+
+
+def registration_domain(value, address):
+    if "@" in address:
+        return domain_name(address.rsplit("@", 1)[1])
+    return value.get("default_domain", "")
+
+
+def question_applies(question, domain):
+    patterns = question.get("restricted_domains", [])
+    return not patterns or bool(domain and _matches_rules(patterns, domain, domain_only=True))
+
+
+def question_indices(value, domain):
+    return [index for index, question in enumerate(value["questions"]) if question_applies(question, domain)]
 
 
 def account_role(value):
@@ -113,9 +300,10 @@ def ensure_schema():
         schema_ready = True
 
 
-def matching_answers(value, form):
+def matching_answers(value, form, email=""):
     matches = []
-    for index, question in enumerate(value["questions"]):
+    for index in question_indices(value, registration_domain(value, email)):
+        question = value["questions"][index]
         key = f"answer_{index}"
         kind = question.get("type", "choice")
         submitted = [form.get(key, "")] if kind == "text" else form.getlist(key)
@@ -135,8 +323,9 @@ def matching_answers(value, form):
     return matches
 
 
-def access_profile(value, matches):
-    answers = [value["questions"][question]["answers"][answer] for question, answer in matches]
+def access_profile(value, matches, email=""):
+    applicable = set(question_indices(value, registration_domain(value, email)))
+    answers = [value["questions"][question]["answers"][answer] for question, answer in matches if question in applicable]
     profiles = [value, *answers]
     user_profiles = [entry for entry in profiles if account_role(entry) == "user"]
     permissions = {permission for entry in user_profiles for permission in web.permission_token_set(entry.get("permissions"))}
@@ -249,13 +438,14 @@ def resend_login_verification(config):
 def _start(config, value, username, email, password, matches):
     web.ensure_identity_access_schema()
     ensure_email_schema()
-    profile = access_profile(value, matches)
+    profile = access_profile(value, matches, email)
     packages = plugins.user_permission_packages() if profile["plugin_permissions"] else []
     salt = secrets.token_hex(16)
     with web.identity_transaction():
         saved = web.query_one("SELECT value FROM systemsettings WHERE parameter=%s FOR UPDATE", (SETTING,))
         current = {**config, SETTING: (saved or {}).get("value")}
-        if not available(current) or policy(current) != value or any(_account_conflicts(username, email).values()):
+        if (not available(current) or policy(current) != value or not email_allowed(value, email)
+                or any(_account_conflicts(username, email).values())):
             return False
         user_id = _create_account(username, email, _digest(password + salt), salt, profile, packages)
         token = _issue_signup_token(user_id, email)
@@ -322,7 +512,7 @@ def _finish_legacy(config, token, password):
         if not available(current) or not pending or pending["policy_digest"] != _digest(encode_policy(value)):
             return False
         username, email = pending["username"], pending["email"]
-        if any(_account_conflicts(username, email).values()):
+        if not email_allowed(value, email) or any(_account_conflicts(username, email).values()):
             return False
         salt = pending["salt"]
         password_hash = pending["password_hash"]
@@ -332,7 +522,7 @@ def _finish_legacy(config, token, password):
         elif not _same_browser(token) and not hmac.compare_digest(password_hash, _digest(password + salt)):
             return False
         choices = pending["answer_choices"]
-        profile = access_profile(value, json.loads(choices) if choices is not None else [])
+        profile = access_profile(value, json.loads(choices) if choices is not None else [], email)
         if choices is None:
             profile["groups"] = json.loads(pending["group_ids"])
         user_id = _create_account(username, email, password_hash, salt, profile, packages)
@@ -381,8 +571,9 @@ def _form(title, config, csrf, fields, button, error=""):
 RESEND_LINK = '<p><a href="/register/verify?resend=1">Resend verification email</a></p>'
 
 
-def _text_field(name, label, attributes, *, error="", required_marker=False):
-    return login_input_field(name, label, attributes, name=name, error=error, required_marker=required_marker)
+def _text_field(name, label, attributes, *, error="", required_marker=False, suffix="", suffix_hidden=False):
+    return login_input_field(name, label, attributes, name=name, error=error, required_marker=required_marker,
+                             suffix=suffix, suffix_hidden=suffix_hidden)
 
 
 def _password_fields(*, confirm=True):
@@ -394,20 +585,21 @@ def _password_fields(*, confirm=True):
     return password
 
 
-def _question_field(index, question, form):
+def _question_field(index, question, form, *, visible=True):
     key = f"answer_{index}"
     label = web.h(question["label"])
     kind = question.get("type", "choice")
     required = question.get("required") is True
+    disabled = "" if visible else " disabled"
     if kind == "text":
         answer = web.h(form.get(key, "")[:160])
-        attributes = f'value="{answer}" maxlength="160"{" required" if required else ""}'
+        attributes = f'value="{answer}" maxlength="160"{" required" if required else ""}{disabled}'
         return _text_field(key, question["label"], attributes, required_marker=required)
     input_type = "checkbox" if kind == "checkboxes" else "radio"
     selected = set(form.getlist(key)) if input_type == "checkbox" else {form.get(key, "")}
     native_required = " required" if required and input_type == "radio" else ""
     options = "".join(
-        f'<label><input type="{input_type}" name="{key}" value="{number}"{native_required}'
+        f'<label><input type="{input_type}" name="{key}" value="{number}"{native_required}{disabled}'
         f'{" checked" if str(number) in selected else ""}>'
         f'<span class="registration-choice-mark" aria-hidden="true"></span><span>{web.h(answer["label"])}</span></label>'
         for number, answer in enumerate(question["answers"])
@@ -427,14 +619,19 @@ def _registration(config, csrf):
     username = form.get("username", "").strip()
     address = form.get("email", "").strip()
     error = ""
+    email_error = ""
     conflicts = {}
     if web.request.method == "POST":
-        email = mailbox(address) if len(address) <= 255 else ""
+        email = registration_address(value, address)
+        if not email:
+            email_error = "Enter a valid email address."
+        elif not email_allowed(value, email):
+            email_error = EMAIL_NOT_ALLOWED
         password = form.get("password", "")
         if not 1 <= len(username) <= 100 or not username.isprintable() or "@" in username:
             error = "Enter a username of up to 100 characters without an @ sign."
-        elif not email:
-            error = "Enter a valid email address."
+        elif email_error:
+            pass
         elif not 8 <= len(password) <= 1024 or password != form.get("confirm_password"):
             error = "Enter matching passwords of at least 8 characters."
         elif form.get("policy_digest") != policy_digest:
@@ -445,7 +642,7 @@ def _registration(config, csrf):
             error = "Registration questions changed. Review the form and submit it again."
         else:
             try:
-                matches = matching_answers(value, form)
+                matches = matching_answers(value, form, email)
             except ValueError as exc:
                 error = str(exc)
             else:
@@ -474,12 +671,23 @@ def _registration(config, csrf):
         "username", "Username", f'value="{web.h(username[:100])}" autocomplete="username" required maxlength="100"',
         error="This username is already in use." if conflicts.get("username_in_use") else "",
     )
+    default_domain = value.get("default_domain", "")
+    email_type = 'type="text" inputmode="email"' if default_domain else 'type="email"'
     fields += _text_field(
-        "email", "Email address", f'value="{web.h(address[:255])}" type="email" autocomplete="email" required maxlength="255"',
-        error="This email address is already in use." if conflicts.get("email_in_use") else "",
+        "email", "Email address", f'value="{web.h(address[:255])}" {email_type} autocomplete="email" required maxlength="255"',
+        error=email_error or ("This email address is already in use." if conflicts.get("email_in_use") else ""),
+        suffix=f"@{default_domain}" if default_domain else "", suffix_hidden="@" in address,
     )
     fields += _password_fields()
-    fields += "".join(_question_field(index, question, form) for index, question in enumerate(value["questions"]))
+    active_questions = set(question_indices(value, registration_domain(value, address)))
+    for index, question in enumerate(value["questions"]):
+        visible = index in active_questions
+        field = _question_field(index, question, form, visible=visible)
+        if question.get("restricted_domains"):
+            field = f'<div data-registration-question="{index}"{" hidden" if not visible else ""}>{field}</div>'
+        fields += field
+    if default_domain or any(question.get("restricted_domains") for question in value["questions"]):
+        fields += REGISTRATION_EMAIL_SCRIPT
     if any(question.get("type") == "checkboxes" and question.get("required") is True for question in value["questions"]):
         fields += REQUIRED_CHECKBOX_SCRIPT
     return _form("Register", config, csrf, fields, "CREATE ACCOUNT", error)
@@ -599,6 +807,13 @@ def handle_request(*, verify):
     if web.request.method == "POST":
         if not hmac.compare_digest(csrf.encode(), web.request.form.get("csrf", "").encode()):
             web.abort(403)
+        if not verify and web.request.form.get("registration_action") == "question_preview":
+            limited = web.check_rate_limit("registration-question-preview", web.client_ip(), 60, 60)
+            if limited is not None:
+                return limited
+            value = policy(config)
+            domain = domain_name(web.request.form.get("domain", ""))
+            return web.jsonify(questions=question_indices(value, domain), policy_digest=_digest(encode_policy(value)))
         limited = web.check_rate_limit("registration-verify" if verify else "registration", web.client_ip(), 10, 900)
         if limited is not None:
             return limited

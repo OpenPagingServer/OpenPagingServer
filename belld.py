@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 
 import hashlib
 import json
@@ -865,7 +865,6 @@ def fire_event(event, day_value):
     broadcast_id = uuid.uuid4().hex
     issued = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     schedule_name = event.get("schedule_name") or "Bell Schedule"
-    list_name = event.get("list_name") or "Bell List"
     group_ids, explicit_targets = bell_group_targets(event.get("group_ids"))
     audio = str(event.get("audio") or "").strip()
     if not group_ids or not audio:
@@ -875,8 +874,8 @@ def fire_event(event, day_value):
     record = {
         "id": broadcast_id,
         "name": f"{schedule_name} Bell",
-        "shortmessage": "Bell",
-        "longmessage": f"Bell from {list_name}",
+        "shortmessage": "",
+        "longmessage": "",
         "icon": "fa-solid fa-bell",
         "color": "#1976D2",
         "vendor_specific": "",
@@ -919,20 +918,12 @@ def fire_event_cluster(cluster):
     audio_path = write_cluster_audio_file(cluster)
     broadcast_id = uuid.uuid4().hex
     issued = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    list_names = [str(event.get("list_name") or "Bell List") for event in events]
-    unique_names = []
-    for name in list_names:
-        if name not in unique_names:
-            unique_names.append(name)
-    list_label = unique_names[0] if unique_names else "Bell List"
-    if len(unique_names) > 1:
-        list_label = f"{list_label} +{len(unique_names) - 1} more"
     template_id = f"bell-cluster-{cluster['schedule_id']}-{first_event.get('event_id')}-{events[-1].get('event_id')}"
     record = {
         "id": broadcast_id,
         "name": f"{cluster['schedule_name']} Bell",
-        "shortmessage": "Bell",
-        "longmessage": f"Bell sequence from {list_label}",
+        "shortmessage": "",
+        "longmessage": "",
         "icon": "fa-solid fa-bell",
         "color": "#1976D2",
         "vendor_specific": "",

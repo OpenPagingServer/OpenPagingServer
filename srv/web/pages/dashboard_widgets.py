@@ -1,7 +1,7 @@
 import secrets
 from urllib.parse import urlencode
 
-from flask import session
+from flask import current_app, session
 
 from srv.web.app import asset_filename, can_send_messages, filter_message_rows_for_user, h, normalize_color, query_all
 from srv.web.pages.messages.recipients import recipient_groups
@@ -126,6 +126,13 @@ WIDGET_STYLE = SETTINGS_CONTROL_STYLE + SETTINGS_DIALOG_STYLE + """
 .dash-clock-calendar [aria-current=date]{display:inline-grid;place-items:center;width:min(100%,28px);aspect-ratio:1;
   border-radius:50%;background:var(--ops-accent,#2e5fa0);color:#fff;font-weight:700}
 .dash-widget[data-widget-type=clock] .dash-widget-header{justify-content:flex-end}
+.dash-plugin-content{overflow-wrap:anywhere}
+.dash-plugin-content p{margin:0 0 8px;white-space:pre-line}
+.dash-plugin-content p:last-child{margin-bottom:0}
+.dash-plugin-content .overview-summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr));gap:8px;margin-bottom:8px}
+.dash-plugin-content .overview-summary-item{min-width:0;border:1px solid #8885;border-radius:8px;padding:10px}
+.dash-plugin-content .overview-summary-item strong{display:block;font-size:1.4em;font-weight:500}
+.dash-plugin-content .overview-summary-label,.dash-plugin-content .overview-summary-detail{display:block;font-size:.9em;opacity:.8}
 .dash-toolbar[hidden],.dash-toolbar [hidden],.dash-widgets [hidden],#dash-messages:empty{display:none}
 @media(max-width:767px){
   .dash-widget{grid-column:1 / -1}
@@ -139,6 +146,13 @@ def widgets_html(user):
     if not user:
         return "", ""
     from srv.web.pages.dashboard import _icon_data_uri, _text_color_for
+    from srv.web.plugin_views import dashboard_widget_templates
+
+    try:
+        plugin_templates = dashboard_widget_templates(user)
+    except Exception:
+        current_app.logger.exception("Could not load dashboard plugin widgets")
+        plugin_templates = ""
 
     rows = []
     if can_send_messages(user):
@@ -300,4 +314,5 @@ def widgets_html(user):
         </form>
     </dialog>
 </template>
-<script defer src="/assets/dashboard-widgets.js?v=12"></script>"""
+{plugin_templates}
+<script defer src="/assets/dashboard-widgets.js?v=13"></script>"""

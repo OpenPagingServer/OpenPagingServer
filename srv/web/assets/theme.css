@@ -25,6 +25,8 @@
     background: transparent;
     color: var(--ops-sidebar-text);
     border-bottom-color: var(--ops-sidebar-border);
+    font-family: var(--ops-ui-font, Roboto, Arial, sans-serif);
+    font-weight: 400;
 }
 
 .sidebar .brand {

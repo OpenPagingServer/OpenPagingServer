@@ -21,13 +21,14 @@
 .package-upload-header,
 .package-upload-actions { display: flex; align-items: center; }
 .package-upload-header { justify-content: space-between; padding: 18px 20px; border-bottom: 1px solid var(--upload-divider); }
-#content .package-upload .package-upload-header h2 { margin: 0; color: var(--upload-text); font-size: 1.25em; font-weight: 400; }
+:is(#content .package-upload, .package-upload) .package-upload-header h2 { margin: 0; color: var(--upload-text); font-size: 1.25em; font-weight: 400; }
 .package-upload .package-upload-close {
     border: 0; background: transparent; width: 36px; height: 36px; padding: 0;
     border-radius: 50%; cursor: pointer; color: var(--upload-close); font-size: 1.1em; flex: none;
 }
 .package-upload .package-upload-close:hover { background: var(--upload-close-hover); }
 .package-upload-body { padding: 20px; }
+.package-upload-error { margin: 0 0 12px; color: #b3261e; }
 .package-upload-picker {
     display: block; border: 2px dashed var(--upload-border); border-radius: 16px; padding: 22px;
     text-align: center; background: var(--upload-picker);
@@ -65,4 +66,5 @@ button.package-upload-button:hover { background: var(--ops-accent-hover); }
     }
     .package-upload button.package-upload-button.subtle { background: transparent; border-color: var(--ops-accent); }
     .package-upload-picker { color: var(--upload-muted); }
+    .package-upload-error { color: #ffb4ab; }
 }

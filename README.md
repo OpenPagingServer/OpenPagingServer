@@ -1,5 +1,3 @@
-Open Paging Server is currently in beta and not ready for production use yet.
-
 # 📢 Open Paging Server
 
 ### Open Paging Server is a free & open source public address, bell, and mass notification system that runs on existing VoIP infrastructure
@@ -26,6 +24,4 @@ Open Paging Server can be installed on Debian Linux using:
 ```
 curl -fsSL https://install.openpagingserver.org | bash
 ```
-Please note that this install script is still in beta and may have issues.
-[Install script's repo](https://github.com/OpenPagingServer/Installer)
 

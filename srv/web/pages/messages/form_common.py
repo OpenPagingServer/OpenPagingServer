@@ -29,6 +29,7 @@ from srv.web.app import (
     user_can_access_asset,
     visible_asset_paths_for_user,
 )
+from srv.web.asset_picker_search import ASSET_PICKER_SEARCH_HTML
 from tts import (
     SILENCE_UNITS,
     available_tts_voices,
@@ -153,22 +154,6 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
     background: radial-gradient(circle, var(--ops-accent) 0 5px, transparent 5.5px);
 }
 .public-color-group .md-radio-option input:focus-visible { outline: 2px solid var(--ops-accent); outline-offset: 3px; }
-.message-color-popover {
-    position: fixed;
-    inset: auto;
-    margin: 0;
-    padding: 12px;
-    border: 1px solid #8A8A8A;
-    border-radius: 8px;
-    color-scheme: light dark;
-    background: Canvas;
-    color: CanvasText;
-    box-shadow: 0 4px 12px #0003;
-}
-.message-color-popover .form-control { margin-bottom: 8px; }
-.message-color-channels { display: grid; gap: 6px; }
-.message-color-channels label { display: grid; grid-template-columns: 3em 9em; align-items: center; gap: 8px; }
-.message-color-channels input { accent-color: var(--ops-accent); min-width: 0; }
 .color-picker-input { height: 42px; width: 42px; padding: 0; border: 1px solid #DDD; border-radius: 4px; cursor: pointer; background: none; }
 .transfer-list-container { display: flex; gap: 12px; align-items: stretch; height: 300px; margin-top: 8px; }
 .tl-panel { flex: 1; display: flex; flex-direction: column; border: 1px solid #DDD; border-radius: 4px; background: #FFF; overflow: hidden; }
@@ -448,68 +433,32 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 
 
 MESSAGE_FORM_SCRIPT = r"""
-const colorPicker = document.getElementById('colorPicker');
-const colorHex = document.getElementById('colorHex');
-if (colorPicker?.type === 'color' && colorHex) {
-    colorPicker.addEventListener('input', function() {
-        colorHex.value = this.value.substring(1).toUpperCase();
-    });
-    colorHex.addEventListener('input', function() {
-        let val = this.value.replace(/[^A-Fa-f0-9]/g, '');
-        this.value = val.toUpperCase();
-        if (val.length === 6) colorPicker.value = '#' + val;
-    });
-}
-for (const picker of document.querySelectorAll('[data-message-color]')) {
+for (const picker of document.querySelectorAll('.color-picker-container')) {
     const hex = picker.querySelector('input[type="text"]');
-    const swatch = picker.querySelector('button');
-    const popover = picker.querySelector('[popover]');
-    const channels = Array.from(picker.querySelectorAll('input[type="range"]'));
+    const swatch = picker.querySelector('input[type="color"]');
+    if (!hex || !swatch) continue;
     const publicMode = picker.closest('.public-color-group');
     const custom = publicMode?.querySelector('#publicColorCustom');
-
-    function updateSwatch() {
-        const color = /^[A-F0-9]{6}$/i.test(hex.value) ? hex.value : '000000';
-        swatch.style.backgroundColor = '#' + color;
-        channels.forEach((channel, index) => {
-            channel.value = parseInt(color.slice(index * 2, index * 2 + 2), 16);
-        });
-    }
 
     function syncPublicColor() {
         if (!custom) return;
         hex.disabled = !custom.checked;
-        if (!custom.checked && popover.matches(':popover-open')) popover.hidePopover();
+        swatch.disabled = !custom.checked;
     }
 
-    popover.addEventListener('toggle', event => {
-        if (event.newState !== 'open') return;
-        const anchor = swatch.getBoundingClientRect();
-        const bounds = popover.getBoundingClientRect();
-        popover.style.left = Math.max(8, Math.min(anchor.left, innerWidth - bounds.width - 8)) + 'px';
-        popover.style.top = (anchor.bottom + bounds.height + 12 <= innerHeight
-            ? anchor.bottom + 4
-            : Math.max(8, anchor.top - bounds.height - 4)) + 'px';
+    swatch.addEventListener('input', () => {
+        hex.value = swatch.value.substring(1).toUpperCase();
     });
     hex.addEventListener('keydown', event => {
-        if (event.key === 'Enter') event.preventDefault();
+        if (picker.hasAttribute('data-message-color') && event.key === 'Enter') event.preventDefault();
     });
     hex.addEventListener('input', () => {
         hex.value = hex.value.replace(/[^A-F0-9]/gi, '').toUpperCase();
-        if (hex.value.length === 6 || !hex.value) updateSwatch();
+        if (hex.value.length === 6) swatch.value = '#' + hex.value;
+        if (!hex.value && picker.hasAttribute('data-message-color')) swatch.value = '#000000';
     });
-    for (const channel of channels) {
-        channel.addEventListener('input', () => {
-            hex.value = channels.map(input => Number(input.value).toString(16).padStart(2, '0')).join('').toUpperCase();
-            updateSwatch();
-        });
-    }
     publicMode?.addEventListener('change', syncPublicColor);
-    hex.form?.addEventListener('reset', () => requestAnimationFrame(() => {
-        updateSwatch();
-        syncPublicColor();
-    }));
-    updateSwatch();
+    hex.form?.addEventListener('reset', () => requestAnimationFrame(syncPublicColor));
     syncPublicColor();
 }
 let draggedItem = null;
@@ -776,7 +725,10 @@ function openAudioFilePicker(button) {
     selectAudioBlockList(button);
     const modal = document.getElementById('audioFilePickerModal');
     const backdrop = document.getElementById('audioFilePickerBackdrop');
-    if (modal) modal.classList.add('open');
+    if (modal) {
+        modal.classList.add('open');
+        resetAssetPickerSearch(modal);
+    }
     if (backdrop) backdrop.classList.add('open');
 }
 function closeAudioFilePicker() {
@@ -1369,6 +1321,7 @@ function openMessageIconPicker(isPublic = false) {
     clearMessageIconPickerMessage();
     elements.modal.classList.add('open');
     elements.backdrop.classList.add('open');
+    resetAssetPickerSearch(elements.modal);
 }
 function closeMessageIconPicker() {
     const elements = messageIconElements();
@@ -1395,9 +1348,10 @@ function chooseMessageIconAsset(button) {
 let publicImagePicker = false;
 function toggleMessageImagePicker(open, isPublic = false) {
     if (open) publicImagePicker = isPublic;
-    for (const id of ['messageImagePickerModal', 'messageImagePickerBackdrop']) {
-        document.getElementById(id)?.classList.toggle('open', open);
-    }
+    const modal = document.getElementById('messageImagePickerModal');
+    modal?.classList.toggle('open', open);
+    document.getElementById('messageImagePickerBackdrop')?.classList.toggle('open', open);
+    if (open && modal) resetAssetPickerSearch(modal);
 }
 function setMessageImageSelection(name, url, isPublic = publicImagePicker) {
     const prefix = isPublic ? 'public_' : '';
@@ -1564,18 +1518,10 @@ def message_color_picker_html(value="", *, public=False, disabled=False):
     hex_input = f"""<input type="text" class="form-control" id="{field_id}" name="{field}" value="{swatch if public else color}"
            aria-label="{label} hex value" placeholder="000000" style="width:150px"
            autocomplete="off" spellcheck="false" maxlength="6"{' pattern="[A-Fa-f0-9]{6}" required' if public else ''}{' disabled' if disabled else ''}>"""
-    controls = "".join(
-        f'<label>{channel}<input type="range" min="0" max="255" value="{int(swatch[index:index + 2], 16)}"></label>'
-        for channel, index in (("Red", 0), ("Green", 2), ("Blue", 4))
-    )
     return f"""<div class="color-picker-container" data-message-color>
-    <button type="button" id="{swatch_id}" class="color-picker-input" popovertarget="{swatch_id}Popover"
-            aria-label="Choose {label.lower()}" style="background-color:#{swatch}"></button>
-    {'' if public else hex_input}
-    <div class="message-color-popover" id="{swatch_id}Popover" popover>
-        {hex_input if public else ''}
-        <div class="message-color-channels">{controls}</div>
-    </div>
+    <input type="color" id="{swatch_id}" class="color-picker-input" value="#{swatch}"
+           aria-label="Choose {label.lower()}"{' disabled' if disabled else ''}>
+    {hex_input}
 </div>"""
 
 
@@ -2144,6 +2090,7 @@ def message_icon_field_html(current_value="", *, public=False):
                         <h2 id="messageIconPickerTitle">Select Icon</h2>
                         <button type="button" class="message-icon-picker-close" onclick="closeMessageIconPicker()" aria-label="Close">&times;</button>
                     </div>
+                    {ASSET_PICKER_SEARCH_HTML}
                     <div class="message-icon-picker-body">
                         <div class="message-icon-picker-grid">
 {picker_body}
@@ -2249,6 +2196,7 @@ def message_image_field_html(current_value="", *, public=False):
                         <h2 id="messageImagePickerTitle">Select Image</h2>
                         <button type="button" class="message-icon-picker-close" onclick="toggleMessageImagePicker(false)" aria-label="Close">&times;</button>
                     </div>
+                    {ASSET_PICKER_SEARCH_HTML}
                     <div class="message-icon-picker-body"><div class="message-icon-picker-grid">{cards}</div></div>
                 </div>
 """
@@ -2378,6 +2326,7 @@ def audio_transfer_html(available_files, selected_files=None, *, offline_only=Fa
                         <h2 id="audioFilePickerTitle">Select Audio File</h2>
                         <button type="button" class="message-icon-picker-close" onclick="closeAudioFilePicker()" aria-label="Close">&times;</button>
                     </div>
+                    {ASSET_PICKER_SEARCH_HTML}
                     <div class="message-icon-picker-body">
                         {picker_body}
                     </div>

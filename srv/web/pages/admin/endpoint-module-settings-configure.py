@@ -104,6 +104,10 @@ def handle_request():
     user = require_admin()
     if not isinstance(user, dict):
         return user
+    if demo_mode_enabled():
+        if request.args.get("frame") == "1" or request.path.rstrip("/") == "/admin/endpoint-module-settings-frame":
+            return demo_mode_iframe_html("manage-endpoints")
+        return demo_mode_page("Endpoint Module Settings", legacy_user_context(user), "endpoints", "manage-endpoints")
     module = request.args.get("module", "")
     info = endpoint_module_catalog().get(module)
     if not module_safe_name(module) or not info or not info.get("can_load", True) or not info.get("has_settings_page"):

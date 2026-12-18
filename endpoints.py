@@ -2,6 +2,7 @@ import base64
 import contextlib
 import hashlib
 import html
+import http.client
 import importlib.util
 import ipaddress
 import io
@@ -1056,6 +1057,7 @@ SIP_AMD_BEEP_MS = 100
 MULTICAST_RTP_MODULE = "multicastrtp"
 MULTICAST_RTP_TABLE = "endpoints-output-multicastrtp"
 MULTICAST_RTP_NAME = "Multicast RTP"
+MULTICAST_RTP_ALLOW_ODD_PORTS_SETTING = "multicast_rtp_allow_odd_ports"
 MULTICAST_RTP_DESCRIPTION = "Send multicast audio to IP phones and speakers or receive audio from another server or device"
 MULTICAST_RTP_WARNING = "Open Paging Server is unable to guarantee the delivery of audio to endpoints. Ensure that every single device subscribed to a multicast stream is able to reliably receive audio before beginning production use. Multicast packets are not transmitted over WAN and most VPN tunnels. In such a case you will need a multicast gateway."
 MULTICAST_RTP_COMPRESSED_CODECS = {
@@ -1146,11 +1148,13 @@ MULTICAST_GATEWAY_HOST = os.getenv("OPS_MULTICAST_GATEWAY_HOST", "127.0.0.1")
 MULTICAST_GATEWAY_PORT = int(os.getenv("OPS_MULTICAST_GATEWAY_PORT", "8710"))
 HTTP_REQUEST_MODULE = "httprequest"
 HTTP_REQUEST_TABLE = "endpoints-output-httprequest"
+HTTP_REQUEST_TEMPLATE_TABLE = "endpoints-output-httprequest-templates"
 HTTP_REQUEST_NAME = "HTTP Request"
 HTTP_REQUEST_DESCRIPTION = "Send broadcasts and control multicast audio via HTTP requests"
 HTTP_REQUEST_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD")
 HTTP_REQUEST_AUTH_TYPES = {"none", "basic", "digest", "apikey"}
 HTTP_REQUEST_DEFAULT_TIMEOUT = 30
+HTTP_REQUEST_STATUS_MODES = {"disabled": "Disabled", "ping": "Ping Host", "options": "OPTIONS Check"}
 HTTP_REQUEST_MULTICAST_PORT_RANGE = (20000, 49999)
 HTTP_REQUEST_MULTICAST_DELAY_MS = 80
 HTTP_REQUEST_MULTICAST_MAX_DELAY_MS = 5000
@@ -2386,7 +2390,7 @@ def multicast_rtp_standby_port_conflicts(source_urls):
     return conflicts
 
 
-def multicast_rtp_clean_values(values):
+def multicast_rtp_clean_values(values, *, require_even=True):
     name = str(values.get("name") or "").strip()
     if not name:
         raise ValueError("Name is required.")
@@ -2408,7 +2412,7 @@ def multicast_rtp_clean_values(values):
         "name": name,
         "direction": "output",
         "address": multicast_rtp_normalize_address(values.get("address")),
-        "port": multicast_rtp_clean_port(values.get("port"), require_even=True),
+        "port": multicast_rtp_clean_port(values.get("port"), require_even=require_even),
         "codec": codec,
         "payload_type": payload_type,
         "packet_ms": packet_ms,
@@ -2443,7 +2447,7 @@ def multicast_rtp_clean_source_ips(value):
     return result
 
 
-def multicast_rtp_clean_input_values(values):
+def multicast_rtp_clean_input_values(values, *, require_even=True):
     name = str(values.get("name") or "").strip()
     if not name:
         raise ValueError("Name is required.")
@@ -2458,7 +2462,7 @@ def multicast_rtp_clean_input_values(values):
         "name": name,
         "direction": "input",
         "address": multicast_rtp_normalize_address(values.get("address")),
-        "port": multicast_rtp_clean_port(values.get("port"), require_even=True),
+        "port": multicast_rtp_clean_port(values.get("port"), require_even=require_even),
         "source_ips": json.dumps(multicast_rtp_clean_source_ips(values.get("source_ips"))),
         "recipients": json.dumps(recipients),
         "broadcast_name": str(values.get("broadcast_name") or "").strip()[:255],
@@ -2560,7 +2564,146 @@ HTTP_REQUEST_AUDIO_COLUMNS = {
     "multicast_start_delay_ms": f"INT NOT NULL DEFAULT {HTTP_REQUEST_MULTICAST_DELAY_MS}",
     "simultaneous_mode": "VARCHAR(8) NOT NULL DEFAULT 'allow'",
 }
-HTTP_REQUEST_AUDIO_COLUMN_LIST = ", ".join(f"`{name}`" for name in HTTP_REQUEST_AUDIO_COLUMNS)
+HTTP_REQUEST_EXTRA_COLUMNS = {
+    **HTTP_REQUEST_AUDIO_COLUMNS,
+    "status_check": "VARCHAR(8) NOT NULL DEFAULT 'disabled'",
+    "template_id": "CHAR(64) DEFAULT NULL",
+    "template_values": "LONGTEXT DEFAULT NULL",
+}
+HTTP_REQUEST_COLUMNS = (
+    "name", "method", "url", "body", "auth_type", "auth_username", "auth_password",
+    "auth_header_name", "auth_header_value", "headers_json", "timeout", "include_audio_only",
+    *HTTP_REQUEST_EXTRA_COLUMNS,
+)
+HTTP_REQUEST_COLUMN_LIST = ", ".join(f"`{name}`" for name in HTTP_REQUEST_COLUMNS)
+HTTP_REQUEST_TEMPLATE_KEYS = set(HTTP_REQUEST_COLUMNS) - {"headers_json", "template_id", "template_values", "name"}
+
+
+HTTP_REQUEST_TEMPLATE_MAX_XML_BYTES = 5 * 1024 * 1024
+HTTP_REQUEST_TEMPLATE_UPLOAD_LIMIT = "5 MB"
+HTTP_REQUEST_TEMPLATE_MAX_FIELD_LENGTH = 4096
+HTTP_REQUEST_TEMPLATE_FIELD_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+HTTP_REQUEST_TEMPLATE_FIELD_REFERENCE = re.compile(r"\$\{field:([^{}]*)\}")
+HTTP_REQUEST_TEMPLATE_FIELD_TYPES = {"text", "password", "number", "textarea", "select"}
+
+
+class HttpRequestTemplateTreeBuilder(ET.TreeBuilder):
+    def doctype(self, name, public_id, system_id):
+        raise ValueError("XML templates cannot contain a document type declaration.")
+
+
+def http_request_template_text(element):
+    if len(element):
+        raise ValueError(f"<{element.tag}> must contain text. Use CDATA for an XML request body.")
+    return element.text or ""
+
+
+def http_request_parse_template(data):
+    if not data or len(data) > HTTP_REQUEST_TEMPLATE_MAX_XML_BYTES:
+        raise ValueError(f"Choose an XML template up to {HTTP_REQUEST_TEMPLATE_UPLOAD_LIMIT}.")
+    try:
+        xml = data.decode("utf-8-sig")
+        if "\x00" in xml:
+            raise ValueError("The template must be well-formed UTF-8 XML.")
+        parser = ET.XMLParser(encoding="utf-8", target=HttpRequestTemplateTreeBuilder())
+        root = ET.fromstring(xml, parser=parser)
+    except (UnicodeError, ET.ParseError) as exc:
+        raise ValueError("The template must be well-formed UTF-8 XML.") from exc
+    if root.tag != "http-endpoint-template":
+        raise ValueError("The root element must be <http-endpoint-template>.")
+    sections = {}
+    for child in root:
+        if child.tag not in {"title", "description", "fields", "request"} or child.tag in sections:
+            raise ValueError(f"Unexpected or repeated template element <{child.tag}>.")
+        sections[child.tag] = child
+    title = http_request_template_text(sections["title"]).strip() if "title" in sections else ""
+    if not title or len(title) > 255:
+        raise ValueError("Provide a template title up to 255 characters.")
+    description = http_request_template_text(sections["description"]).strip() if "description" in sections else ""
+    if len(description.encode("utf-8")) > 65535:
+        raise ValueError("The template description must be 65,535 bytes or fewer.")
+
+    fields = {}
+    for element in sections.get("fields", ()):
+        key = element.get("name", "")
+        kind = element.get("type", "text")
+        if element.tag != "field" or not HTTP_REQUEST_TEMPLATE_FIELD_NAME.fullmatch(key) or key in fields:
+            raise ValueError("Each <field> needs a unique name beginning with a letter.")
+        if kind not in HTTP_REQUEST_TEMPLATE_FIELD_TYPES:
+            raise ValueError(f"Unsupported field type for {key}.")
+        options = {}
+        for option in element:
+            value = option.get("value", "")
+            if kind != "select" or option.tag != "option" or not value or value in options:
+                raise ValueError(f"Select field {key} needs unique, nonempty option values.")
+            options[value] = http_request_template_text(option).strip() or value
+        if kind == "select" and not options:
+            raise ValueError(f"Select field {key} needs at least one option.")
+        required = element.get("required", "false")
+        if required not in {"true", "false"}:
+            raise ValueError(f"Set required to true or false for field {key}.")
+        field = {
+            "label": element.get("label", "").strip() or key,
+            "type": kind,
+            "required": required == "true",
+            "default": element.get("default", ""),
+            "options": options,
+        }
+        field["default"] = http_request_clean_template_field(field, field["default"], check_required=False)
+        fields[key] = field
+
+    request = {}
+    headers = []
+    for element in sections.get("request", ()):
+        key = element.tag
+        if key == "header":
+            name = element.get("name", "").strip()
+            if not name:
+                raise ValueError("Each <header> needs a name.")
+            headers.append({"name": name, "value": http_request_template_text(element).strip()})
+        elif key in HTTP_REQUEST_TEMPLATE_KEYS and key not in request:
+            value = http_request_template_text(element)
+            request[key] = value if key in {"body", "auth_password"} else value.strip()
+        else:
+            raise ValueError(f"Unexpected or repeated request setting <{key}>.")
+    if not request.get("url"):
+        raise ValueError("The template needs a <request> with a <url>.")
+    sources = [*request.values(), *(value for header in headers for value in header.values())]
+    for source in sources:
+        for key in HTTP_REQUEST_TEMPLATE_FIELD_REFERENCE.findall(source):
+            if key not in fields:
+                raise ValueError(f"The request references an undefined field named {key!r}.")
+    return {"title": title, "description": description, "fields": fields, "request": request, "headers": headers}
+
+
+def http_request_clean_template_field(field, value, *, check_required=True):
+    label = field["label"]
+    if field["type"] in {"number", "select"}:
+        value = value.strip()
+    if len(value) > HTTP_REQUEST_TEMPLATE_MAX_FIELD_LENGTH or "\x00" in value:
+        raise ValueError(f"{label} contains invalid text or exceeds {HTTP_REQUEST_TEMPLATE_MAX_FIELD_LENGTH} characters.")
+    if not value.strip() and check_required and field["required"]:
+        raise ValueError(f"{label} is required.")
+    if value and field["type"] == "number" and not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", value):
+        raise ValueError(f"Enter a number for {label}.")
+    if value and field["type"] == "select" and value not in field["options"]:
+        raise ValueError(f"Choose a valid option for {label}.")
+    return value
+
+
+def http_request_expand_template(template, values):
+    fields = {key: http_request_clean_template_field(field, values[key]) for key, field in template["fields"].items()}
+
+    def expand(text):
+        result = HTTP_REQUEST_TEMPLATE_FIELD_REFERENCE.sub(lambda match: fields[match.group(1)], text)
+        if len(result.encode("utf-8")) > 65535:
+            raise ValueError("An expanded request setting exceeds 65,535 bytes.")
+        return result
+
+    return {
+        **{key: expand(value) for key, value in template["request"].items()},
+        "headers": [{key: expand(value) for key, value in header.items()} for header in template["headers"]],
+    }
 
 
 def ensure_httprequest_schema():
@@ -2582,7 +2725,7 @@ def ensure_httprequest_schema():
                 "`headers_json` LONGTEXT DEFAULT NULL, "
                 "`timeout` INT NOT NULL DEFAULT 30, "
                 "`include_audio_only` TINYINT NOT NULL DEFAULT 1, "
-                + ", ".join(f"`{name}` {spec}" for name, spec in HTTP_REQUEST_AUDIO_COLUMNS.items()) + ", "
+                + ", ".join(f"`{name}` {spec}" for name, spec in HTTP_REQUEST_EXTRA_COLUMNS.items()) + ", "
                 "PRIMARY KEY (`id`)"
                 ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"
             )
@@ -2600,7 +2743,7 @@ def ensure_httprequest_schema():
                 "headers_json": "`headers_json` LONGTEXT DEFAULT NULL",
                 "timeout": "`timeout` INT NOT NULL DEFAULT 30",
                 "include_audio_only": "`include_audio_only` TINYINT NOT NULL DEFAULT 1",
-                **{name: f"`{name}` {spec}" for name, spec in HTTP_REQUEST_AUDIO_COLUMNS.items()},
+                **{name: f"`{name}` {spec}" for name, spec in HTTP_REQUEST_EXTRA_COLUMNS.items()},
             }
             for column, sql in additions.items():
                 if column not in columns:
@@ -2609,6 +2752,14 @@ def ensure_httprequest_schema():
                     except pymysql.err.OperationalError as exc:
                         if not exc.args or exc.args[0] != pymysql.constants.ER.DUP_FIELDNAME:
                             raise
+            cur.execute(
+                f"CREATE TABLE IF NOT EXISTS `{HTTP_REQUEST_TEMPLATE_TABLE}` ("
+                "`id` CHAR(64) NOT NULL PRIMARY KEY, "
+                "`title` VARCHAR(255) NOT NULL, "
+                "`description` TEXT NOT NULL, "
+                "`definition` LONGTEXT NOT NULL"
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"
+            )
         conn.commit()
     finally:
         conn.close()
@@ -2710,6 +2861,7 @@ def http_request_form_values(form, row=None):
         "auth_header_name": str(row.get("auth_header_name") or ""),
         "auth_header_value": str(row.get("auth_header_value") or ""),
         "timeout": str(row.get("timeout") or HTTP_REQUEST_DEFAULT_TIMEOUT),
+        "status_check": row.get("status_check") or "disabled",
         "include_audio_only": include_audio_only_default,
         "audio_stop_url": str(row.get("audio_stop_url") or ""),
         "multicast_codec": row.get("multicast_codec") or "PCMU",
@@ -2738,6 +2890,7 @@ def http_request_form_values(form, row=None):
         "auth_header_name": str(form.get("auth_header_name", values["auth_header_name"])).strip(),
         "auth_header_value": str(form.get("auth_header_value", values["auth_header_value"])),
         "timeout": str(form.get("timeout", values["timeout"])).strip(),
+        "status_check": form.get("status_check", values["status_check"]),
         "include_audio_only": "0" if form.get("skip_audio_only") else "1",
         **audio_values,
         "headers": http_request_form_headers(form, row),
@@ -2749,8 +2902,13 @@ def http_request_clean_values(values):
     url = str(values.get("url") or "").strip()
     if not name:
         raise ValueError("Name is required.")
+    if len(name) > 255:
+        raise ValueError("Name must be 255 characters or fewer.")
     if not url:
         raise ValueError("URL is required.")
+    status_check = values.get("status_check") or "disabled"
+    if status_check not in HTTP_REQUEST_STATUS_MODES:
+        raise ValueError("Choose a valid status check.")
     http_request_media_sections(url, {})
     audio_stop_url = ""
     codec = "PCMU"
@@ -2780,6 +2938,8 @@ def http_request_clean_values(values):
     auth_password = str(values.get("auth_password") or "")
     auth_header_name = str(values.get("auth_header_name") or "").strip()
     auth_header_value = str(values.get("auth_header_value") or "")
+    if max(len(auth_username), len(auth_password), len(auth_header_name)) > 255:
+        raise ValueError("Username, password, and API Key header name must each be 255 characters or fewer.")
     if auth_type in {"basic", "digest"} and not auth_username:
         raise ValueError("Username is required for the selected authentication type.")
     if auth_type == "apikey":
@@ -2801,6 +2961,7 @@ def http_request_clean_values(values):
         "auth_header_value": auth_header_value,
         "headers": sip_clean_headers(values.get("headers") or []),
         "timeout": http_request_clean_timeout(values.get("timeout")),
+        "status_check": status_check,
         "include_audio_only": 0 if values.get("include_audio_only") in (0, "0") else 1,
         "audio_stop_url": audio_stop_url,
         "multicast_codec": codec,
@@ -2816,18 +2977,16 @@ def http_request_clean_values(values):
 def http_request_rows():
     ensure_httprequest_schema()
     return sip_query_all(
-        f"SELECT `id`, `name`, `method`, `url`, `body`, `auth_type`, `auth_username`, `auth_password`, "
-        f"`auth_header_name`, `auth_header_value`, `headers_json`, `timeout`, `include_audio_only`, {HTTP_REQUEST_AUDIO_COLUMN_LIST} "
-        f"FROM `{HTTP_REQUEST_TABLE}` ORDER BY `name` ASC, `id` ASC"
+        f"SELECT r.*, t.`title` AS template_name FROM `{HTTP_REQUEST_TABLE}` r "
+        f"LEFT JOIN `{HTTP_REQUEST_TEMPLATE_TABLE}` t ON t.`id`=r.`template_id` "
+        "ORDER BY r.`name` ASC, r.`id` ASC"
     )
 
 
 def http_request_row(row_id):
     ensure_httprequest_schema()
     rows = sip_query_all(
-        f"SELECT `id`, `name`, `method`, `url`, `body`, `auth_type`, `auth_username`, `auth_password`, "
-        f"`auth_header_name`, `auth_header_value`, `headers_json`, `timeout`, `include_audio_only`, {HTTP_REQUEST_AUDIO_COLUMN_LIST} "
-        f"FROM `{HTTP_REQUEST_TABLE}` WHERE id=%s LIMIT 1",
+        f"SELECT * FROM `{HTTP_REQUEST_TABLE}` WHERE id=%s LIMIT 1",
         (row_id,),
     )
     return rows[0] if rows else None
@@ -3248,21 +3407,21 @@ def service_monitor_humanize_conn_error(exc):
     return text or "Connection failed"
 
 
-def service_monitor_probe_ping(host, timeout):
+def service_monitor_probe_ping(host, timeout, *, count=4):
     host = str(host or "").strip()
     if not host:
         return False, "No host configured"
     timeout = max(1, int(timeout or 4))
     try:
         if os.name == "nt":
-            args = ["ping", "-n", "4", "-w", str(timeout * 1000), host]
+            args = ["ping", "-n", str(count), "-w", str(timeout * 1000), host]
         else:
-            args = ["ping", "-c", "4", "-W", str(timeout), host]
+            args = ["ping", "-c", str(count), "-W", str(timeout), host]
         result = subprocess.run(
             args,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            timeout=(timeout * 4) + 6,
+            timeout=(timeout * count) + 6,
             text=True,
         )
         output = (result.stdout or "").strip()
@@ -4003,18 +4162,100 @@ def http_request_endpoint_count():
         return 0
 
 
+def http_request_probe_status(mode, url):
+    try:
+        parts = urllib.parse.urlsplit(http_request_media_sections(url, {}))
+        host = parts.hostname
+        if parts.scheme not in {"http", "https"} or not host:
+            return "Unchecked (HTTP URL required)", "unchecked"
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            host = host.encode("idna").decode("ascii")
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", host):
+                return "Unchecked (valid host required)", "unchecked"
+        if mode == "ping":
+            online, _detail = service_monitor_probe_ping(host, 1, count=1)
+            return ("Online", "online") if online else ("Offline (no ping reply)", "offline")
+
+        target = parts.path or "/"
+        if parts.query:
+            target += "?" + parts.query
+        if "${" in target:
+            target = "*"
+        connection_type = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        connection = connection_type(host, parts.port, timeout=2)
+        try:
+            connection.request("OPTIONS", target)
+            with connection.getresponse() as response:
+                status = response.status
+        finally:
+            connection.close()
+        state = "online" if 200 <= status < 300 else "offline"
+        return f"{state.title()} (HTTP {status})", state
+    except (ValueError, OSError, http.client.HTTPException):
+        return "Offline (status check failed)", "offline"
+
+
+class HttpRequestStatusChecks:
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="http-status")
+        self.lock = threading.Lock()
+        self.checks = {}
+        self.in_flight = set()
+
+    def statuses(self, rows):
+        active = {
+            row["id"]: (row["status_check"], str(row.get("url") or ""))
+            for row in rows if row.get("status_check") in {"ping", "options"}
+        }
+        statuses = {}
+        pending = {}
+        now = time.monotonic()
+        with self.lock:
+            self.in_flight = {future for future in self.in_flight if not future.done()}
+            self.checks = {key: check for key, check in self.checks.items() if active.get(key) == check[0]}
+            oldest_first = sorted(active, key=lambda key: self.checks[key][2] if key in self.checks else 0)
+            for key in oldest_first:
+                config = active[key]
+                check = self.checks.get(key)
+                status = ("Checking…", "unchecked")
+                if check:
+                    _, future, started, previous = check
+                    status = future.result() if future.done() else previous
+                if (not check or (future.done() and now - started >= 30)) and len(self.in_flight) < 8:
+                    future = self.pool.submit(http_request_probe_status, *config)
+                    self.in_flight.add(future)
+                    self.checks[key] = (config, future, now, status)
+                if key in self.checks and status[1] == "unchecked":
+                    pending[key] = self.checks[key][1]
+                statuses[key] = status
+        if pending:
+            wait(pending.values(), timeout=0.25)
+            statuses.update({key: future.result() for key, future in pending.items() if future.done()})
+        return statuses
+
+
+http_request_status_checks = HttpRequestStatusChecks()
+
+
 def get_http_request_endpoint_status():
+    rows = http_request_rows()
+    statuses = http_request_status_checks.statuses(rows)
     endpoints = []
-    for row in http_request_rows():
+    for row in rows:
         row_id = row.get("id")
         method = http_request_clean_method(row.get("method") or "POST")
+        status, state = statuses.get(row_id, ("", "disabled"))
         endpoints.append(
             {
                 "id": f"request-{row_id}",
                 "name": str(row.get("name") or f"HTTP Request {row_id}"),
-                "address": str(row.get("url") or ""),
+                "address": "" if row.get("template_id") else str(row.get("url") or ""),
                 "model": "",
-                "status": "",
+                "template_name": row.get("template_name") or "",
+                "status": status,
+                "status_state": state,
                 "type": f"{method} Request",
                 "direction": "Output",
                 "input_type": "Output",
@@ -4134,7 +4375,7 @@ def ensure_siptrunks_schema():
                 "`name` VARCHAR(255) NOT NULL DEFAULT '', "
                 "`extension` VARCHAR(100) NOT NULL DEFAULT '', "
                 "`group` VARCHAR(255) DEFAULT NULL, "
-                "`trigger` VARCHAR(100) NOT NULL DEFAULT 'page', "
+                "`trigger` VARCHAR(2048) NOT NULL DEFAULT 'page', "
                 "`passcode` VARCHAR(64) DEFAULT NULL, "
                 "PRIMARY KEY (`id`), KEY `extension_idx` (`extension`)"
                 ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"
@@ -4228,12 +4469,19 @@ def ensure_siptrunks_schema():
                 "name": "`name` VARCHAR(255) NOT NULL DEFAULT ''",
                 "extension": "`extension` VARCHAR(100) NOT NULL DEFAULT ''",
                 "group": "`group` VARCHAR(255) DEFAULT NULL",
-                "trigger": "`trigger` VARCHAR(100) NOT NULL DEFAULT 'page'",
+                "trigger": "`trigger` VARCHAR(2048) NOT NULL DEFAULT 'page'",
                 "passcode": "`passcode` VARCHAR(64) DEFAULT NULL",
             }
             for column, sql in dialplan_additions.items():
                 if column not in dialplan_columns:
                     cur.execute(f"ALTER TABLE `{SIP_DIALPLAN_TABLE}` ADD COLUMN {sql}")
+            cur.execute(f"SHOW COLUMNS FROM `{SIP_DIALPLAN_TABLE}` LIKE 'trigger'")
+            trigger_column = cur.fetchone()
+            if trigger_column and str(trigger_column.get("Type") or "").lower() != "varchar(2048)":
+                cur.execute(
+                    f"ALTER TABLE `{SIP_DIALPLAN_TABLE}` MODIFY `trigger` "
+                    "VARCHAR(2048) NOT NULL DEFAULT 'page'"
+                )
             output_columns = sip_table_columns(cur, SIP_OUTPUT_TABLE)
             output_additions = {
                 "name": "`name` VARCHAR(255) NOT NULL DEFAULT ''",
@@ -4738,11 +4986,33 @@ def sip_fetch_messages():
         return []
 
 
-def sip_dialplan_trigger(trigger_type, message_id, wakeup_trunk_id="", disa_frequency=""):
+def sip_play_stream_trigger(source_kind, source_value):
+    source_kind = str(source_kind or "").strip().lower()
+    source_value = str(source_value or "").strip()
+    if source_kind == "network":
+        sources = multicast_rtp_clean_source_list([source_value])
+        if not sources:
+            raise ValueError("Enter a network stream URL.")
+        source = sources[0]
+    elif source_kind == "linein":
+        sources = multicast_rtp_clean_source_list([{"kind": "linein", "input_id": source_value}])
+        source = sources[0]["input_id"]
+    else:
+        raise ValueError("Choose a network stream or Line-in source.")
+    trigger = f"playstream:{source_kind}:{source}"
+    if len(trigger) > 2048:
+        raise ValueError("The network stream URL is too long.")
+    return trigger
+
+
+def sip_dialplan_trigger(trigger_type, message_id, wakeup_trunk_id="", disa_frequency="",
+                         play_stream_kind="", play_stream_source=""):
     if trigger_type == "message":
         return "message:" + str(message_id or "").strip()
     if trigger_type == "wakeup":
         return "wakeup:" + (wakeup_trunk_id or wakeup.ORIGIN_TRUNK)
+    if trigger_type == "playstream":
+        return sip_play_stream_trigger(play_stream_kind, play_stream_source)
     if trigger_type == "disa" and disa_frequency in {"2600", "2400"}:
         return "disa:" + disa_frequency
     if trigger_type in {"page", "panic", "#testtone", "#echotest", "disa"}:
@@ -4754,6 +5024,8 @@ def sip_split_dialplan_trigger(value):
     value = str(value or "page").strip()
     if value.startswith("message:"):
         return "message", value.split(":", 1)[1]
+    if value.startswith("playstream:"):
+        return "playstream", value.split(":", 1)[1]
     if value == "wakeup" or value.startswith("wakeup:"):
         return "wakeup", value.partition(":")[2] or wakeup.ORIGIN_TRUNK
     if value in {"disa:2600", "disa:2400"}:
@@ -4772,7 +5044,7 @@ def sip_form_frame(body):
         ".success{background:#E8F5E9;border:1px solid #A5D6A7;color:#1B5E20;padding:10px;border-radius:6px;margin-bottom:12px}.error{background:#FFEBEE;border:1px solid #EF9A9A;color:#B71C1C;padding:10px;border-radius:6px;margin-bottom:12px}.notice{background:#FFF8E1;border:1px solid #FFE082;color:#5D4037;padding:10px;border-radius:6px;margin-bottom:12px;line-height:1.4}.meta{color:#5f6368;margin:0 0 14px}.advanced{border:1px solid #e6e8eb;border-radius:6px;overflow:hidden}.advanced summary{cursor:pointer;padding:10px 11px;font-weight:500}.advanced-body{border-top:1px solid #e6e8eb;padding:12px;display:grid;gap:14px}"
         ".dropdown-checklist{position:relative}.dropdown-checklist summary{list-style:none;cursor:pointer;padding:10px 11px;border:1px solid #ccd1d5;border-radius:6px;background:#fff}.dropdown-checklist summary::-webkit-details-marker{display:none}.dropdown-panel{position:absolute;top:calc(100% + 6px);left:0;right:0;z-index:20;border:1px solid #d8dde2;border-radius:6px;padding:8px;display:grid;gap:6px;max-height:220px;overflow:auto;background:#fff;box-shadow:0 8px 18px rgba(0,0,0,.14)}"
         ".md-checkbox-container{display:flex;align-items:center;position:relative;cursor:pointer;font-size:14px;font-weight:400;color:#202124;user-select:none;width:100%;gap:12px}.md-checkbox-container input{position:absolute;opacity:0;cursor:pointer;height:0;width:0}.md-checkmark{position:relative;display:inline-block;flex:0 0 auto;height:20px;width:20px;background:#fff;border:2px solid #5f6368;border-radius:2px;transition:all .2s}.md-checkbox-container:hover input ~ .md-checkmark{border-color:#202124}.md-checkbox-container input:checked ~ .md-checkmark{background:var(--ops-accent);border-color:var(--ops-accent)}.md-checkmark:after{content:\"\";position:absolute;display:none;left:6px;top:2px;width:4px;height:10px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}.md-checkbox-container input:checked ~ .md-checkmark:after{display:block}.md-checkbox-text{flex:1 1 auto;min-width:0}.check.disabled{opacity:.55}.switch-row{display:flex;align-items:center;gap:10px}.switch{position:relative;width:44px;height:24px}.switch input{opacity:0;width:0;height:0}.slider{position:absolute;cursor:pointer;inset:0;background:#9aa0a6;border-radius:999px;transition:.2s}.slider:before{content:\"\";position:absolute;height:18px;width:18px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s;box-shadow:0 1px 2px rgba(0,0,0,.25)}.switch input:checked + .slider{background:var(--ops-accent)}.switch input:checked + .slider:before{transform:translateX(20px)}.hint{color:#5f6368;font-size:.9em}"
-        "@media(prefers-color-scheme:dark){body{background:#1e1e1e;color:#e0e0e0}.form-surface,.surface{background:#232323;border-color:#333;box-shadow:none}.control,input,select,.dropdown-checklist summary,.dropdown-panel{background:#171717;border-color:#3a3a3a;color:#eee}.notice{background:#332800;border-color:#5f4b00;color:#FFE8A3}.advanced{border-color:#333}.advanced-body{border-top-color:#333}button,.button{background:#BB86FC;color:#000}.danger{background:#EF9A9A}.meta,.hint,.md-checkbox-container{color:#aaa}.md-checkmark{border-color:#9AA0A6;background:#171717}.md-checkbox-container:hover input ~ .md-checkmark{border-color:#E8EAED}.md-checkbox-container input:checked ~ .md-checkmark{background:#8AB4F8;border-color:#8AB4F8}.md-checkmark:after{border-color:#171717}.switch input:checked + .slider{background:#BB86FC}}</style>"
+        "@media(prefers-color-scheme:dark){body{background:#1e1e1e;color:#e0e0e0}.form-surface,.surface{background:#232323;border-color:#333;box-shadow:none}.control,input,select,.dropdown-checklist summary,.dropdown-panel{background:#171717;border-color:#3a3a3a;color:#eee}.notice{background:#332800;border-color:#5f4b00;color:#FFE8A3}.advanced{border-color:#333}.advanced-body{border-top-color:#333}button,.button{background:var(--ops-accent);color:var(--ops-on-accent,#fff)}.danger{background:#EF9A9A}.meta,.hint,.md-checkbox-container{color:#aaa}.md-checkmark{border-color:#9AA0A6;background:#171717}.md-checkbox-container:hover input ~ .md-checkmark{border-color:#E8EAED}.md-checkbox-container input:checked ~ .md-checkmark{background:var(--ops-accent);border-color:var(--ops-accent)}.md-checkmark:after{border-color:#171717}.switch input:checked + .slider{background:var(--ops-accent)}}</style>"
         + body
     )
 
@@ -4791,7 +5063,8 @@ def sip_dialplan_fields(values):
     )
     wakeup_available = wakeup.enabled(get_db_connection)
     trigger_choices = [("page", "Paging"), ("message", "Send Message"), ("panic", "Panic Button"),
-                       ("#testtone", "Milliwatt Test Tone"), ("#echotest", "Echo Test"), ("disa", "DISA")]
+                       ("playstream", "Play Stream"), ("#testtone", "Milliwatt Test Tone"),
+                       ("#echotest", "Echo Test"), ("disa", "DISA")]
     if wakeup_available or values["trigger_type"] == "wakeup":
         trigger_choices.append(("wakeup", "Wake Up Calls" if wakeup_available else "Wake Up Calls (disabled)"))
     trigger_options = "".join(
@@ -4802,6 +5075,13 @@ def sip_dialplan_fields(values):
         f'<option value="{h(row["id"])}"{" selected" if str(row["id"]) == values.get("wakeup_trunk_id") else ""}>{h(row.get("name") or row["id"])}</option>'
         for row in sip_trunk_output_choices()
     ) if wakeup_available or values["trigger_type"] == "wakeup" else ""
+    linein_options = "".join(
+        f'<option value="{h(source["id"])}"{" selected" if source["id"] == values.get("play_stream_source") else ""}>{h(source["name"])}</option>'
+        for source in sound_card_input_sources()
+    )
+    stream_kind = values.get("play_stream_kind") or "network"
+    network_stream_selected = " selected" if stream_kind == "network" else ""
+    linein_selected = " selected" if stream_kind == "linein" else ""
     return f"""<div class="row"><label>Name</label><input class="control" name="name" value="{h(values["name"])}" required></div>
 <div class="row"><label>Extension</label><input class="control short-control" name="extension" id="extension" value="{h(values["extension"])}" required pattern="[0-9*#]*" inputmode="tel"></div>
 <div class="row"><label>Trigger</label><select class="control" name="trigger_type" id="triggerType">{trigger_options}</select></div>
@@ -4818,6 +5098,17 @@ def sip_dialplan_fields(values):
 </div>
 <div class="row trigger-extra" id="messageRow"><label>Message</label><select class="control" name="message_id"><option value="">Choose a message</option>{message_options}</select></div>
 <div class="row trigger-extra" id="wakeupTrunkRow"><label for="wakeupTrunk">Callback SIP trunk</label><select class="control" name="wakeup_trunk_id" id="wakeupTrunk"><option value="{wakeup.ORIGIN_TRUNK}">Origin trunk</option>{trunk_options}</select></div>
+<div class="row trigger-extra" id="playStreamRow">
+  <label for="playStreamKind">Stream source</label>
+  <select class="control" name="play_stream_kind" id="playStreamKind">
+    <option value="network"{network_stream_selected}>Network Stream</option>
+    <option value="linein"{linein_selected}>Line-in</option>
+  </select>
+  <input class="control" type="text" name="play_stream_source" id="playStreamNetwork" value="{h(values.get("play_stream_source") if stream_kind == "network" else "")}" placeholder="https://... or rtp://host:port">
+  <select class="control" name="play_stream_linein" id="playStreamLinein">
+    <option value="">Choose a Line-in source</option>{linein_options}
+  </select>
+</div>
 <div class="row trigger-extra" id="groupRow"><label>Groups</label><input type="hidden" name="group" id="groupValue" value="{h(values["group"])}"><details class="dropdown-checklist" id="groupDropdown"><summary id="groupSummary">Select groups</summary><div class="dropdown-panel">{group_options}</div></details></div>
 <label class="switch-row" id="passcodeToggleRow"><span>Use a passcode</span><span class="switch"><input type="checkbox" name="require_passcode" value="1" id="requirePasscode"{" checked" if values.get("require_passcode") == "1" else ""}><span class="slider"></span></span></label>
 <div class="row" id="passcodeRow"><label>Passcode</label><input class="control short-control" name="passcode" id="passcode" value="{h(values["passcode"])}" pattern="[0-9A-D]*" inputmode="text"></div>
@@ -4826,6 +5117,10 @@ const triggerType = document.getElementById('triggerType');
 const groupRow = document.getElementById('groupRow');
 const messageRow = document.getElementById('messageRow');
 const wakeupTrunk = document.getElementById('wakeupTrunk');
+const playStreamRow = document.getElementById('playStreamRow');
+const playStreamKind = document.getElementById('playStreamKind');
+const playStreamNetwork = document.getElementById('playStreamNetwork');
+const playStreamLinein = document.getElementById('playStreamLinein');
 const disaSupervision = document.getElementById('disaSupervision');
 const disaFrequency = document.getElementById('disaFrequency');
 const requirePasscode = document.getElementById('requirePasscode');
@@ -4845,10 +5140,21 @@ function syncTrigger() {{
   messageRow.style.display = value === 'message' ? 'grid' : 'none';
   document.getElementById('wakeupTrunkRow').style.display = isWakeup ? 'grid' : 'none';
   wakeupTrunk.required = isWakeup;
+  playStreamRow.style.display = value === 'playstream' ? 'grid' : 'none';
+  syncPlayStreamSource();
   passcodeToggleRow.style.display = isPanicButton ? 'none' : 'flex';
   if (isPanicButton) requirePasscode.checked = false;
   syncDisaSupervision();
   syncPasscode();
+}}
+function syncPlayStreamSource() {{
+  const isNetwork = playStreamKind.value === 'network';
+  playStreamNetwork.style.display = isNetwork ? 'block' : 'none';
+  playStreamNetwork.required = triggerType.value === 'playstream' && isNetwork;
+  playStreamNetwork.disabled = !isNetwork;
+  playStreamLinein.style.display = isNetwork ? 'none' : 'block';
+  playStreamLinein.required = triggerType.value === 'playstream' && !isNetwork;
+  playStreamLinein.disabled = isNetwork;
 }}
 function syncDisaSupervision() {{
   const isDisa = triggerType.value === 'disa';
@@ -4896,6 +5202,7 @@ function blockInvalidInput(input, pattern) {{
   }});
 }}
 triggerType.addEventListener('change', syncTrigger);
+playStreamKind.addEventListener('change', syncPlayStreamSource);
 disaSupervision.addEventListener('change', syncDisaSupervision);
 requirePasscode.addEventListener('change', syncPasscode);
 passcode.addEventListener('input', () => {{ passcode.value = passcode.value.toUpperCase().replace(/[^0-9A-D]/g, ''); }});
@@ -5613,6 +5920,7 @@ class BuiltinSipTrunksWeb:
             "auth": {"name": "", "username": "", "password": "", "ipaddr": "0.0.0.0"},
             "outbound": sip_outbound_trunk_form_values(),
             "dialplan": {"name": "", "extension": "", "group": "", "trigger_type": "page", "message_id": "", "wakeup_trunk_id": "",
+                         "play_stream_kind": "network", "play_stream_source": "",
                          "require_passcode": "", "passcode": "", "disa_supervision": "", "disa_frequency": "2600"},
             "number": sip_number_form_values(),
         }[form_type]
@@ -5766,19 +6074,29 @@ class BuiltinSipTrunksWeb:
                 values["group"] = sip_clean_groups(values["group"] or request.form.getlist("group_item"))
                 values["passcode"] = values["passcode"].upper() if values["require_passcode"] == "1" else ""
                 values["disa_supervision"] = bool(request.form.get("disa_supervision"))
+                values["play_stream_source"] = request.form.get(
+                    "play_stream_linein" if values["play_stream_kind"] == "linein" else "play_stream_source", ""
+                ).strip()
                 disa_frequency = values["disa_frequency"] if values["disa_supervision"] else ""
-                trigger = sip_dialplan_trigger(
-                    values["trigger_type"], values["message_id"], values["wakeup_trunk_id"], disa_frequency,
-                )
+                try:
+                    trigger = sip_dialplan_trigger(
+                        values["trigger_type"], values["message_id"], values["wakeup_trunk_id"], disa_frequency,
+                        values["play_stream_kind"], values["play_stream_source"],
+                    )
+                except ValueError as exc:
+                    trigger = ""
+                    error = str(exc)
                 if values["trigger_type"] not in {"page", "message", "panic"}:
                     values["group"] = ""
                 if values["trigger_type"] == "panic":
                     values["passcode"] = ""
-                if not values["name"] or not values["extension"]:
+                if error:
+                    pass
+                elif not values["name"] or not values["extension"]:
                     error = "Name and extension are required."
                 elif not re.fullmatch(r"[0-9*#]+", values["extension"]):
                     error = "Extension can only contain 0-9, *, and #."
-                elif values["trigger_type"] not in {"page", "message", "panic", "#testtone", "#echotest", "wakeup", "disa"}:
+                elif values["trigger_type"] not in {"page", "message", "panic", "playstream", "#testtone", "#echotest", "wakeup", "disa"}:
                     error = "Choose a valid trigger."
                 elif values["trigger_type"] == "disa" and values["disa_supervision"] and disa_frequency not in {"2600", "2400"}:
                     error = "Choose a valid DISA supervision frequency."
@@ -6039,17 +6357,30 @@ class BuiltinSipTrunksWeb:
                 wakeup_trunk_id = request.form.get("wakeup_trunk_id", "").strip()
                 disa_supervision = bool(request.form.get("disa_supervision"))
                 disa_frequency = request.form.get("disa_frequency", "2600").strip() if disa_supervision else ""
-                trigger = sip_dialplan_trigger(trigger_type, message_id, wakeup_trunk_id, disa_frequency)
+                play_stream_kind = request.form.get("play_stream_kind", "network").strip()
+                play_stream_source = request.form.get(
+                    "play_stream_linein" if play_stream_kind == "linein" else "play_stream_source", ""
+                ).strip()
+                try:
+                    trigger = sip_dialplan_trigger(
+                        trigger_type, message_id, wakeup_trunk_id, disa_frequency,
+                        play_stream_kind, play_stream_source,
+                    )
+                except ValueError as exc:
+                    trigger = ""
+                    error = str(exc)
                 duplicate = sip_query_all(f"SELECT id FROM `{SIP_DIALPLAN_TABLE}` WHERE extension=%s AND id<>%s", (extension, row_id))
                 if trigger_type not in {"page", "message", "panic"}:
                     group = ""
                 if trigger_type == "panic":
                     passcode = ""
-                if not name or not extension:
+                if error:
+                    pass
+                elif not name or not extension:
                     error = "Enter a name and extension."
                 elif not re.fullmatch(r"[0-9*#]+", extension):
                     error = "Extension can only contain 0-9, *, and #."
-                elif trigger_type not in {"page", "message", "panic", "#testtone", "#echotest", "wakeup", "disa"}:
+                elif trigger_type not in {"page", "message", "panic", "playstream", "#testtone", "#echotest", "wakeup", "disa"}:
                     error = "Choose a valid trigger."
                 elif trigger_type == "disa" and disa_supervision and disa_frequency not in {"2600", "2400"}:
                     error = "Choose a valid DISA supervision frequency."
@@ -6072,7 +6403,9 @@ class BuiltinSipTrunksWeb:
                         (name, extension, group or None, trigger, passcode or None, row_id),
                     )
                     return sip_endpoint_saved(request, page, user)
-                row.update({"name": name, "extension": extension, "group": group, "trigger": trigger, "passcode": passcode,
+                row.update({"name": name, "extension": extension, "group": group, "trigger": trigger,
+                            "trigger_type": trigger_type, "message_id": message_id, "passcode": passcode,
+                            "play_stream_kind": play_stream_kind, "play_stream_source": play_stream_source,
                             "disa_supervision": disa_supervision, "disa_frequency": disa_frequency})
         if action == "delete":
             body = f'<form method="post" class="grid surface"><p class="meta">Delete {h(row.get("name") or endpoint_id)}?</p><button class="danger" type="submit">Delete Endpoint</button></form>'
@@ -6112,6 +6445,14 @@ class BuiltinSipTrunksWeb:
             body = sip_number_form_html(sip_number_form_values(row), error, "Save SIP Number Endpoint")
         else:
             trigger_type, message_id = sip_split_dialplan_trigger(row.get("trigger"))
+            trigger_type = row.get("trigger_type") or trigger_type
+            play_stream_kind, play_stream_source = ("network", "")
+            if trigger_type == "playstream":
+                play_stream_kind, _, play_stream_source = message_id.partition(":")
+            if "play_stream_kind" in row:
+                play_stream_kind = row.get("play_stream_kind") or "network"
+                play_stream_source = row.get("play_stream_source") or ""
+            message_id = row.get("message_id", message_id)
             values = {
                 "name": str(row.get("name") or ""),
                 "extension": str(row.get("extension") or ""),
@@ -6119,6 +6460,8 @@ class BuiltinSipTrunksWeb:
                 "trigger_type": trigger_type,
                 "message_id": message_id if trigger_type == "message" else "",
                 "wakeup_trunk_id": message_id if trigger_type == "wakeup" else "",
+                "play_stream_kind": play_stream_kind,
+                "play_stream_source": play_stream_source,
                 "disa_supervision": row.get("disa_supervision", trigger_type == "disa" and bool(message_id)),
                 "disa_frequency": row.get("disa_frequency", message_id if trigger_type == "disa" else "2600"),
                 "require_passcode": "1" if row.get("passcode") else "",
@@ -7280,7 +7623,6 @@ MULTICAST_RTP_FORM_SCRIPT = r"""<script>
     return first.length > 0 && first.length <= 4 && first.indexOf('ff') === 0;
   }
   function isMulticastAddress(value) { return isIpv4Multicast(value) || isIpv6Multicast(value); }
-  function isValidPort(value) { var p = Number(value); return Number.isInteger(p) && p >= 2 && p <= 65534 && p % 2 === 0; }
   function isValidPayloadType(value) {
     var pt = Number(value);
     if (!Number.isInteger(pt)) return false;
@@ -7310,7 +7652,10 @@ MULTICAST_RTP_FORM_SCRIPT = r"""<script>
   function syncMulticastForm() {
     var errors = [];
     if (!isMulticastAddress(multicastAddress.value)) errors.push('Enter a multicast address.');
-    if (!isValidPort(multicastPort.value)) errors.push('Enter an even UDP port.');
+    var portValidity = multicastPort.validity;
+    var portError = portValidity.valueMissing || portValidity.badInput || portValidity.rangeUnderflow || portValidity.rangeOverflow || portValidity.stepMismatch
+      ? (multicastPort.step === '2' ? 'Enter an even UDP port.' : 'Enter a valid UDP port.') : '';
+    if (portError) errors.push(portError);
     if (!isValidPayloadType(multicastPayloadType.value)) errors.push('Use the assigned static RTP payload type or a dynamic value between 96 and 127.');
     if (!isValidPacketMs(packetMs.value)) errors.push(packetSizeError());
     var mode = getStandbyMode();
@@ -7323,7 +7668,7 @@ MULTICAST_RTP_FORM_SCRIPT = r"""<script>
       }
     }
     multicastAddress.setCustomValidity(errors.some(function(e) { return e.indexOf('multicast') >= 0; }) ? 'Enter a multicast address.' : '');
-    multicastPort.setCustomValidity(errors.some(function(e) { return e.indexOf('port') >= 0; }) ? 'Enter an even UDP port.' : '');
+    multicastPort.setCustomValidity(portError);
     multicastPayloadType.setCustomValidity(errors.some(function(e) { return e.indexOf('payload type') >= 0; }) ? 'Enter a valid RTP payload type.' : '');
     packetMs.setCustomValidity(errors.some(function(e) { return e.indexOf('Packet size') >= 0; }) ? packetSizeError() : '');
     multicastClientError.textContent = errors.join(' ');
@@ -7453,7 +7798,19 @@ def bell_gain_field(value):
             f'<select class="control short-control" name="amp_bell">{options}</select></div>')
 
 
-def multicast_rtp_form_html(values, error, submit_label, stream_active=False):
+def multicast_rtp_require_even_ports():
+    rows = sip_query_all(
+        "SELECT value FROM systemsettings WHERE parameter=%s",
+        (MULTICAST_RTP_ALLOW_ODD_PORTS_SETTING,),
+    )
+    return not rows or rows[0]["value"] != "1"
+
+
+def multicast_rtp_port_attributes(require_even):
+    return 'min="2" max="65534" step="2"' if require_even else 'min="1" max="65535" step="1"'
+
+
+def multicast_rtp_form_html(values, error, submit_label, stream_active=False, *, require_even=True):
     error_html = f'<div class="error">{h(error)}</div>' if error else ""
     show_docs = multicast_rtp_show_online_docs()
     linein_endpoints = sound_card_input_sources()
@@ -7555,7 +7912,7 @@ def multicast_rtp_form_html(values, error, submit_label, stream_active=False):
 <div class="notice">{h(MULTICAST_RTP_WARNING)}</div>
 <div class="row"><label>Name</label><input class="control" name="name" value="{h(values.get("name"))}" required></div>
 <div class="row"><label>Multicast Address</label><input class="control" name="address" id="multicastAddress" value="{h(values.get("address"))}" required></div>
-<div class="row"><label>Port</label><input class="control short-control" type="number" name="port" id="multicastPort" value="{h(values.get("port"))}" min="2" max="65534" step="2" required></div>
+<div class="row"><label>Port</label><input class="control short-control" type="number" name="port" id="multicastPort" value="{h(values.get("port"))}" {multicast_rtp_port_attributes(require_even)} required></div>
 <div class="row"><label>Codec</label><select class="control short-control" name="codec" id="multicastCodec">{codec_options}</select></div>
 <div class="codec-note warn" id="codecChangeWarn" style="display:none"><span class="codec-note-icon">&#9888;</span><span>Changing codec, payload type, or packet size will cause audio to stop momentarily</span></div>
 <div class="codec-note info" id="codecHdInfo" style="display:none"><span class="codec-note-icon">&#9432;</span><span id="codecHdInfoText"></span></div>
@@ -7598,7 +7955,7 @@ def multicast_rtp_form_html(values, error, submit_label, stream_active=False):
     return body + js_config + MULTICAST_RTP_FORM_SCRIPT + loop_warning
 
 
-def multicast_rtp_input_form_html(values, error, submit_label):
+def multicast_rtp_input_form_html(values, error, submit_label, *, require_even=True):
     groups = sip_fetch_groups()
     selected = {str(item) for item in values.get("recipients", [])}
     group_items = "".join(
@@ -7616,7 +7973,7 @@ def multicast_rtp_input_form_html(values, error, submit_label):
     return f'''{error_html}<form method="post" class="grid form-surface" id="multicastRtpInputForm">
 <div class="row"><label>Name</label><input class="control" name="name" value="{h(values.get("name"))}" required></div>
 <div class="row"><label>Multicast Address</label><input class="control" name="address" value="{h(values.get("address"))}" required></div>
-<div class="row"><label>Port</label><input class="control short-control" type="number" name="port" value="{h(values.get("port"))}" min="2" max="65534" step="2" required></div>
+<div class="row"><label>Port</label><input class="control short-control" type="number" name="port" value="{h(values.get("port"))}" {multicast_rtp_port_attributes(require_even)} required></div>
 <div class="row"><label>Source IP Restriction</label><input class="control" name="source_ips" value="{h(source_ips)}" placeholder="Add IP addresses to restrict to certain sources"><span class="meta">Separate multiple IP addresses with commas. If empty, any source may transmit.</span></div>
 <div class="row recipient-row"><label>Recipients</label><details class="dropdown-checklist multi-select"><summary id="rtpRecipientsSummary">Select recipients</summary><div class="dropdown-panel">{group_items or '<span>No groups configured.</span>'}</div></details></div>
 <div class="row"><label>Broadcast name</label><input class="control" name="broadcast_name" maxlength="255" value="{h(values.get("broadcast_name"))}"></div>
@@ -7638,6 +7995,7 @@ class BuiltinMulticastRTPWeb:
             return page("Endpoint Form", "<h1>Endpoint form not found</h1>", "endpoints", user, status=404)
         error = ""
         is_input = form_type == "input"
+        require_even = multicast_rtp_require_even_ports()
         values = ({
             "name": request.form.get("name", "") if request.method == "POST" else "",
             "address": request.form.get("address", "") if request.method == "POST" else "",
@@ -7649,7 +8007,8 @@ class BuiltinMulticastRTPWeb:
         } if is_input else multicast_rtp_form_values(request.form if request.method == "POST" else None))
         if request.method == "POST":
             try:
-                clean = multicast_rtp_clean_input_values(values) if is_input else multicast_rtp_clean_values(values)
+                clean_values = multicast_rtp_clean_input_values if is_input else multicast_rtp_clean_values
+                clean = clean_values(values, require_even=require_even)
                 duplicate = sip_query_all(
                     f"SELECT id FROM `{MULTICAST_RTP_TABLE}` WHERE direction=%s AND address=%s AND port=%s LIMIT 1",
                     (clean["direction"], clean["address"], clean["port"]),
@@ -7667,7 +8026,10 @@ class BuiltinMulticastRTPWeb:
                 return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
             except ValueError as exc:
                 error = str(exc)
-        body = multicast_rtp_input_form_html(values, error, "Add Multicast RTP Input") if is_input else multicast_rtp_form_html(values, error, "Add Multicast RTP")
+        if is_input:
+            body = multicast_rtp_input_form_html(values, error, "Add Multicast RTP Input", require_even=require_even)
+        else:
+            body = multicast_rtp_form_html(values, error, "Add Multicast RTP", require_even=require_even)
         return page(MULTICAST_RTP_NAME, sip_form_frame(body), "endpoints", user)
 
     def render_action(self, action, endpoint_id, request, conn_factory, page, user):
@@ -7681,6 +8043,7 @@ class BuiltinMulticastRTPWeb:
         is_input = str(row.get("direction") or "output").lower() == "input"
         if (kind == "input") != is_input:
             return page("Endpoint Action", "<h1>Endpoint not found</h1>", "endpoints", user, status=404)
+        require_even = action == "edit" and multicast_rtp_require_even_ports()
         error = ""
         if request.method == "POST":
             if action == "delete":
@@ -7692,7 +8055,8 @@ class BuiltinMulticastRTPWeb:
                 "recipients": request.form.getlist("recipients"), "broadcast_name": request.form.get("broadcast_name", ""),
                 "maximum_duration": request.form.get("maximum_duration", "0")} if is_input else multicast_rtp_form_values(request.form, row))
             try:
-                clean = multicast_rtp_clean_input_values(values) if is_input else multicast_rtp_clean_values(values)
+                clean_values = multicast_rtp_clean_input_values if is_input else multicast_rtp_clean_values
+                clean = clean_values(values, require_even=require_even)
                 duplicate = sip_query_all(
                     f"SELECT id FROM `{MULTICAST_RTP_TABLE}` WHERE direction=%s AND address=%s AND port=%s AND id<>%s LIMIT 1",
                     (clean["direction"], clean["address"], clean["port"], row_id),
@@ -7722,9 +8086,9 @@ class BuiltinMulticastRTPWeb:
                 except Exception: recipients = []
                 try: source_ips = json.loads(row.get("source_ips") or "[]")
                 except Exception: source_ips = []
-                body = multicast_rtp_input_form_html({**row, "recipients": recipients, "source_ips": source_ips}, error, "Save Multicast RTP Input")
+                body = multicast_rtp_input_form_html({**row, "recipients": recipients, "source_ips": source_ips}, error, "Save Multicast RTP Input", require_even=require_even)
             else:
-                body = multicast_rtp_form_html(multicast_rtp_form_values(None, row), error, "Save Multicast RTP", stream_active=multicast_rtp_endpoint_streaming(row_id))
+                body = multicast_rtp_form_html(multicast_rtp_form_values(None, row), error, "Save Multicast RTP", stream_active=multicast_rtp_endpoint_streaming(row_id), require_even=require_even)
         return page("Endpoint Action", sip_form_frame(body), "endpoints", user)
 
     def render_settings(self, request, conn_factory, page, user):
@@ -9363,13 +9727,57 @@ def http_request_headers_rows_html(headers):
     return "".join(rows_html)
 
 
+def http_request_status_field(selected):
+    options = "".join(
+        f'<option value="{mode}"{" selected" if selected == mode else ""}>{label}</option>'
+        for mode, label in HTTP_REQUEST_STATUS_MODES.items()
+    )
+    return (
+        '<div class="row"><label for="httpStatusCheck">Status Check</label>'
+        f'<select class="control short-control" id="httpStatusCheck" name="status_check">{options}</select></div>'
+    )
+
+
+def http_request_template_form_html(template, name, status_check, values, error, submit_label):
+    fields = []
+    for key, field in template["fields"].items():
+        control_id = f"template_{key}"
+        value = values[key]
+        required = " required" if field["required"] else ""
+        control_attrs = f'class="control" id="{control_id}" name="{control_id}"{required}'
+        if field["type"] == "select":
+            options = ['<option value="">Select an option</option>']
+            options.extend(
+                f'<option value="{h(option)}"{" selected" if option == value else ""}>{h(label)}</option>'
+                for option, label in field["options"].items()
+            )
+            control = f'<select {control_attrs}>{"".join(options)}</select>'
+        elif field["type"] == "textarea":
+            control = f'<textarea {control_attrs} maxlength="{HTTP_REQUEST_TEMPLATE_MAX_FIELD_LENGTH}">{h(value)}</textarea>'
+        else:
+            attrs = 'type="text" inputmode="decimal"' if field["type"] == "number" else f'type="{field["type"]}"'
+            control = f'<input {control_attrs} {attrs} maxlength="{HTTP_REQUEST_TEMPLATE_MAX_FIELD_LENGTH}" value="{h(value)}">'
+        fields.append(f'<div class="row"><label for="{control_id}">{h(field["label"])}</label>{control}</div>')
+
+    error_html = f'<div class="error">{h(error)}</div>' if error else ""
+    description = f'<p class="meta">{h(template["description"])}</p>' if template["description"] else ""
+    status_field = "" if "status_check" in template["request"] else http_request_status_field(status_check)
+    return f"""{error_html}<form method="post" class="grid form-surface">
+<h2>{h(template["title"])}</h2>{description}
+<div class="row"><label for="httpTemplateName">Name</label><input class="control" id="httpTemplateName" name="name" maxlength="255" value="{h(name)}" required></div>
+{"".join(fields)}
+{status_field}
+<button class="button" type="submit">{h(submit_label)}</button>
+</form>"""
+
+
 def http_request_form_html(values, error, submit_label):
     range_start = str(values.get("multicast_range_start") or "")
     range_end = str(values.get("multicast_range_end") or "")
     addresses = f"{range_start} - {range_end}" if range_start and range_end and range_start != range_end else range_start or range_end
     error_html = f'<div class="error">{h(error)}</div>' if error else ""
-    method = http_request_clean_method(values.get("method") or "POST")
-    auth_type = http_request_clean_auth_type(values.get("auth_type") or "none")
+    method = values.get("method") or "POST"
+    auth_type = values.get("auth_type") or "none"
     method_options = "".join(
         f'<option value="{h(item)}"{" selected" if method == item else ""}>{h(item)}</option>'
         for item in HTTP_REQUEST_METHODS
@@ -9391,6 +9799,7 @@ def http_request_form_html(values, error, submit_label):
 <div class="row"><label>Name <span style="color:#C62828">*</span></label><input class="control" name="name" value="{h(values.get("name"))}" required></div>
 <div class="row"><label>HTTP Method</label><select class="control short-control" name="method">{method_options}</select></div>
 <div class="row"><label>URL <span style="color:#C62828">*</span></label><div class="http-var-wrap"><input class="control" id="httpUrl" name="url" value="{h(values.get("url"))}" placeholder="ex: https://api.example.com/sendmsg/${{shortmessage}}/${{longmessage}}" required><button type="button" class="http-var-badge" onclick="openHttpVarPicker('httpUrl')" title="Insert Variable">&#36;&#123;x&#125;</button></div></div>
+{http_request_status_field(values.get("status_check"))}
 <div id="httpMulticastFields" style="display:none;gap:14px">
 <div class="row"><label for="httpAudioStopUrl">Audio stop URL</label><div class="http-var-wrap"><input class="control" id="httpAudioStopUrl" name="audio_stop_url" value="{h(values.get("audio_stop_url"))}" placeholder="None"><button type="button" class="http-var-badge" onclick="openHttpVarPicker('httpAudioStopUrl')" title="Insert Variable">&#36;&#123;x&#125;</button></div></div>
 <div class="row"><label for="httpMulticastCodec">Multicast Codec</label><select class="control" id="httpMulticastCodec" name="multicast_codec">{codec_options}</select></div>
@@ -9838,9 +10247,30 @@ def http_request_expand_variables(text, metadata, space_format="%20"):
 
 class BuiltinHttpRequestWeb:
     def forms(self):
-        return {
+        ensure_httprequest_schema()
+        forms = {
             "request": {"label": HTTP_REQUEST_NAME, "description": HTTP_REQUEST_DESCRIPTION},
         }
+        for row in sip_query_all(
+            f"SELECT id, title, description FROM `{HTTP_REQUEST_TEMPLATE_TABLE}` ORDER BY title, id"
+        ):
+            forms[f"template-{row['id']}"] = {"label": row["title"], "description": row["description"]}
+        return forms
+
+    def upload_template(self, upload):
+        if not upload or not upload.filename.lower().endswith(".xml"):
+            raise ValueError("Choose an XML template with the .xml extension.")
+        raw = upload.stream.read(HTTP_REQUEST_TEMPLATE_MAX_XML_BYTES + 1)
+        template = http_request_parse_template(raw)
+        if template["request"].get("status_check", "disabled") not in HTTP_REQUEST_STATUS_MODES:
+            raise ValueError("The template status_check must be disabled, ping, or options.")
+        template_id = hashlib.sha256(raw).hexdigest()
+        ensure_httprequest_schema()
+        sip_execute(
+            f"INSERT INTO `{HTTP_REQUEST_TEMPLATE_TABLE}` (id, title, description, definition) VALUES (%s, %s, %s, %s) "
+            "ON DUPLICATE KEY UPDATE id=id",
+            (template_id, template["title"], template["description"], json.dumps(template, ensure_ascii=False)),
+        )
 
     def render_message_vendor_specific(self, value="", field_name="", context=None):
         try:
@@ -9891,86 +10321,94 @@ class BuiltinHttpRequestWeb:
 
     def render_form(self, form_type, request, conn_factory, page, user):
         ensure_httprequest_schema()
-        if form_type not in self.forms():
+        template_id = form_type.removeprefix("template-") if form_type.startswith("template-") else None
+        if form_type != "request" and template_id is None:
             return page("Endpoint Form", "<h1>Endpoint form not found</h1>", "endpoints", user, status=404)
-        error = ""
-        values = http_request_form_values(request.form if request.method == "POST" else None)
-        if request.method == "POST":
-            try:
-                clean = http_request_clean_values(values)
-                sip_execute(
-                    f"INSERT INTO `{HTTP_REQUEST_TABLE}` (`name`, `method`, `url`, `body`, `auth_type`, `auth_username`, `auth_password`, `auth_header_name`, `auth_header_value`, `headers_json`, `timeout`, `include_audio_only`, {HTTP_REQUEST_AUDIO_COLUMN_LIST}) "
-                    "VALUES (" + ",".join(["%s"] * (12 + len(HTTP_REQUEST_AUDIO_COLUMNS))) + ")",
-                    (
-                        clean["name"],
-                        clean["method"],
-                        clean["url"],
-                        clean["body"],
-                        clean["auth_type"],
-                        clean["auth_username"],
-                        clean["auth_password"],
-                        clean["auth_header_name"],
-                        clean["auth_header_value"],
-                        json.dumps(clean["headers"]),
-                        clean["timeout"],
-                        clean["include_audio_only"],
-                        *(clean[key] for key in HTTP_REQUEST_AUDIO_COLUMNS),
-                    ),
-                )
-                return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
-            except ValueError as exc:
-                error = str(exc)
-        body = http_request_form_html(values, error, "Add HTTP Request")
-        return page(HTTP_REQUEST_NAME, sip_form_frame(body), "endpoints", user)
+        return self.render_editor(request, page, user, template_id=template_id)
 
     def render_action(self, action, endpoint_id, request, conn_factory, page, user):
-        ensure_httprequest_schema()
         kind, _, row_id = str(endpoint_id or "").partition("-")
         if action not in {"edit", "delete"} or kind != "request" or not row_id.isdigit():
             return page("Endpoint Action", "<h1>Invalid endpoint action</h1>", "endpoints", user, status=400)
         row = http_request_row(row_id)
         if not row:
             return page("Endpoint Action", "<h1>Endpoint not found</h1>", "endpoints", user, status=404)
-        error = ""
+        if action == "edit":
+            return self.render_editor(request, page, user, row=row, template_id=row.get("template_id"))
         if request.method == "POST":
-            if action == "delete":
-                sip_execute(f"DELETE FROM `{HTTP_REQUEST_TABLE}` WHERE id=%s", (row_id,))
-                return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
-            values = http_request_form_values(request.form, row)
-            try:
-                clean = http_request_clean_values(values)
-                sip_execute(
-                    f"UPDATE `{HTTP_REQUEST_TABLE}` SET `name`=%s, `method`=%s, `url`=%s, `body`=%s, `auth_type`=%s, `auth_username`=%s, `auth_password`=%s, `auth_header_name`=%s, `auth_header_value`=%s, `headers_json`=%s, `timeout`=%s, `include_audio_only`=%s, "
-                    + ", ".join(f"`{key}`=%s" for key in HTTP_REQUEST_AUDIO_COLUMNS) + " WHERE id=%s",
-                    (
-                        clean["name"],
-                        clean["method"],
-                        clean["url"],
-                        clean["body"],
-                        clean["auth_type"],
-                        clean["auth_username"],
-                        clean["auth_password"],
-                        clean["auth_header_name"],
-                        clean["auth_header_value"],
-                        json.dumps(clean["headers"]),
-                        clean["timeout"],
-                        clean["include_audio_only"],
-                        *(clean[key] for key in HTTP_REQUEST_AUDIO_COLUMNS),
-                        row_id,
-                    ),
-                )
-                return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
-            except ValueError as exc:
-                error = str(exc)
-                row.update(values)
-        if action == "delete":
-            error_html = f'<div class="error">{h(error)}</div>' if error else ""
-            body = f"""{error_html}<form method="post" class="grid surface">
+            sip_execute(f"DELETE FROM `{HTTP_REQUEST_TABLE}` WHERE id=%s", (row_id,))
+            return self.saved_page(page, user)
+        body = f"""<form method="post" class="grid surface">
 <p class="meta">Delete {h(row.get("name") or endpoint_id)}?</p>
 <button class="danger" type="submit">Delete Endpoint</button></form>"""
-        else:
-            body = http_request_form_html(http_request_form_values(None, row), error, "Save HTTP Request")
         return page("Endpoint Action", sip_form_frame(body), "endpoints", user)
+
+    def render_editor(self, request, page, user, *, row=None, template_id=None):
+        row = row or {}
+        form = request.form if request.method == "POST" else None
+        values = http_request_form_values(form, row)
+        template = None
+        field_values = {}
+        if template_id:
+            templates = sip_query_all(
+                f"SELECT definition FROM `{HTTP_REQUEST_TEMPLATE_TABLE}` WHERE id=%s", (template_id,)
+            )
+            if not templates:
+                return page("Endpoint Form", "<h1>HTTP template not found</h1>", "endpoints", user, status=404)
+            template = json.loads(templates[0]["definition"])
+            saved = json.loads(row.get("template_values") or "{}")
+            if form is None:
+                values["name"] = row.get("name") or template["title"]
+            if "status_check" in template["request"]:
+                values["status_check"] = template["request"]["status_check"]
+            field_values = {
+                key: form.get(f"template_{key}", "") if form is not None else saved.get(key, field["default"])
+                for key, field in template["fields"].items()
+            }
+
+        error = ""
+        if form is not None:
+            try:
+                request_values = values
+                if template:
+                    request_values = {
+                        **http_request_form_values(None),
+                        **http_request_expand_template(template, field_values),
+                        "name": values["name"],
+                        "status_check": values["status_check"],
+                    }
+                clean = http_request_clean_values(request_values)
+                clean.update(
+                    headers_json=json.dumps(clean["headers"]),
+                    template_id=template_id,
+                    template_values=json.dumps(field_values) if template else None,
+                )
+                params = tuple(clean[key] for key in HTTP_REQUEST_COLUMNS)
+                if row:
+                    assignments = ", ".join(f"`{key}`=%s" for key in HTTP_REQUEST_COLUMNS)
+                    sip_execute(f"UPDATE `{HTTP_REQUEST_TABLE}` SET {assignments} WHERE id=%s", (*params, row["id"]))
+                else:
+                    placeholders = ", ".join(["%s"] * len(params))
+                    sip_execute(
+                        f"INSERT INTO `{HTTP_REQUEST_TABLE}` ({HTTP_REQUEST_COLUMN_LIST}) VALUES ({placeholders})",
+                        params,
+                    )
+                return self.saved_page(page, user)
+            except ValueError as exc:
+                error = str(exc)
+
+        submit_label = "Save HTTP Request" if row else "Add HTTP Request"
+        if template:
+            body = http_request_template_form_html(
+                template, values["name"], values["status_check"], field_values, error, submit_label,
+            )
+        else:
+            body = http_request_form_html(values, error, submit_label)
+        return page(template["title"] if template else HTTP_REQUEST_NAME, sip_form_frame(body), "endpoints", user)
+
+    @staticmethod
+    def saved_page(page, user):
+        return page("Endpoint Saved", "<script>window.top.location.href='/admin/manage-endpoints'</script><p>Endpoint saved.</p>", "endpoints", user)
 
     def render_settings(self, request, conn_factory, page, user):
         return page(HTTP_REQUEST_NAME, "<p>No additional settings are required for HTTP Request.</p>", "endpoints", user)

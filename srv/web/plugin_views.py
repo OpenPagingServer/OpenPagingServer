@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from functools import lru_cache
 from zoneinfo import available_timezones
 
-from flask import abort, current_app, redirect, request, send_file, session, url_for
+from flask import abort, current_app, g, jsonify, redirect, request, send_file, session, url_for
 
 from srv import plugins
 from srv.web.app import (
@@ -188,12 +188,12 @@ def management_html(error=""):
                 {fields}
                 <div class="plugin-dialog-body">{sip_notice}{permissions_html(package, active)}</div>
                 <div class="plugin-dialog-actions">
+                    {PLUGIN_TRUST_NOTICE if not enabled else ''}
                     <button class="plugin-button" type="button" data-plugin-close>{"Cancel" if enabled else "Decline"}</button>
                     <button class="plugin-button primary" name="plugin_operation" value="enable">
                         {"Save permissions" if enabled else "Accept"}
                     </button>
                 </div>
-                {PLUGIN_TRUST_NOTICE if not enabled else ''}
             </form>""", style=" plugin-consent-dialog")
         state = "Enabled" if enabled else "Disabled"
         metadata = " - ".join(part for part in (
@@ -267,6 +267,27 @@ def sidebar_links(user, active):
                 links.append(f'<a href="{h(href)}"{selected}><span class="nav-icon">{image}</span>'
                              f'<span class="nav-label">{h(label)}</span></a>')
     return links
+
+
+def dashboard_widget_templates(user):
+    if demo_mode_enabled() or getattr(g, "ops_soft_logout", False):
+        return ""
+    packages, states, _ = plugins.catalog(enabled_only=True)
+    role = plugins.user_principals(user)[0]
+    grants = plugins.user_grants(user) if role != "admin" and any(p.widgets for p in packages.values()) else set()
+    templates = []
+    for package in sorted(packages.values(), key=lambda item: (item.name.casefold(), item.key)):
+        if plugins.active_grants(package, states.get(package.key)) is None:
+            continue
+        for slug, title in package.widgets.items():
+            if not plugins.widget_allowed(package, slug, role, grants):
+                continue
+            identifier = f"plugin:{package.key}:{slug}"
+            url = url_for("dashboard_plugin_widget", plugin_id=package.key, slug=slug)
+            templates.append(f'<template data-widget-type="{h(identifier)}" data-widget-title="{h(title)}" '
+                             f'data-widget-plugin="{h(package.name)}" data-widget-url="{h(url)}">'
+                             '<p role="status">Loading widget…</p></template>')
+    return "".join(templates)
 
 
 ACTION_ERRORS = (ValueError, OSError, ET.ParseError, tarfile.TarError, EOFError)
@@ -415,6 +436,57 @@ def page_summary(result):
     return f'<div class="overview-summary-grid plugin-overview-summary">{"".join(cards)}</div>' if cards else ""
 
 
+def page_content(result, package, role, grants):
+    paragraphs = result.get("paragraphs")
+    content = "".join(f"<p>{h(item)}</p>" for item in paragraphs[:64] if isinstance(item, str)) \
+        if isinstance(paragraphs, list) else ""
+    links = result.get("links")
+    if isinstance(links, list):
+        for target in links[:8]:
+            if isinstance(target, str) and target in package.pages and plugins.page_allowed(package, target, role, grants):
+                url = url_for("plugin_page", plugin_id=package.key, slug=target)
+                content += f'<p><a href="{h(url)}">{h(package.pages[target])}</a></p>'
+    return content
+
+
+def handle_dashboard_widget(plugin_id, slug):
+    user = require_user()
+    if not isinstance(user, dict):
+        return user
+    if getattr(g, "ops_soft_logout", False):
+        abort(403)
+    if demo_mode_enabled():
+        abort(404)
+    package, state = plugins.load(plugin_id)
+    if not package or slug not in package.widgets:
+        abort(404)
+    grants = plugins.active_grants(package, state)
+    if grants is None:
+        abort(404)
+    role = plugins.user_principals(user)[0]
+    user_grants = plugins.user_grants(user) if role != "admin" else set()
+    if not plugins.widget_allowed(package, slug, role, user_grants):
+        abort(403)
+    permissions = sorted(permission for permission in package.user_permissions
+                         if role == "admin" or (package.key, package.digest, permission) in user_grants)
+    try:
+        result = plugins.run(package, grants, {
+            "widget": slug, "method": "GET", "fields": {},
+            "user": {"role": role, "permissions": permissions},
+        }, administrator=role == "admin")
+        content = page_summary(result) + page_content(result, package, role, user_grants)
+        refresh = result.get("refresh_seconds")
+        if type(refresh) is not int or not 15 <= refresh <= 300:
+            refresh = 60
+        response = jsonify(html=content or '<p>No content available.</p>', refresh_seconds=refresh)
+    except Exception:
+        current_app.logger.exception("Plugin widget failed for %s:%s", package.key, slug)
+        response = jsonify(error="This widget could not be loaded.")
+        response.status_code = 500
+    response.cache_control.no_store = True
+    return response
+
+
 def page_toolbar(result, package, role, grants):
     def link(item, *, menu=False):
         if not isinstance(item, dict):
@@ -560,15 +632,7 @@ def handle_plugin_page(plugin_id, slug):
         summary = page_summary(result)
         toolbar = page_toolbar(result, package, role, user_grants)
         tabs, picker = page_navigation(result, package, slug, role, user_grants)
-        paragraphs = result.get("paragraphs")
-        content = "".join(f"<p>{h(item)}</p>" for item in paragraphs[:64] if isinstance(item, str)) \
-            if isinstance(paragraphs, list) else ""
-        links = result.get("links")
-        if isinstance(links, list):
-            for target in links[:8]:
-                if isinstance(target, str) and target in package.pages and plugins.page_allowed(package, target, role, user_grants):
-                    url = url_for("plugin_page", plugin_id=package.key, slug=target)
-                    content += f'<p><a href="{h(url)}">{h(package.pages[target])}</a></p>'
+        content = page_content(result, package, role, user_grants)
         allow_assets = role == "admin" and "broadcast_manage" in grants
         action = result.get("action")
         message_layout = allow_assets and isinstance(action, dict) and action.get("layout") == "message"

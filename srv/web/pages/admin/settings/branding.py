@@ -1,5 +1,6 @@
 
 from srv.web.app import *
+from srv.web.asset_picker_search import ASSET_PICKER_SEARCH_HTML
 from srv.web.pages.admin.settings.common import settings_page
 
 
@@ -193,6 +194,7 @@ def handle_request():
                             <h2 id="loginBackgroundTitle">Select Login Background Image</h2>
                             <button type="button" class="message-icon-picker-close" onclick="closeLoginBackgroundPicker()" aria-label="Close">&times;</button>
                         </div>
+                        {ASSET_PICKER_SEARCH_HTML}
                         <div class="message-icon-picker-body"><div class="message-icon-picker-grid">{background_options}</div></div>
                     </div>
                 </div>
@@ -205,7 +207,12 @@ def handle_request():
         </div>
     </div>"""
     script = r"""
-function openLoginBackgroundPicker(){document.getElementById('loginBackgroundModal').classList.add('open');document.getElementById('loginBackgroundBackdrop').classList.add('open');}
+function openLoginBackgroundPicker(){
+    const modal = document.getElementById('loginBackgroundModal');
+    modal.classList.add('open');
+    document.getElementById('loginBackgroundBackdrop').classList.add('open');
+    resetAssetPickerSearch(modal);
+}
 function closeLoginBackgroundPicker(){document.getElementById('loginBackgroundModal').classList.remove('open');document.getElementById('loginBackgroundBackdrop').classList.remove('open');}
 function chooseLoginBackground(button){
     if(button.getAttribute('data-supported')!=='1')return;

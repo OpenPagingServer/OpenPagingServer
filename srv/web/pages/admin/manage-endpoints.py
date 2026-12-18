@@ -88,6 +88,8 @@ def cmp_key_text(value):
 def endpoint_display_line(endpoint):
     if endpoint.get("module") == web_widget.MODULE:
         return web_widget.NAME
+    if endpoint.get("module") == "httprequest" and endpoint.get("template_name"):
+        return f"{endpoint['template_name']} (HTTP Endpoint)"
     module = str(endpoint.get("module_display") or "").strip()
     endpoint_type = str(endpoint.get("type") or "").strip()
     model = str(endpoint.get("model") or "").strip()
@@ -135,6 +137,7 @@ def endpoint_rows(payload):
                     "id": endpoint.get("id") or "",
                     "name": endpoint.get("name") or "",
                     "model": endpoint.get("model") or "",
+                    "template_name": endpoint.get("template_name") or "",
                     "address": endpoint.get("address") or "",
                     "status": endpoint.get("status") or "",
                     "status_state": endpoint.get("status_state") or "",
@@ -203,6 +206,8 @@ def handle_request():
             query = urlencode({"module": endpoint.get("module"), "id": endpoint_id})
             status = "" if endpoint.get("module") == web_widget.MODULE else str(endpoint.get("status") or "")
             address = endpoint.get("address")
+            if endpoint.get("module") == "httprequest" and endpoint.get("template_name"):
+                address = ""
             meta_line = endpoint_display_line(endpoint)
             if address and not status:
                 meta_line = f"{meta_line} - {address}" if meta_line else address

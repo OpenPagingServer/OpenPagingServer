@@ -20,6 +20,8 @@
   const compact = window.matchMedia('(max-width:767px)');
   const columns = 12;
   const widgetCards = new Map();
+  const pluginWidgets = new Map();
+  const pluginType = /^plugin:(?:dev:)?[a-z][a-z0-9_-]{0,47}:[a-z][a-z0-9_-]{0,47}$/;
   const resizeObserver = new ResizeObserver(() => {
     widgetCards.forEach((config, card) => applySize(card, config));
   });
@@ -34,6 +36,7 @@
   let pendingWrites = 0;
   let refreshing = false;
   let layoutChanged = false;
+  let pluginRequests = Promise.resolve();
   const previousLayout = loadLegacyWidgets();
   let widgets = loadCachedWidgets() ?? previousLayout ?? defaultWidgets();
 
@@ -82,7 +85,8 @@
   }
 
   function normalizeLayout(layout) {
-    return layout.filter(config => config && catalog.has(config.type))
+    return layout.filter(config => config && typeof config.type === 'string' &&
+      (catalog.has(config.type) || pluginType.test(config.type)))
       .map(config => widgetConfig(config.type, config));
   }
 
@@ -165,6 +169,8 @@
       if (JSON.stringify(layout) !== JSON.stringify(widgets)) {
         resizeObserver.disconnect();
         widgetCards.clear();
+        pluginWidgets.forEach(dispose => dispose());
+        pluginWidgets.clear();
         clocks.clear();
         window.clearInterval(clockTimer);
         clockTimer = null;
@@ -816,6 +822,49 @@
     card.dispatchEvent(new Event('dashboard-edit-change'));
   }
 
+  function bindPluginWidget(card, template) {
+    const content = card.querySelector('.dash-widget-content');
+    content.classList.add('dash-plugin-content');
+    const url = template?.dataset.widgetUrl;
+    if (!url) {
+      content.textContent = 'This plugin widget is unavailable.';
+      return;
+    }
+    let disposed = false;
+    let timer;
+    let controller;
+
+    function refresh() {
+      pluginRequests = pluginRequests.then(async () => {
+        if (disposed) return;
+        let seconds = 60;
+        controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 20000);
+        try {
+          const response = await fetch(url, {cache: 'no-store', signal: controller.signal});
+          if (!response.ok || response.redirected) throw new Error('Plugin widget unavailable');
+          const data = await response.json();
+          if (typeof data.html !== 'string') throw new Error('Invalid plugin widget response');
+          if (disposed) return;
+          content.innerHTML = data.html;
+          if (Number.isInteger(data.refresh_seconds)) seconds = clamp(data.refresh_seconds, 15, 300);
+        } catch (_error) {
+          if (disposed) return;
+          content.textContent = 'This plugin widget is unavailable.';
+        } finally {
+          window.clearTimeout(timeout);
+        }
+        timer = window.setTimeout(refresh, seconds * 1000);
+      });
+    }
+    refresh();
+    pluginWidgets.set(card, () => {
+      disposed = true;
+      controller?.abort();
+      window.clearTimeout(timer);
+    });
+  }
+
   function renderWidget(config) {
     const template = catalog.get(config.type);
     const card = frame.content.firstElementChild.cloneNode(true);
@@ -826,19 +875,22 @@
       const header = card.querySelector('header');
       card.addEventListener('dashboard-edit-change', () => { header.hidden = !editing; });
     } else {
-      bindWidgetTitle(card, config, template.dataset.widgetTitle);
+      bindWidgetTitle(card, config, template?.dataset.widgetTitle || 'Unavailable plugin widget');
     }
     const content = card.querySelector('.dash-widget-content');
     const header = card.querySelector('.dash-widget-header');
-    content.append(template.content.cloneNode(true));
+    if (template) content.append(template.content.cloneNode(true));
     bindLayoutHandle(card, card.querySelector('[data-move]'), config, false);
     bindLayoutHandle(card, card.querySelector('[data-resize]'), config, true);
     if (config.type === 'messages') bindMessages(card, config);
+    if (pluginType.test(config.type)) bindPluginWidget(card, template);
     const removeClock = config.type === 'clock' ? bindClock(card, config) : null;
     card.querySelector('[data-remove]').addEventListener('click', () => {
       if (!editing) return;
       widgets = widgets.filter(widget => widget !== config);
       removeClock?.();
+      pluginWidgets.get(card)?.();
+      pluginWidgets.delete(card);
       widgetCards.delete(card);
       resizeObserver.unobserve(content);
       resizeObserver.unobserve(header);
@@ -867,7 +919,8 @@
       const option = document.createElement('button');
       option.type = 'button';
       option.className = 'dash-icon-button';
-      option.textContent = template.dataset.widgetTitle;
+      option.textContent = template.dataset.widgetPlugin
+        ? `${template.dataset.widgetTitle} (${template.dataset.widgetPlugin})` : template.dataset.widgetTitle;
       option.addEventListener('click', () => {
         const config = widgetConfig(type, {width: 6});
         widgets.push(config);

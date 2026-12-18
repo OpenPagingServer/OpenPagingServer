@@ -40,17 +40,30 @@ strong { font-weight:700; }
 .info-description a { color:var(--ops-accent); text-decoration:none; }
 .info-description a:hover { text-decoration:underline; }
 .tabs-container { margin-bottom: 20px; border-bottom: 1px solid #DDD; }
-.tabs-desktop { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 6px; }
 .tab-link { padding: 10px 20px; cursor: pointer; border: 1px solid transparent; border-bottom: none; border-radius: 5px 5px 0 0; background: #f5f5f5; color: #555; transition: 0.3s; text-decoration: none; }
-.tabs-desktop .tab-link {
-    padding: 7px clamp(8px, 0.9vw, 14px);
-    border-bottom: 1px solid transparent;
-    border-radius: 5px;
-    font-size: 0.875rem;
-    line-height: 1.25rem;
-}
 .tab-link.active { background: var(--ops-accent); color: #FFF; border-color: var(--ops-accent); }
-.tabs-mobile { display: none; width: 100%; padding: 10px; border-radius: 5px; border: 1px solid #CCC; margin-bottom: 15px; font-size: 16px; }
+.settings-tabs { display:flex; align-items:stretch; min-width:0; margin-bottom:20px; border-bottom:1px solid #DDD; }
+.settings-tab-scroll { flex:1 1 auto; min-width:0; overflow-x:auto; scrollbar-width:none; }
+.settings-tab-scroll::-webkit-scrollbar { display:none; }
+.settings-tab-list { display:flex; width:max-content; }
+.settings-tab {
+    display:inline-flex; align-items:center; justify-content:center; gap:9px;
+    flex:none; min-height:48px; box-sizing:border-box; padding:0 18px;
+    border-bottom:3px solid transparent; color:#555; text-decoration:none;
+    white-space:nowrap; font-size:0.875rem; font-weight:500; letter-spacing:0.035em;
+    text-transform:uppercase; transition:background-color .15s, color .15s;
+}
+.settings-tab i { font-size:1rem; }
+.settings-tab:hover { background:rgba(127,127,127,.09); color:var(--ops-accent); text-decoration:none; }
+.settings-tab.active { color:var(--ops-accent); border-bottom-color:var(--ops-accent); }
+.settings-tabs .settings-tab-arrow {
+    display:flex; align-items:center; justify-content:center; flex:0 0 40px;
+    padding:0; border:0; border-radius:0; background:transparent; color:#555;
+}
+.settings-tabs .settings-tab-arrow[hidden] { display:none; }
+.settings-tabs .settings-tab-arrow:hover:not(:disabled) { background:rgba(127,127,127,.09); color:var(--ops-accent); }
+.settings-tabs .settings-tab-arrow:disabled { opacity:.3; cursor:default; }
+.settings-tab:focus-visible, .settings-tab-arrow:focus-visible { outline:2px solid var(--ops-accent); outline-offset:-3px; }
 .tab-content { display: none; }
 .tab-content.active { display: block; }
 .login-settings button { background:var(--ops-accent); color:#FFF; border:none; padding:10px 16px; border-radius:6px; font-size:14px; cursor:pointer; }
@@ -67,9 +80,9 @@ strong { font-weight:700; }
 .email-settings .email-toggle .switch { flex:none; }
 .email-settings .switch input:focus-visible + .slider { outline:2px solid var(--ops-accent); outline-offset:3px; }
 @media(max-width:767px){
-    .tabs-desktop { display:none; }
     .tabs-container { border-bottom:0; margin-bottom:16px; }
-    .tabs-mobile { display:block; box-sizing:border-box; min-height:44px; margin:0; }
+    .settings-tabs { margin-bottom:16px; }
+    .settings-tab { padding:0 14px; }
 }
 @media(min-width:768px){ #mobile-header{ display:none; } }
 @media(prefers-color-scheme:dark){
@@ -88,7 +101,8 @@ h2,h3,h4{ color:var(--ops-accent); }
 .tabs-container { border-bottom-color: #333; }
 .tab-link { background: #333; color: #BBB; }
 .tab-link.active { background:var(--ops-accent); color:#FFF; }
-.tabs-mobile { background: #1E1E1E; color: #E0E0E0; border-color: #444; }
+.settings-tabs { border-bottom-color:#444; }
+.settings-tab, .settings-tabs .settings-tab-arrow { color:#BBB; }
 .login-settings button { background:var(--ops-accent); color:#FFF; }
 .login-settings button:hover { background:var(--ops-accent-hover); }
 .login-settings p { color: #AAA; }
@@ -98,15 +112,76 @@ h2,h3,h4{ color:var(--ops-accent); }
 """ + SETTINGS_CONTROL_STYLE
 
 SETTINGS_SCRIPT = r"""
+document.addEventListener('DOMContentLoaded', function() {
+    const nav = document.querySelector('.settings-tabs');
+    if (!nav) return;
+    const scroll = nav.querySelector('.settings-tab-scroll');
+    const list = nav.querySelector('.settings-tab-list');
+    const previous = nav.querySelector('.settings-tab-previous');
+    const next = nav.querySelector('.settings-tab-next');
+    const active = list.querySelector('[aria-current="page"]');
+
+    function updateArrows() {
+        const overflowing = list.offsetWidth > nav.clientWidth + 1;
+        previous.hidden = next.hidden = !overflowing;
+        previous.disabled = scroll.scrollLeft <= 1;
+        next.disabled = scroll.scrollLeft + scroll.clientWidth >= scroll.scrollWidth - 1;
+    }
+
+    function revealActiveTab() {
+        if (!active) return;
+        const viewport = scroll.getBoundingClientRect();
+        const tab = active.getBoundingClientRect();
+        if (tab.left < viewport.left || tab.right > viewport.right) {
+            scroll.scrollLeft += tab.left - viewport.left - (viewport.width - tab.width) / 2;
+        }
+    }
+
+    function updateLayout() {
+        updateArrows();
+        revealActiveTab();
+        updateArrows();
+    }
+
+    function scrollTabs(direction) {
+        scroll.scrollBy({
+            left: direction * Math.max(100, scroll.clientWidth * 0.8),
+            behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
+        });
+    }
+
+    previous.addEventListener('click', () => scrollTabs(-1));
+    next.addEventListener('click', () => scrollTabs(1));
+    scroll.addEventListener('scroll', updateArrows, { passive:true });
+    updateLayout();
+    if (window.ResizeObserver) {
+        const observer = new ResizeObserver(updateLayout);
+        observer.observe(nav);
+        observer.observe(list);
+    } else {
+        window.addEventListener('resize', updateLayout);
+    }
+});
+
+function blockDemoSettingsChange() {
+    if (!document.querySelector('[data-demo-mode="1"]')) return false;
+    if (window.openDemoModePopup) openDemoModePopup('settings');
+    return true;
+}
+
+document.addEventListener('submit', function(event) {
+    if (event.target.closest('[data-demo-mode="1"]') && blockDemoSettingsChange()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    }
+}, true);
+
 function postSettings(formId, buttonId, statusId, successText, reloadAfter) {
     const button = document.getElementById(buttonId);
     const status = document.getElementById(statusId);
     if (!button) return;
     button.addEventListener('click', function() {
-        if (window.openDemoModePopup && window.location.pathname.indexOf('/admin/settings/') === 0 && document.querySelector('[data-demo-mode="1"]')) {
-            openDemoModePopup('settings');
-            return;
-        }
+        if (blockDemoSettingsChange()) return;
         const formData = new FormData(document.getElementById(formId));
         button.disabled = true;
         status.innerText = "Saving...";
@@ -143,42 +218,48 @@ function postSettings(formId, buttonId, statusId, successText, reloadAfter) {
 def settings_tabs(active):
     demo = demo_mode_enabled()
     items = [
-        ("general", "General", "/admin/settings/general"),
-        ("polices", "Polices", "/admin/settings/polices"),
-        ("features", "Features", "/admin/settings/features"),
-        ("login", "Login", "/admin/settings/login"),
-        ("clock", "Clock", "/admin/settings/clock"),
-        ("email", "Email", "/admin/settings/email"),
-        ("identity", "Identity", "/admin/settings/identity"),
-        ("sound-card", "Sound card", "/admin/settings/sound-card"),
-        ("sip", "SIP", "/admin/settings/sip"),
-        ("web", "Web", "/admin/settings/web"),
-        ("api", "API", "/admin/settings/api"),
-        ("certificates", "Certificates", "/admin/settings/certificates"),
-        ("fonts", "Fonts", "/admin/settings/fonts"),
-        ("branding", "Branding", "/admin/settings/branding"),
-        ("advanced", "Advanced", "/admin/settings/advanced"),
-        ("about", "About", "/admin/settings/about"),
+        ("general", "General", "gear", "/admin/settings/general"),
+        ("polices", "Policies", "shield-halved", "/admin/settings/polices"),
+        ("features", "Features", "puzzle-piece", "/admin/settings/features"),
+        ("login", "Login", "right-to-bracket", "/admin/settings/login"),
+        ("clock", "Clock", "clock", "/admin/settings/clock"),
+        ("email", "Email", "envelope", "/admin/settings/email"),
+        ("identity", "Identity", "id-card", "/admin/settings/identity"),
+        ("sound-card", "Sound card", "volume-high", "/admin/settings/sound-card"),
+        ("sip", "SIP", "phone", "/admin/settings/sip"),
+        ("web", "Web", "globe", "/admin/settings/web"),
+        ("api", "API", "code", "/admin/settings/api"),
+        ("certificates", "Certificates", "certificate", "/admin/settings/certificates"),
+        ("fonts", "Fonts", "font", "/admin/settings/fonts"),
+        ("branding", "Branding", "palette", "/admin/settings/branding"),
+        ("advanced", "Advanced", "sliders", "/admin/settings/advanced"),
+        ("about", "About", "circle-info", "/admin/settings/about"),
     ]
     if not clock_settings_available():
         items = [item for item in items if item[0] != "clock"]
     links = []
-    for key, label, url in items:
+    for key, label, icon, url in items:
         protected = demo and key == "certificates"
         href = "/dashboard?demomodal=settings" if protected else url
         active_class = " active" if key == active else ""
+        current = ' aria-current="page"' if key == active else ""
         onclick = ' onclick="if(window.openDemoModePopup){openDemoModePopup(\'settings\');return false;}"' if protected else ""
-        links.append(f'<a href="{h(href)}" class="tab-link{active_class}"{onclick}>{h(label)}</a>')
-    links = "".join(links)
-    options = "".join(
-        f'<option value="{h("/dashboard?demomodal=settings" if demo and key == "certificates" else url)}"{" selected" if key == active else ""}>{h(label)}</option>'
-        for key, label, url in items
-    )
+        links.append(
+            f'<a href="{h(href)}" class="settings-tab{active_class}"{current}{onclick}>'
+            f'<i class="fa-solid fa-{h(icon)}" aria-hidden="true"></i><span>{h(label)}</span></a>'
+        )
     return f"""    <h1>Settings</h1>
-    <div class="tabs-container">
-        <div class="tabs-desktop">{links}</div>
-        <select class="tabs-mobile" aria-label="System settings tab" onchange="window.location.href=this.value">{options}</select>
-    </div>"""
+    <nav class="settings-tabs" aria-label="System settings">
+        <button type="button" class="settings-tab-arrow settings-tab-previous" aria-label="Scroll settings tabs left" aria-controls="settings-tab-scroll" hidden>
+            <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
+        </button>
+        <div class="settings-tab-scroll" id="settings-tab-scroll">
+            <div class="settings-tab-list">{"".join(links)}</div>
+        </div>
+        <button type="button" class="settings-tab-arrow settings-tab-next" aria-label="Scroll settings tabs right" aria-controls="settings-tab-scroll" hidden>
+            <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
+        </button>
+    </nav>"""
 
 
 def settings_page(title, ctx, active, body, extra_script=""):

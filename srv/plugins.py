@@ -87,6 +87,8 @@ class Package:
     usb_devices: frozenset = field(default_factory=frozenset)
     usb_all: bool = False
     patches: dict = field(default_factory=dict)
+    widgets: dict = field(default_factory=dict)
+    widget_access: dict = field(default_factory=dict)
 
 
 def manifest_roles(node, default):
@@ -282,6 +284,18 @@ def package_from_files(files, dev, signer, signer_key, digest):
             raise ValueError("A plugin page references an undeclared user permission.")
         page_access[slug] = (manifest_roles(item, "admin"), permission)
 
+    widgets = {}
+    widget_access = {}
+    for item in root.findall("./widgets/widget"):
+        slug = item.get("id", "")
+        if not IDENTIFIER.fullmatch(slug) or slug in widgets:
+            raise ValueError("The manifest contains an invalid or duplicate widget.")
+        widgets[slug] = item.get("title", "")[:100] or slug
+        permission = item.get("permission")
+        if permission and permission not in user_permissions:
+            raise ValueError("A plugin widget references an undeclared user permission.")
+        widget_access[slug] = (manifest_roles(item, "admin"), permission)
+
     sidebar = {}
     for item in root.findall("./sidebar/item"):
         slug = item.get("page", "")
@@ -299,8 +313,8 @@ def package_from_files(files, dev, signer, signer_key, digest):
         sidebar[slug] = (item.get("label", "")[:100] or pages[slug], roles, artwork)
 
     wasm = files.get("plugin.wasm", b"")
-    if not wasm.startswith(b"\0asm") or len(wasm) > MAX_PACKAGE or not pages:
-        raise ValueError("A plugin must include plugin.wasm and declare at least one page.")
+    if not wasm.startswith(b"\0asm") or len(wasm) > MAX_PACKAGE or not (pages or widgets):
+        raise ValueError("A plugin must include plugin.wasm and declare at least one page or widget.")
     icon_name = font_awesome_name(root)
     icon_color = root.get("icon-color", "")
     if icon_color and (not icon_name or not re.fullmatch(r"#[0-9a-fA-F]{6}", icon_color)):
@@ -325,7 +339,8 @@ def package_from_files(files, dev, signer, signer_key, digest):
                    description=root.get("description", "")[:500].strip(),
                    icon_name=icon_name, icon_color=icon_color, scheduled=scheduled,
                    unlisted_pages=frozenset(unlisted_pages), audio=audio,
-                   usb_devices=usb_devices, usb_all=usb_all, patches=patches)
+                   usb_devices=usb_devices, usb_all=usb_all, patches=patches,
+                   widgets=widgets, widget_access=widget_access)
 
 
 @lru_cache(maxsize=1)
@@ -553,6 +568,14 @@ def user_grants(user, *, include_role=True):
 
 def page_allowed(package, slug, role, grants):
     roles, permission = package.page_access.get(slug, ({"admin"}, None))
+    return role == "admin" or (
+        role in roles and (not permission or (package.key, package.digest, permission) in grants))
+
+
+def widget_allowed(package, slug, role, grants):
+    if slug not in package.widgets:
+        return False
+    roles, permission = package.widget_access[slug]
     return role == "admin" or (
         role in roles and (not permission or (package.key, package.digest, permission) in grants))
 

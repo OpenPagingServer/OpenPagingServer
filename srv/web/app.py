@@ -845,9 +845,19 @@ def enforce_web_page_permissions():
 
 @app.before_request
 def enforce_demo_mode_protected_pages():
-    if not demo_mode_enabled() or request.method not in {"GET", "HEAD"}:
+    if not demo_mode_enabled():
         return None
     normalized_path = (request.path or "").rstrip("/") or "/"
+    if (normalized_path.startswith("/admin/settings/") and request.url_rule
+            and request.method not in {"GET", "HEAD", "OPTIONS"}):
+        user = require_admin()
+        if not isinstance(user, dict):
+            return user
+        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return jsonify(status="error", message="Demo Mode is enabled."), 403
+        return demo_mode_page("Settings", legacy_user_context(user), "settings", "settings"), 403
+    if request.method not in {"GET", "HEAD"}:
+        return None
     if normalized_path == "/admin/settings/identity" and request.args.get("setup") == "wizard":
         return redirect("/dashboard?demomodal=settings")
     if normalized_path == "/admin/settings/certificates":
@@ -5118,10 +5128,12 @@ document.addEventListener('DOMContentLoaded', function() {{
 <script defer src="/assets/broadcast-sync.js"></script>
 <link rel="stylesheet" href="/assets/broadcast-engagement.css" />
 <script defer src="/assets/broadcast-engagement.js"></script>
+<script defer src="/assets/asset-picker-search.js?v=2"></script>
 <style>
 {page_style}
 </style>
 <link rel="stylesheet" href="/assets/theme.css?theme={h(theme)}">
+<link rel="stylesheet" href="/assets/asset-picker-search.css?theme={h(theme)}&amp;v=2">
 <script>const opsCustomStyle=document.createElement('style');opsCustomStyle.textContent={custom_css_json};document.head.appendChild(opsCustomStyle);</script></head>
 <body class="{'has-system-banners' if banner_markup else ''}" data-page="{h(active)}">
 <div id="ops-navigation-progress" aria-hidden="true"></div>
@@ -5249,6 +5261,10 @@ function dismissSystemBanner(button) {{
 }}
 function disableIdentitySetupReminder(event, link) {{
   if (event) event.preventDefault();
+  if (window.openDemoModePopup) {{
+    openDemoModePopup('settings');
+    return;
+  }}
   if (!link || link.getAttribute('aria-disabled') === 'true') return;
   link.setAttribute('aria-disabled', 'true');
   fetch('/admin/settings/identity/reminder/disable', {{
@@ -5954,7 +5970,10 @@ def apply_ui_font(response):
             policy = None
         if policy and policy["value"] == "1":
             html = html[:root.end() - 1] + ' data-ops-ui-font="tahoma"' + html[root.end() - 1:]
-    head_assets = '<link rel="stylesheet" href="/bundled-assets/ui-font.css">'
+    head_assets = (
+        '<link rel="stylesheet" href="/bundled-assets/ui-font.css">'
+        '<link rel="stylesheet" href="/bundled-assets/material-buttons.css">'
+    )
     product_name = getattr(g, "offline_product_name", None)
     if product_name:
         head_assets += OFFLINE_REGISTRATION
@@ -7105,6 +7124,13 @@ def dashboard_server_time():
     return response
 
 
+@alias("/dashboard/plugin-widget/<plugin_id>/<slug>", endpoint="dashboard_plugin_widget")
+def dashboard_plugin_widget(plugin_id, slug):
+    from srv.web.plugin_views import handle_dashboard_widget
+
+    return handle_dashboard_widget(plugin_id, slug)
+
+
 def dashboard_authorized_user_id(*, allow_web_guest=False):
     user = current_user()
     if isinstance(user, dict) and user:
@@ -7654,6 +7680,8 @@ def servicemonitor_kuma_monitors():
     user = require_admin()
     if not isinstance(user, dict):
         return jsonify({"ok": False, "error": "Not authorized"}), 403
+    if demo_mode_enabled():
+        return jsonify({"ok": False, "error": "Demo Mode is enabled."}), 403
     base_url = str(request.form.get("base_url") or "").strip()
     api_key = str(request.form.get("api_key") or "").strip()
     if not api_key:

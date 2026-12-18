@@ -3,7 +3,7 @@ import secrets
 from srv.email_delivery import broadcasts_allowed, enabled, mailbox, public_email_origin
 from srv.web.account_email import email_is_verified
 from srv.web.app import (
-    abort, demo_mode_active, execute_many, h, legacy_user_context, redirect,
+    abort, demo_mode_active, demo_mode_enabled, execute_many, h, legacy_user_context, redirect,
     request, require_admin, session, settings,
 )
 from srv.web.pages.admin.settings.common import settings_page
@@ -116,9 +116,9 @@ def handle_request():
           {field("origin", "Public HTTPS URL of this server", "url", attributes='placeholder="https://paging.example.com" required')}
           </div>
           </fieldset>
-          <button type="submit">Save Settings</button>
-          <span class="save-status" role="status">{h(status)}</span>
         </fieldset>
+        <button type="submit"{" disabled" if locked and not demo_mode_enabled() else ""}>Save Settings</button>
+        <span class="save-status" role="status">{h(status)}</span>
       </form>"""
     script = """
     const transport = document.querySelector('.email-settings select[name="transport"]');

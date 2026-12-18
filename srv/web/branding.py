@@ -3,7 +3,6 @@ OFFLINE_ACCENT_COOKIE = "ops_offline_accent"
 ACCENT_COLOR_COOKIE = "ops_last_accent"
 ACCENT_COLORS = {
     "orange": ("#C8654C", "#B0553E", "#FFFFFF"),
-    "generated-purple": ("#BB86FC", "#9965F4", "#121212"),
     "blue": ("#1976D2", "#1565C0", "#FFFFFF"),
     "blue-green": ("#00897B", "#00796B", "#FFFFFF"),
     "green": ("#388E3C", "#2E7D32", "#FFFFFF"),

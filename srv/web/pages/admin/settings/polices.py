@@ -57,25 +57,32 @@ def handle_request():
     seconds_selected = "" if use_minutes else " selected"
     minutes_selected = " selected" if use_minutes else ""
     body = f"""
+    <style>
+        #policesSettingsForm .info-row {{ margin:0; column-gap:16px; }}
+        #policesSettingsForm label.info-row {{ cursor:pointer; }}
+        #policesSettingsForm .info-label {{ min-width:0; margin:0; }}
+        #policesSettingsForm .switch {{ flex:none; margin:0; }}
+        #policesSettingsForm .switch input:focus-visible + .slider {{ outline:2px solid var(--ops-accent); outline-offset:3px; }}
+    </style>
     <div id="polices" class="tab-content active">
         <div class="info-card login-settings">
             <form id="policesSettingsForm">
-                <div class="info-row">
+                <label class="info-row">
                     <span class="info-label">Allow users to set their own custom CSS</span>
-                    <span><label class="switch"><input type="checkbox" name="allow_user_custom_css" id="allowUserCustomCssToggle"{checked}><span class="slider"></span></label></span>
-                </div>
+                    <span class="switch"><input type="checkbox" name="allow_user_custom_css" id="allowUserCustomCssToggle"{checked}><span class="slider"></span></span>
+                </label>
                 <label class="info-row">
                     <span class="info-label">Allow user to change their UI font</span>
                     <span class="switch"><input type="checkbox" name="allow_user_ui_font"{font_checked}><span class="slider"></span></span>
                 </label>
-                <div class="info-row">
+                <label class="info-row">
                     <span class="info-label">Allow senders to stop their own broadcasts</span>
                     <span class="switch"><input type="checkbox" name="allow_senders_stop_broadcasts"{stop_own_checked}><span class="slider"></span></span>
                 </label>
                 <label class="info-row">
                     <span class="info-label">Disable sending to all recipients</span>
-                    <span><label class="switch"><input type="checkbox" name="disable_all_recipients" id="disableAllRecipientsToggle"{all_recipients_checked}><span class="slider"></span></label></span>
-                </div>
+                    <span class="switch"><input type="checkbox" name="disable_all_recipients" id="disableAllRecipientsToggle"{all_recipients_checked}><span class="slider"></span></span>
+                </label>
                 <label class="info-row">
                     <span class="info-label">Play a tone to calls being recorded (recommended)</span>
                     <span class="switch"><input type="checkbox" name="play_recording_tone"{recording_tone_checked}><span class="slider"></span></span>

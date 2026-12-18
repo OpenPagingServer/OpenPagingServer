@@ -227,8 +227,8 @@
 .plugin-overview-summary { max-width: 36rem; }
 
 .plugin-trust-notice {
+    flex: 0 0 100%;
     margin: 0;
-    padding: 0 1.25rem 1rem;
     color: var(--plugin-muted);
     font-size: .875rem;
     line-height: 1.4;

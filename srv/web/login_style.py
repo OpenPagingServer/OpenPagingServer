@@ -10,16 +10,27 @@ from srv.web import app as web
 REQUIRED_MARK = ' <span class="registration-required-mark" aria-hidden="true">*</span>'
 
 
-def login_input_field(field_id, label, attributes, *, name=None, error="", required_marker=False):
+def login_input_field(field_id, label, attributes, *, name=None, error="", required_marker=False, suffix="", suffix_hidden=False):
     field_id = web.h(field_id)
     name_attr = f' name="{web.h(name)}"' if name is not None else ""
-    invalid = f' aria-invalid="true" aria-describedby="{field_id}-error"' if error else ""
+    descriptions = [f"{field_id}-error"] if error else []
+    invalid = ' aria-invalid="true"' if error else ""
     field_class = " input-field-invalid" if error else ""
     message = f'<p class="input-field-error" id="{field_id}-error" role="alert">{web.h(error)}</p>' if error else ""
+    suffix_markup = ""
+    if suffix:
+        field_class += " input-field-with-suffix"
+        descriptions.append(f"{field_id}-suffix-help")
+        suffix_markup = (
+            f'<span class="input-field-suffix" id="{field_id}-suffix" aria-hidden="true"{" hidden" if suffix_hidden else ""}>{web.h(suffix)}</span>'
+            f'<span class="registration-visually-hidden" id="{field_id}-suffix-help">'
+            f'Leave off the @ sign to use {web.h(suffix)}, or enter your full email address.</span>'
+        )
+    described = f' aria-describedby="{" ".join(descriptions)}"' if descriptions else ""
     return f"""<div class="input-field{field_class}">
-        <input id="{field_id}"{name_attr} placeholder=" " {attributes}{invalid}>
+        <input id="{field_id}"{name_attr} placeholder=" " {attributes}{invalid}{described}>
         <label for="{field_id}">{web.h(label)}{REQUIRED_MARK if required_marker else ""}</label>
-        {message}
+        {suffix_markup}{message}
     </div>"""
 
 

@@ -205,7 +205,7 @@ def handle_request():
             </div>
         </div>
         <script>
-        function openFontUploadModal(){{var modal=document.getElementById('font-upload-modal');if(modal)modal.classList.add('active')}}
+        function openFontUploadModal(){{if(blockDemoSettingsChange())return;var modal=document.getElementById('font-upload-modal');if(modal)modal.classList.add('active')}}
         function closeFontUploadModal(){{var modal=document.getElementById('font-upload-modal');if(modal)modal.classList.remove('active')}}
         function fontUploadBackdropClick(event){{if(event.target.id==='font-upload-modal')closeFontUploadModal()}}
         document.addEventListener('keydown',function(event){{if(event.key==='Escape')closeFontUploadModal()}})

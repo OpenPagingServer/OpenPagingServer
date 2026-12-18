@@ -1,5 +1,6 @@
 from srv.web.app import *
 from group_features import ensure_group_feature_schema, fetch_group_rows, serialize_monitor_categories
+from srv.web.asset_picker_search import ASSET_PICKER_SEARCH_HTML
 from srv.web.pages.messages.form_common import _audio_file_picker_item_html, _audio_picker_options
 
 
@@ -306,7 +307,9 @@ function openTonePicker(field) {
     if (button) button.classList.add('selected');
   }
   document.getElementById('tonePickerBackdrop').classList.add('open');
-  document.getElementById('tonePickerModal').classList.add('open');
+  const modal = document.getElementById('tonePickerModal');
+  modal.classList.add('open');
+  resetAssetPickerSearch(modal);
 }
 function closeTonePicker() {
   document.getElementById('tonePickerBackdrop').classList.remove('open');
@@ -678,6 +681,7 @@ def handle_request():
         <h2 id="tonePickerTitle">Select Audio File</h2>
         <button type="button" class="message-icon-picker-close" onclick="closeTonePicker()" aria-label="Close">&times;</button>
     </div>
+    {ASSET_PICKER_SEARCH_HTML}
     <div class="message-icon-picker-body">
         {tone_picker_body()}
     </div>

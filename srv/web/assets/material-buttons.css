@@ -1,0 +1,123 @@
+:where(
+    button,
+    input[type="button"], input[type="submit"], input[type="reset"],
+    [role="button"],
+    a.button, a.btn, a.btn-primary, a.btn-secondary, a.btn-danger,
+    a.btn-send, a.btn-cancel, a.btn-custom-send, a.btn-return, a.btn-debug,
+    a.icon-action, a.add-button, a.neutral-action, a.filter-link,
+    a.module-settings-button, a.overview-settings, a.ops-engage-button,
+    a.identity-welcome-primary, a.identity-welcome-secondary, a.identity-use-wizard,
+    a.system-banner-action, a.status-button, a.text-action,
+    a.login-btn, a.logout, a.dash-tile, a.menu-link, .plugin-toolbar-menu-links a
+) {
+    --ops-button-radius: 999px;
+    --ops-button-state-opacity: 8%;
+    border-radius: var(--ops-button-radius) !important;
+}
+
+:where(
+    button,
+    input[type="button"], input[type="submit"], input[type="reset"],
+    [role="button"],
+    a.button, a.btn, a.btn-primary, a.btn-secondary, a.btn-danger,
+    a.btn-send, a.btn-cancel, a.btn-custom-send, a.btn-return, a.btn-debug,
+    a.neutral-action, a.module-settings-button, a.overview-settings,
+    a.ops-engage-button, a.identity-welcome-primary, a.identity-welcome-secondary,
+    a.identity-use-wizard, a.system-banner-action, a.status-button, a.text-action,
+    .plugin-toolbar-menu-links a
+):not(:where(
+    #sidebar *, .sidebar *, .settings-tab-arrow, .message-variable-badge,
+    .clock-edit, .color-picker-input, .message-icon-asset-card, .dash-tile,
+    .fa, .fas, .far, .fab, .fa-solid, .fa-regular, .fa-brands
+)) {
+    font-weight: 500 !important;
+    text-transform: none !important;
+}
+
+:where(
+    button.menu-action, a.menu-link, .style-dropdown-option,
+    .dash-widget-picker button, .plugin-toolbar-menu-links a,
+    .style-dropdown-button, .ldap-role-mapping-recipient-trigger
+) {
+    --ops-button-radius: 12px;
+}
+
+:where(
+    .message-variable-choice, .message-variable-option, .message-icon-asset-card,
+    .md-choice-button, .dash-tile, .banner-preview
+) {
+    --ops-button-radius: 16px;
+}
+
+.dash-action-box {
+    border-radius: 16px;
+}
+
+:where(a.filter-link, .color-picker-input) {
+    --ops-button-radius: 8px;
+}
+
+:where(
+    button,
+    input[type="button"], input[type="submit"], input[type="reset"],
+    [role="button"],
+    a.button, a.btn, a.btn-primary, a.btn-secondary, a.btn-danger,
+    a.btn-send, a.btn-cancel, a.btn-custom-send, a.btn-return, a.btn-debug,
+    a.icon-action, a.add-button, a.neutral-action, a.filter-link,
+    a.module-settings-button, a.overview-settings, a.ops-engage-button,
+    a.identity-welcome-primary, a.identity-welcome-secondary, a.identity-use-wizard,
+    a.system-banner-action, a.status-button, a.text-action,
+    a.login-btn, a.logout, a.dash-tile, a.menu-link, .plugin-toolbar-menu-links a
+):focus-visible {
+    outline: 2px solid var(--ops-accent, currentColor);
+    outline-offset: 2px;
+}
+
+@supports (color: color-mix(in srgb, black, transparent)) {
+    @media (hover: hover) {
+        :where(
+            button,
+            input[type="button"], input[type="submit"], input[type="reset"],
+            [role="button"],
+            a.button, a.btn, a.btn-primary, a.btn-secondary, a.btn-danger,
+            a.btn-send, a.btn-cancel, a.btn-custom-send, a.btn-return, a.btn-debug,
+            a.icon-action, a.add-button, a.neutral-action, a.filter-link,
+            a.module-settings-button, a.overview-settings, a.ops-engage-button,
+            a.identity-welcome-primary, a.identity-welcome-secondary, a.identity-use-wizard,
+            a.system-banner-action, a.status-button, a.text-action,
+            a.login-btn, a.logout, a.menu-link, .plugin-toolbar-menu-links a
+        ):not(:where(
+            :disabled, [aria-disabled="true"], .message-variable-badge, .clock-edit,
+            .color-picker-input, .message-icon-asset-card, .dash-tile
+        )):hover {
+            --ops-button-state-color: color-mix(in srgb, currentColor var(--ops-button-state-opacity), transparent);
+            background-image: linear-gradient(var(--ops-button-state-color), var(--ops-button-state-color)) !important;
+        }
+    }
+
+    :where(
+        button,
+        input[type="button"], input[type="submit"], input[type="reset"],
+        [role="button"],
+        a.button, a.btn, a.btn-primary, a.btn-secondary, a.btn-danger,
+        a.btn-send, a.btn-cancel, a.btn-custom-send, a.btn-return, a.btn-debug,
+        a.icon-action, a.add-button, a.neutral-action, a.filter-link,
+        a.module-settings-button, a.overview-settings, a.ops-engage-button,
+        a.identity-welcome-primary, a.identity-welcome-secondary, a.identity-use-wizard,
+        a.system-banner-action, a.status-button, a.text-action,
+        a.login-btn, a.logout, a.menu-link, .plugin-toolbar-menu-links a
+    ):not(:where(
+        :disabled, [aria-disabled="true"], .message-variable-badge, .clock-edit,
+        .color-picker-input, .message-icon-asset-card, .dash-tile
+    )):active {
+        --ops-button-state-opacity: 12%;
+        --ops-button-state-color: color-mix(in srgb, currentColor var(--ops-button-state-opacity), transparent);
+        background-image: linear-gradient(var(--ops-button-state-color), var(--ops-button-state-color)) !important;
+    }
+}
+
+input[type="file"]::file-selector-button {
+    border-radius: 999px;
+    font-weight: 500;
+    text-transform: none;
+}
