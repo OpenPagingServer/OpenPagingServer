@@ -62,10 +62,6 @@ def frame_response(title, body, active="endpoints", user=None, status=200):
 
 
 def chooser_response(module, forms, *, upload_error=""):
-    if module == "siptrunks" and "transparent" in forms:
-        product_name = settings().get("product_name") or "Open Paging Server"
-        forms = dict(forms)
-        forms["transparent"] = dict(forms["transparent"], description=forms["transparent"]["description"].replace("{productname}", product_name))
     style = "body{font-family:var(--ops-ui-font, Tahoma,sans-serif);margin:0;padding:18px;color:#202124;background:#fff}.title{font-size:1.25em;font-weight:500;margin:0 0 14px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}.card{display:flex;flex-direction:column;gap:8px;min-height:112px;padding:16px;border:1px solid #ddd;border-radius:8px;text-decoration:none;color:inherit;background:#fff;box-shadow:0 2px 4px rgba(0,0,0,.08)}.card:hover,.card:focus{border-color:var(--ops-accent);box-shadow:0 0 0 2px rgba(200,101,76,.15);outline:none}.name{font-weight:500}.desc{color:#555;line-height:1.4;font-size:.95em}@media(prefers-color-scheme:dark){body{background:#1e1e1e;color:#e0e0e0}.card{background:#171717;border-color:#333}.card:hover,.card:focus{border-color:var(--ops-accent);box-shadow:0 0 0 2px rgba(200,101,76,.18)}.desc{color:#bbb}}"
     style += """
 .chooser-header:has(button){display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:40px;margin-bottom:8px}
@@ -284,7 +280,7 @@ def handle_request():
     if not form_type:
         if module.casefold() == "polycom" and isinstance(forms.get("ptt"), dict):
             forms = {**forms, "ptt": {**forms["ptt"], "advanced": True}}
-        if len(forms) == 1 and not next(iter(forms.values())).get("advanced"):
+        if module not in {"sipspeakers","sipatas"} and len(forms) == 1 and not next(iter(forms.values())).get("advanced"):
             form_type = next(iter(forms))
         else:
             return chooser_response(module, forms)

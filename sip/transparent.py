@@ -2,6 +2,8 @@
 
 import json
 import ipaddress
+import socket
+import psutil
 import re
 import select
 import struct
@@ -28,6 +30,7 @@ from tts import decode_tts_token, encode_tts_token, join_audio_entries
 
 PROFILE_TABLE = "sip-transparent-profiles"
 RECORDING_TABLE = "sip-call-recordings"
+CALL_DETAIL_TABLE = "sip-call-detail-records"
 RECORDINGS_DIR = Path("/var/spool/openpagingserver/recordings/calls")
 LABEL = "Transparent (Trunk-to-Trunk)"
 UNKNOWN_CALL_SENDER = "Call monitor"
@@ -52,6 +55,72 @@ def ensure_schema(cursor):
         "destination VARCHAR(100) NOT NULL, recorded_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, "
         "INDEX (recorded_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
     )
+    cursor.execute(
+        f"CREATE TABLE IF NOT EXISTS `{CALL_DETAIL_TABLE}` ("
+        "id CHAR(32) NOT NULL PRIMARY KEY, sip_call_id VARCHAR(255) NOT NULL, "
+        "direction VARCHAR(16) NOT NULL, source VARCHAR(255) NOT NULL, destination VARCHAR(255) NOT NULL, "
+        "started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, answered_at DATETIME NULL, ended_at DATETIME NULL, "
+        "status VARCHAR(32) NOT NULL DEFAULT 'started', detail VARCHAR(255) NULL, recording_id CHAR(32) NULL, "
+        "INDEX (started_at), INDEX (recording_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+    )
+
+
+def start_call_detail_record(connect, sip_call_id, direction, source, destination):
+    record_id = uuid.uuid4().hex
+    try:
+        connection = connect()
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"INSERT INTO `{CALL_DETAIL_TABLE}` "
+                    "(id, sip_call_id, direction, source, destination) VALUES (%s,%s,%s,%s,%s)",
+                    (record_id, str(sip_call_id or "")[:255], str(direction or "")[:16],
+                     str(source or "")[:255], str(destination or "")[:255]),
+                )
+            connection.commit()
+        finally:
+            connection.close()
+    except Exception as exc:
+        print_developer_log(f"Unable to log SIP call details: {exc}")
+        return None
+    return record_id
+
+
+def update_call_detail_record(connect, record_id, *, status=None, answered=False, ended=False,
+                              detail=None, recording_id=None):
+    if not record_id:
+        return
+    updates = []
+    values = []
+    if status is not None:
+        updates.append("status=%s")
+        values.append(str(status)[:32])
+    if answered:
+        updates.append("answered_at=COALESCE(answered_at,CURRENT_TIMESTAMP)")
+    if ended:
+        updates.append("ended_at=CURRENT_TIMESTAMP")
+    if detail is not None:
+        updates.append("detail=%s")
+        values.append(str(detail)[:255])
+    if recording_id is not None:
+        updates.append("recording_id=%s")
+        values.append(str(recording_id)[:32])
+    if not updates:
+        return
+    values.append(record_id)
+    try:
+        connection = connect()
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"UPDATE `{CALL_DETAIL_TABLE}` SET {', '.join(updates)} WHERE id=%s",
+                    tuple(values),
+                )
+            connection.commit()
+        finally:
+            connection.close()
+    except Exception as exc:
+        print_developer_log(f"Unable to update SIP call details: {exc}")
 
 
 def decode_rules(value):
@@ -150,18 +219,28 @@ def send_custom_rule_broadcast(connect, message, recipients, profile_name, sourc
         print_developer_log(f"Unable to send transparent SIP rule broadcast: {exc}")
 
 
-def directly_reachable(media_ip, signaling_ip, local_ip):
+def local_media_path(first, second, allow_cross):
     try:
-        address = ipaddress.IPv4Address(media_ip)
-        if address != ipaddress.IPv4Address(signaling_ip) or address.is_multicast:
+        peers = [ipaddress.IPv4Address(ip) for ip in (first, second)]
+        blocks = [ipaddress.IPv4Network(prefix) for prefix in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+        if not all(any(ip in block for block in blocks) for ip in peers):
             return False
-        if address.is_global:
-            return True
-        lan_blocks = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
-        return any(address in ipaddress.IPv4Network(block) for block in lan_blocks) and (
-            ipaddress.IPv4Address(local_ip) in ipaddress.IPv4Network(f"{address}/24", strict=False)
-        )
-    except (TypeError, ValueError):
+        interfaces = psutil.net_if_addrs()
+        stats = psutil.net_if_stats()
+        networks = set()
+        for name, addresses in interfaces.items():
+            if name not in stats or not stats[name].isup:
+                continue
+            for addr in addresses:
+                if addr.family != socket.AF_INET or not addr.netmask or addr.ptp:
+                    continue
+                net = ipaddress.IPv4Network((addr.address, addr.netmask), strict=False)
+                if any(net.subnet_of(block) for block in blocks):
+                    networks.add(net)
+        paths = [{net for net in networks if ip in net and ip not in (net.network_address, net.broadcast_address)}
+                 for ip in peers]
+        return bool(paths[0] & paths[1]) or (allow_cross and all(paths))
+    except (OSError, ValueError, TypeError, psutil.Error):
         return False
 
 
@@ -185,10 +264,11 @@ def mix_tone(frame, tone):
 
 
 class CallRecorder:
-    def __init__(self, connect, source, destination):
+    def __init__(self, connect, source, destination, call_detail_record_id=None):
         self.connect = connect
         self.source = source
         self.destination = destination
+        self.call_detail_record_id = call_detail_record_id
         self.id = uuid.uuid4().hex
         RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
         self.path = RECORDINGS_DIR / f".{self.id}.wav"
@@ -217,6 +297,11 @@ class CallRecorder:
                             f"INSERT INTO `{RECORDING_TABLE}` (id, source, destination) VALUES (%s,%s,%s)",
                             (self.id, self.source, self.destination),
                         )
+                        if self.call_detail_record_id:
+                            cursor.execute(
+                                f"UPDATE `{CALL_DETAIL_TABLE}` SET recording_id=%s WHERE id=%s",
+                                (self.id, self.call_detail_record_id),
+                            )
                     connection.commit()
                 finally:
                     connection.close()

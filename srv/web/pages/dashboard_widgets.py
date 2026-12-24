@@ -56,6 +56,26 @@ WIDGET_STYLE = SETTINGS_CONTROL_STYLE + SETTINGS_DIALOG_STYLE + """
 .dash-empty h1,.dash-empty p{margin:4px 0}
 #content:has(#dash-messages:not(:empty),.dash-widget,.dash-widgets[data-editing=true]) > .dash-empty{display:none}
 .dash-widget-title{display:flex;align-items:center;gap:4px;min-width:0}
+.dash-feed{display:grid;gap:10px;min-width:0;font-size:.93rem}
+.dash-feed [hidden]{display:none}
+.dash-feed form:not([hidden]){display:flex;flex-wrap:wrap;align-items:end;gap:8px}
+.dash-feed label{display:grid;gap:6px;flex:1 1 210px;min-width:0;font-weight:500}
+.dash-feed input{box-sizing:border-box;width:100%;min-width:0;height:40px;padding:0 12px;
+  font:inherit;color:inherit;background:transparent;border:1px solid #8889;border-radius:8px}
+.dash-feed :is(input,button,a):focus-visible{outline:2px solid var(--ops-accent);outline-offset:2px}
+.dash-feed button{cursor:pointer;font:inherit}
+.dash-feed .mg-filled-button{min-height:40px;padding:0 16px;border-radius:20px}
+.dash-widget[data-widget-type=rss] .dash-widget-title{flex:1;gap:8px}
+.dash-widget[data-widget-type=rss] h2{flex:1;min-width:0}
+.dash-widget [data-feed-refresh]{flex:none;cursor:pointer}
+.dash-feed [role=status]{padding:8px;line-height:1.45;overflow-wrap:anywhere}
+.dash-feed :is(ul,[role=status]):empty{display:none}
+.dash-feed ul{list-style:none;margin:0;padding:0;max-height:22rem;overflow:auto}
+.dash-feed li{line-height:1.45;overflow-wrap:anywhere}
+.dash-feed li+li{border-top:1px solid #8884}
+.dash-feed li>a,.dash-feed li>span{display:block;padding:10px 8px;color:inherit;text-decoration:none}
+.dash-feed li>a:hover{background:#8882;text-decoration:underline}
+.dash-feed li>a:focus-visible{outline-offset:-2px}
 .dash-quick-add{margin-top:8px}
 .dash-dialog.mg-modal{box-sizing:border-box;width:min(520px,calc(100vw - 40px));max-height:calc(100dvh - 40px);
   border:0;padding:0;color:inherit;font-family:var(--ops-ui-font, Tahoma,sans-serif)}
@@ -269,6 +289,21 @@ def widgets_html(user):
     {picker}
     <ul class="dash-pins"></ul>
 </template>
+<template data-widget-type="rss" data-widget-title="RSS Feed">
+    <div class="dash-feed">
+    <form data-feed-form>
+        <label class="dash-text-field">Feed URL
+            <input type="url" required maxlength="2048" placeholder="https://example.org/feed.xml">
+        </label>
+        <button class="mg-filled-button" type="submit">Save feed</button>
+    </form>
+    <button class="dash-icon-button" type="button" data-feed-refresh hidden aria-label="Refresh feed" title="Refresh feed">
+        <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i>
+    </button>
+    <span role="status" data-feed-status></span>
+    <ul data-headlines></ul>
+    </div>
+</template>
 <template data-widget-type="clock" data-widget-title="Clock">
     <div class="dash-clock" data-clock-display>
         <time data-clock-time hidden></time>
@@ -315,4 +350,4 @@ def widgets_html(user):
     </dialog>
 </template>
 {plugin_templates}
-<script defer src="/assets/dashboard-widgets.js?v=13"></script>"""
+<script defer src="/assets/dashboard-widgets.js?v=15"></script>"""

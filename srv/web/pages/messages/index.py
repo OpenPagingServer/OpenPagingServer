@@ -43,13 +43,9 @@ body,html{ background-color:#121212; color:#E0E0E0; }
 .header-actions { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 10px; }
 .btn-primary { background:var(--ops-accent); color:#FFF; border:none; padding:10px 16px; border-radius:6px; font-size:14px; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; white-space: nowrap; }
 .btn-primary:hover { background:var(--ops-accent-hover); }
-.btn-custom-send { background:#2E7D32; color:#FFF; border:none; padding:10px 16px; border-radius:6px; font-size:14px; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; white-space: nowrap; }
-.btn-custom-send:hover { background:#1B5E20; }
-.btn-send { background:#2E7D32; color:#FFF; border:none; padding:8px 12px; border-radius:4px; font-size:13px; cursor:pointer; text-decoration:none; white-space: nowrap; }
-.btn-send:hover { background:#1B5E20; }
 .dropbtn:hover,.dropbtn:focus { background:transparent; color:#555; }
 @media(max-width:767px){ .header-actions { flex-direction: column; align-items: stretch; } .header-actions > div { display: flex; flex-direction: column; gap: 8px; } .btn-primary, .btn-custom-send { justify-content: center; font-size: 14px; padding: 10px 14px; } }
-@media(prefers-color-scheme:dark){ .btn-primary { background:var(--ops-accent); color:#FFF; } .btn-primary:hover { background:var(--ops-accent-hover); } .btn-custom-send { background:#81C784; color:#000; } .btn-custom-send:hover { background:#66BB6A; } }
+@media(prefers-color-scheme:dark){ .btn-primary { background:var(--ops-accent); color:#FFF; } .btn-primary:hover { background:var(--ops-accent-hover); } }
 .msg-type { font-size: 0.8em; color: #777; font-weight: 400; display: block; }
 .dropdown { position: relative; display: inline-block; }
 .dropbtn { background: none; border: none; font-size: 1.2em; cursor: pointer; color: #777; padding: 5px 10px; }
@@ -109,7 +105,7 @@ def handle_request():
     custom_send_button = ""
     if can_send:
         custom_href = "javascript:openDemoModePopup('messages')" if demo else "/messages/custom"
-        custom_send_button = f'<a href="{custom_href}" class="btn-custom-send"><i class="fa-solid fa-paper-plane" style="margin-right:8px;"></i> Send Custom Message</a>'
+        custom_send_button = f'<a href="{custom_href}" class="btn-custom-send message-send-entry"><i class="fa-solid fa-paper-plane" aria-hidden="true"></i> Send Custom Message</a>'
     if rows:
         rendered = []
         for row in rows:
@@ -153,7 +149,7 @@ def handle_request():
                                 {''.join(menu_items)}
                             </div>
                         </div>"""
-            send_button = f'<a href="/messages/send?msgid={mid}" class="btn-send"><i class="fa-solid fa-paper-plane"></i> Send</a>' if can_send else ""
+            send_button = f'<a href="/messages/send?msgid={mid}" class="btn-send message-send-entry"><i class="fa-solid fa-paper-plane"></i> Send</a>' if can_send else ""
             rendered.append(
                 f"""                <div class="info-row">
                     <div class="message-summary">
@@ -183,4 +179,4 @@ def handle_request():
     <div class="info-card">
 {message_items}
     </div>"""
-    return legacy_page("Messages", ctx, "messages", MESSAGES_STYLE, content, MESSAGES_SCRIPT, "<style>\n.dropdown-content.open { display: block; }\n</style>")
+    return legacy_page("Messages", ctx, "messages", MESSAGES_STYLE, content, MESSAGES_SCRIPT, '<link rel="stylesheet" href="/assets/message-send-actions.css">' + "<style>\n.dropdown-content.open { display: block; }\n</style>")

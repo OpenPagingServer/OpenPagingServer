@@ -31,15 +31,10 @@ CUSTOM_EXTRA_STYLE = r"""
 .recipient-row.unavailable{opacity:0.58;}
 .recipient-row.unavailable .md-checkbox-container{cursor:not-allowed;}
 .recipient-row.unavailable .md-checkmark{border-color:#BDBDBD;background:#F5F5F5;}
-.btn-send{background:#2E7D32;color:#FFF;border:none;padding:10px 16px;border-radius:6px;font-size:14px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;}
-.btn-send:hover{background:#1B5E20;}
-.btn-cancel{color:#777;text-decoration:none;}
 .custom-form-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px;}
 @media(prefers-color-scheme:dark){
     .recipient-note{color:#9E9E9E;}
     .recipient-row.unavailable .md-checkmark{border-color:#555;background:#2A2A2A;}
-    .btn-send{background:#81C784;color:#000;}
-    .btn-send:hover{background:#66BB6A;}
 }
 """
 
@@ -255,11 +250,11 @@ def handle_request():
             <section class="ops-response-editor" data-response-editor>
                 <input type="hidden" name="response_form" value="{h(response_form or '{}')}">
             </section>
-            <div class="custom-form-actions">
-                <button type="submit" class="btn-send"><i class="fa-solid fa-eye" style="margin-right:8px;"></i> Review</button>
+            <div class="custom-form-actions message-send-actions">
+                <button type="submit" class="btn-send"><i class="fa-solid fa-eye" aria-hidden="true"></i> Review</button>
                 <a href="{h(return_path)}" class="btn-cancel">Cancel</a>
             </div>
         </form>
     </div>
 {message_variable_guide_html(recipient_groups=groups)}"""
-    return legacy_page("Send Custom Message", ctx, "messages", MESSAGE_FORM_STYLE + CUSTOM_EXTRA_STYLE, content, CUSTOM_SCRIPT, MARKDOWN_ASSETS)
+    return legacy_page("Send Custom Message", ctx, "messages", MESSAGE_FORM_STYLE + CUSTOM_EXTRA_STYLE, content, CUSTOM_SCRIPT, MARKDOWN_ASSETS + '<link rel="stylesheet" href="/assets/message-send-actions.css">')

@@ -23,6 +23,7 @@ from broadcasts import (
     is_audio_type,
 )
 from endpoints import (
+    broadcast_identity_marker,
     ENDPOINT_PCM_FRAME_BYTES,
     ENDPOINT_PCM_SAMPLE_RATE,
     MULTICAST_RTP_MODULE,
@@ -286,8 +287,10 @@ def send_legacy_ipc(stream_id, broadcast, dispatch_message_id=None):
             sock = None
             try:
                 sock = connect_ipc()
+                sock.settimeout(25)
                 command_name = "PREPAREPCM" if use_pcm else "PREPARE"
-                command = f"{command_name} {stream_id} {msg_id} {' '.join(targets)}\n"
+                identity = broadcast_identity_marker(broadcast.get("name"), broadcast.get("sender"))
+                command = f"{command_name} {stream_id} {msg_id} {' '.join(targets)} {identity}\n"
                 sock.sendall(command.encode("utf-8"))
                 response = sock.recv(1024)
                 debug_log(f"fallback {command_name} stream={stream_id} broadcast={broadcast_id} msg={msg_id} response={response!r} targets={targets}")

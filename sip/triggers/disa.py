@@ -4,6 +4,7 @@ import time
 
 from audio_utils import generate_wav, linear2ulaw
 from rtp import RTPSession
+from sip.routes import accepts_prefix, matches
 
 
 trigger_name = "disa"
@@ -53,7 +54,7 @@ class DisaRTPSession(RTPSession):
         yield SILENCE if self.get_digits() else DIAL_TONE
         candidates = {
             extension for extension in map(normalize_extension, self.load_extensions())
-            if re.fullmatch(r"[0-9*#]+", extension)
+            if re.fullmatch(r"[0-9*#X]*\.?", extension) and extension
         }
         dialed = ""
         exact = False
@@ -67,11 +68,11 @@ class DisaRTPSession(RTPSession):
             digits = self.get_digits()
             if len(digits) > len(dialed):
                 dialed += digits[len(dialed)]
-                candidates = {extension for extension in candidates if extension.startswith(dialed)}
-                exact = dialed in candidates
+                candidates = {extension for extension in candidates if accepts_prefix(extension, dialed)}
+                exact = any(matches(rule, dialed) for rule in candidates)
                 if not candidates:
                     break
-                if exact and len(candidates) == 1:
+                if exact and not any(rule.endswith(".") or len(rule) > len(dialed) for rule in candidates):
                     break
                 deadline = now + (AMBIGUOUS_TIMEOUT if exact else IDLE_TIMEOUT)
             yield SILENCE if dialed else DIAL_TONE

@@ -637,7 +637,7 @@ def handle_request():
         </section>"""
 
     body = f"""<!DOCTYPE html>
-<html lang="en" style="--ops-accent:{login_accent};--ops-accent-hover:{login_accent_hover};--ops-on-accent:{login_on_accent};--ops-login-background:{login_background}">
+<html lang="en" class="{'no-wallpaper' if login_background == 'none' else ''}" style="--ops-accent:{login_accent};--ops-accent-hover:{login_accent_hover};--ops-on-accent:{login_on_accent};--ops-login-background:{login_background}">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />

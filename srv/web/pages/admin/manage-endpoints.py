@@ -95,10 +95,10 @@ def endpoint_display_line(endpoint):
     model = str(endpoint.get("model") or "").strip()
     if endpoint.get("module") == "soundcard":
         return model or "Local audio (Sound card)"
+    if endpoint.get("module") in {"dialplan", "sipspeakers","sipatas","sipconsoles"}:
+        return f"{endpoint_type} ({module})"
     if endpoint.get("module") == "siptrunks":
         label = endpoint_type or model or "SIP Trunk"
-        if label == "SIP Trunk Extension":
-            return label
         return f"{label} ({module})" if module else label
     model_suffix = model
     if module and model_suffix.lower().startswith((module + " ").lower()):
@@ -157,7 +157,7 @@ def endpoint_filter_options(rows):
         label = str(row.get("module_display") or module_name).strip() or module_name
         options.append((module_name, label))
         seen.add(module_name)
-    pinned = ("all", "siptrunks", "multicastrtp", "soundcard")
+    pinned = ("all", "dialplan", "sipspeakers", "sipconsoles", "sipatas", "siptrunks", "multicastrtp", "soundcard")
     labels = dict(options)
     fixed = [(module, labels[module]) for module in pinned if module in labels]
     dynamic = sorted(

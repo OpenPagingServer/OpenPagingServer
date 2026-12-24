@@ -21,8 +21,8 @@ def dispatch(package, method, command):
         return [{"id": row["id"], "name": row["name"]} for row in sip_trunk_output_choices()[:100]]
     if operation == "sip.triggers":
         ensure_siptrunks_schema()
-        return sip_query_all(f"""SELECT id, name, extension, `group` AS groups, trigger
-                                FROM `{SIP_DIALPLAN_TABLE}` ORDER BY id LIMIT 100""")
+        return sip_query_all(f"""SELECT id, name, extension, partition_id, priority, `group` AS groups, trigger
+                                FROM `{SIP_DIALPLAN_TABLE}` WHERE parent_id IS NULL ORDER BY id LIMIT 100""")
     if operation != "sip.call.status" and method != "POST":
         raise ValueError("This SIP operation requires a plugin form action.")
     if operation == "sip.trigger.create":
@@ -74,7 +74,7 @@ def create_trigger(command):
                 f"""INSERT INTO `{SIP_DIALPLAN_TABLE}` (name, extension, `group`, trigger, passcode)
                     SELECT %s, %s, %s, %s, %s FROM DUAL
                     WHERE NOT EXISTS (
-                        SELECT 1 FROM `{SIP_DIALPLAN_TABLE}` WHERE extension IN (%s, %s)
+                        SELECT 1 FROM `{SIP_DIALPLAN_TABLE}` WHERE partition_id=1 AND priority=0 AND extension IN (%s, %s)
                     )""",
                 (name, extension, groups or None, trigger, passcode or None, extension, extension.replace("#", "%23")),
             )

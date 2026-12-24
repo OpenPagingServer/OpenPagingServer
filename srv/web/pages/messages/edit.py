@@ -194,11 +194,11 @@ def handle_request():
                 <input type="hidden" name="response_form" value="{h(request.form.get('response_form', row.get('response_form')) or '{}')}">
             </section>
 
-            <div style="margin-top: 20px;">
-                <button type="submit" class="btn-primary">Save Message</button>
-                <a href="/messages/" style="margin-left:10px; color:#777; text-decoration:none;">Cancel</a>
+            <div class="form-actions message-send-actions">
+                <button type="submit" class="btn-send">Save Message</button>
+                <a href="/messages/" class="btn-cancel">Cancel</a>
             </div>
         </form>
     </div>
 {message_variable_guide_html(recipient_groups=recipient_groups(user)) if (show_visual or show_audio) else ""}"""
-    return legacy_page("Edit Message", ctx, "messages", MESSAGE_FORM_STYLE, content, MESSAGE_FORM_SCRIPT, MARKDOWN_ASSETS)
+    return legacy_page("Edit Message", ctx, "messages", MESSAGE_FORM_STYLE, content, MESSAGE_FORM_SCRIPT, MARKDOWN_ASSETS + '<link rel="stylesheet" href="/assets/message-send-actions.css">')

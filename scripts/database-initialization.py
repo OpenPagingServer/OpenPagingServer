@@ -1,4 +1,5 @@
 import getpass
+import json
 import os
 import random
 import re
@@ -384,7 +385,7 @@ def execute_schema(cursor):
             logincount INT DEFAULT 0,
             lastlogin DATETIME DEFAULT NULL,
             accountexpire DATETIME DEFAULT NULL,
-            accountcreated DATE DEFAULT CURRENT_DATE,
+            accountcreated DATE DEFAULT (CURRENT_DATE),
             adminperm LONGTEXT DEFAULT NULL,
             msgsendperm LONGTEXT DEFAULT NULL,
             userperm LONGTEXT DEFAULT NULL,
@@ -426,7 +427,7 @@ def execute_schema(cursor):
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
         """,
         """
-        CREATE TABLE IF NOT EXISTS groups (
+        CREATE TABLE IF NOT EXISTS `groups` (
             id VARCHAR(100) DEFAULT NULL,
             name VARCHAR(100) DEFAULT NULL,
             members TEXT DEFAULT NULL,
@@ -441,6 +442,17 @@ def execute_schema(cursor):
             hidden_from_users TINYINT(1) NOT NULL DEFAULT 0,
             show_hidden_to_admins TINYINT(1) NOT NULL DEFAULT 0
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS scheduled_broadcasts (
+            id CHAR(32) PRIMARY KEY,
+            sender_user_id BIGINT NOT NULL,
+            send_at DATETIME NOT NULL,
+            payload MEDIUMTEXT NOT NULL,
+            failed TINYINT(1) NOT NULL DEFAULT 0,
+            INDEX scheduled_due (failed, send_at),
+            INDEX scheduled_sender (sender_user_id, send_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         """,
         """
         CREATE TABLE IF NOT EXISTS broadcasts (
@@ -633,7 +645,7 @@ def execute_schema(cursor):
         cursor.execute(statement)
 
 
-def seed_defaults(cursor, webserver_http_port, insecure_sip_port):
+def seed_defaults(cursor, webserver_http_port, insecure_sip_port, fresh_install=False):
     internal_codec_downgraded = internal_pcm_resources_are_limited()
     internal_streaming_codec = "pcmu_8k_mono" if internal_codec_downgraded else "pcm_s16le_48k_stereo"
     endpoint_module_dirs = [(module_dir, "true") for module_dir in discover_endpoint_module_packages()]
@@ -671,13 +683,20 @@ def seed_defaults(cursor, webserver_http_port, insecure_sip_port):
         ),
     ]
 
-    cursor.executemany(
-        """
-        INSERT IGNORE INTO messages (`type`, messageid, name, shortmessage, longmessage, audio, image, color, icon, expires, vendor_specific, priority)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """,
-        messages,
-    )
+    for message in messages:
+        cursor.execute(
+            """
+            INSERT INTO messages (`type`, messageid, name, shortmessage, longmessage, audio, image, color, icon, expires, vendor_specific, priority)
+            SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s FROM DUAL
+            WHERE NOT EXISTS (SELECT 1 FROM messages WHERE messageid=%s)
+            """,
+            (*message, message[1]),
+        )
+
+    if fresh_install:
+        tracks = ["SampleMoH-KevinMacLeod_" + song for song in ("AcesHigh", "Electrodoodle", "Wallpaper", "Cipher")]
+        cursor.execute("INSERT IGNORE INTO systemsettings (parameter,value,description) VALUES (%s,%s,%s)",
+                       ("sip_music_on_hold", json.dumps({"mode":"files","files":tracks}), "SIP music on hold"))
 
     systemsettings = [
         ("enable_insecure_sip", "1", "Enable SIP over UDP and TCP (0/1)"),
@@ -743,6 +762,7 @@ def seed_defaults(cursor, webserver_http_port, insecure_sip_port):
         ("allow_multicast_gateway", "1", "Allow Multicast Gateway connections to this server (0/1)"),
         ("sound_system_enabled", "1", "Enable the sound card output system (0/1)"),
         ("disable_all_recipients", "0", ""),
+        ("enable_scheduled_broadcasts", "1", "Enable scheduled broadcasts (0/1)"),
         ("play_recording_tone", "1", "Play a periodic tone to callers on recorded SIP pages (0/1)"),
         ("call_recording_enabled", "0", "Enable SIP trunk call recording (0/1)"),
         ("page_time_limit_seconds", "0", "Maximum live page duration in seconds (0 disables)"),
@@ -834,7 +854,7 @@ def seed_defaults(cursor, webserver_http_port, insecure_sip_port):
         VALUES (%s, %s, %s)
         ON DUPLICATE KEY UPDATE
             value = CASE
-                WHEN parameter IN ('login_banner_enabled', 'login_banner_message', 'login_banner_title', 'play_recording_tone', 'page_time_limit_seconds', 'call_recording_enabled', 'allow_user_ui_font', 'email_broadcasts') THEN value
+                WHEN parameter IN ('login_banner_enabled', 'login_banner_message', 'login_banner_title', 'enable_scheduled_broadcasts', 'play_recording_tone', 'page_time_limit_seconds', 'call_recording_enabled', 'allow_user_ui_font', 'email_broadcasts') THEN value
                 WHEN parameter IN ('analytics_server_id', 'analytics_server_secret') AND value <> '' THEN value
                 ELSE VALUES(value)
             END,
@@ -890,10 +910,12 @@ def main():
         db_password = random_password()
         recreate_database_user(cursor, db_password)
 
+        cursor.execute("SHOW TABLES LIKE 'systemsettings'")
+        fresh_install = cursor.fetchone() is None
         execute_schema(cursor)
         webserver_http_port = select_port(DEFAULT_WEB_PORT, WEB_PORT_FALLBACKS, web_port_available, ["tcp"], "Web")
         insecure_sip_port = select_port(DEFAULT_SIP_PORT, SIP_PORT_FALLBACKS, sip_port_available, ["tcp", "udp"], "SIP")
-        seed_defaults(cursor, webserver_http_port, insecure_sip_port)
+        seed_defaults(cursor, webserver_http_port, insecure_sip_port, fresh_install)
 
         conn.commit()
         write_config(db_password)

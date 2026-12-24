@@ -252,7 +252,7 @@ USER_PERMISSION_LABELS = [
     ("asset-edit", "Upload Assets"),
     ("groups-manage", "Manage Groups"),
     ("broadcasts-manage", "Manage Broadcasts"),
-    ("call-recordings", "Call Recordings"),
+    ("call-recordings", "View Call Detail Records"),
 ]
 DEFAULT_USER_PAGE_PERMISSIONS = {
     "admin": {"all"},
@@ -607,7 +607,23 @@ SUPPORTED_BROWSER_MIN_VERSION = {
 }
 SUPPORTED_SAFARI_MIN_VERSION = (14, 1)
 SUPPORTED_IOS_WEBKIT_MIN_VERSION = (14, 5)
-BROWSER_GATE_EXEMPT_PREFIXES = ("/api/", "/assets/", "/bundled-assets/", "/.well-known/")
+
+
+@app.get("/phoneprov/<filename>")
+@app.get("/phoneprov/<token>/<filename>")
+def phone_provisioning(filename, token=None):
+    from flask import Response
+    from sip import provisioning
+    if session.get("user_id") or request.headers.get("Sec-Fetch-Mode") or "text/html" in request.headers.get("Accept", ""):
+        return Response(status=404)
+    result = provisioning.fetch(endpoints.get_db_connection, request.path, client_ip(), request.method == "HEAD", request.url_root)
+    if not result:
+        return Response(status=404)
+    data, mime = result
+    return Response(data, mimetype=mime, headers={"Cache-Control": "private, no-store"})
+
+
+BROWSER_GATE_EXEMPT_PREFIXES = ("/phoneprov/", "/api/", "/assets/", "/bundled-assets/", "/.well-known/")
 BROWSER_GATE_EXEMPT_PATHS = {"/favicon.ico", "/robots.txt"}
 
 
@@ -781,7 +797,7 @@ def enforce_web_page_permissions():
         return None
     if (path == "/bells" or path.startswith("/bells/")) and not bell_feature_available():
         abort(404)
-    if path.startswith(("/api/", "/account/email/")) or path.startswith("/bundled-assets/") or path.startswith("/demo-mode") or path == "/assets/file/login-background":
+    if path.startswith(("/phoneprov/", "/api/", "/account/email/")) or path.startswith("/bundled-assets/") or path.startswith("/demo-mode") or path == "/assets/file/login-background" or path.startswith("/assets/file/brand-logo/"):
         return None
     if path in {"/", "/index", "/login", "/logout", "/register", "/register/verify", "/login/basic-captcha.svg", "/favicon.ico", "/robots.txt"}:
         return None
@@ -2217,11 +2233,12 @@ def can_manage_broadcasts(user):
     return user_has_permission(user, "broadcasts-manage")
 
 
+def can_view_call_detail_records(user):
+    return bool(user and (is_admin_user(user) or user_has_permission(user, "call-recordings")))
+
+
 def can_view_call_recordings(user):
-    return bool(
-        user and (is_admin_user(user) or user_has_permission(user, "call-recordings"))
-        and call_recording_available()
-    )
+    return can_view_call_detail_records(user)
 
 
 def call_recording_available(data=None):
@@ -4892,8 +4909,8 @@ def legacy_sidebar_html(ctx, active):
         links.append(("/wake-up-calls/", "bed", "Wake Up Calls", "wake-up-calls"))
     if can_view_assets_page(user):
         links.append(("/assets/", "folder-open", "Assets", "assets"))
-    if can_view_call_recordings(user):
-        links.append(("/call-recordings/", "phone-volume", "Call Recordings", "call-recordings"))
+    if can_view_call_detail_records(user):
+        links.append(("/call-detail-records/", "phone-volume", "Call Detail Records", "call-detail-records"))
     nav_links = []
     for href, icon, label, key in links:
         cls = ' class="active"' if active == key else ""
@@ -5022,8 +5039,9 @@ def legacy_page(title, ctx, active, style, content, extra_script="", extra_after
 #ops-page-banners .system-banner-identity a{color:#FFF;text-decoration:underline;text-underline-offset:2px}
 #ops-page-banners .system-banner-identity a:hover{color:#FFF;text-decoration-thickness:2px}
 #ops-page-banners .system-banner-disable-link{flex:0 0 auto;margin-left:auto;white-space:nowrap;align-self:center}
-body.has-system-banners #sidebar{top:var(--ops-banner-offset, 0px)!important;height:calc(100vh - var(--ops-banner-offset, 0px))!important}
-body.has-system-banners #content{margin-top:var(--ops-banner-offset, 0px)!important;height:calc(100vh - var(--ops-banner-offset, 0px))!important;min-height:calc(100vh - var(--ops-banner-offset, 0px))!important}
+body[data-page]{box-sizing:border-box;height:100vh;height:100dvh;padding-top:var(--ops-banner-offset, 0px)}
+body[data-page] > #content{box-sizing:border-box;height:100%;min-height:0;overflow:auto}
+body[data-page] > #sidebar{top:var(--ops-banner-offset, 0px);bottom:0;height:auto}
 #sidebar-menu-button{display:none}
 @media(max-width:767px){
   #sidebar{width:min(280px, calc(100% - 48px));height:100dvh;box-sizing:border-box;
@@ -5750,6 +5768,13 @@ def builtin_endpoint_modules():
     service_monitor_web_mod, service_monitor_web_error = safe_load_endpoint_web_module(endpoints.SERVICE_MONITOR_MODULE, trusted=True)
     sound_card_web_mod, sound_card_web_error = safe_load_endpoint_web_module(endpoints.SOUND_CARD_MODULE, trusted=True)
     return {
+        **{key: dict(module=key, name=name, description={"dialplan": "Manage extensions, outbound routes, transparent trunk routing and partitions",
+                                  "sipconsoles": "Register an IP phone or analog phone console",
+                                  "sipatas": "Register an analog telephone adapter"}.get(key, "Register devices for paging and intercom"),
+                     developer="Open Paging Server", version=endpoints.OPS_VERSION, enabled=True, loaded=True,
+                     trusted=True, can_load=True, system_builtin=True, input_capable=True, output_capable=key in endpoints.DEVICE_MODULES,
+                     input_type=endpoints.module_info_type(key), web_load_error="", has_settings_page=False, has_forms=True)
+           for key, name in endpoints.SIP_MODULES.items()},
         "siptrunks": {
             "module": "siptrunks",
             "name": "SIP Trunks",
@@ -5953,6 +5978,11 @@ window.addEventListener("pageshow", (event) => {
     return response
 
 
+PAGE_STYLESHEET = re.compile(
+    r'<link rel="stylesheet" href="/assets/(?:message-send-actions|message-markdown|page-overview|package-upload|plugins)\.css">'
+)
+
+
 @app.after_request
 def apply_ui_font(response):
     if request.endpoint == "web_widget_frame":
@@ -5985,7 +6015,12 @@ def apply_ui_font(response):
                 response.set_cookie(name, value, max_age=365 * 24 * 60 * 60, secure=request.is_secure, samesite="Lax")
     head = re.search(r"</head\s*>", html, re.IGNORECASE)
     if head:
-        html = html[:head.start()] + head_assets + html[head.start():]
+        body = html[head.end():]
+        styles = dict.fromkeys(PAGE_STYLESHEET.findall(body))
+        if styles:
+            head_assets += "".join(styles).replace("message-send-actions.css", "message-send-actions.css?v=2")
+            body = PAGE_STYLESHEET.sub("", body)
+        html = html[:head.start()] + head_assets + head.group() + body
     else:
         html = html[:root.end()] + head_assets + html[root.end():]
     response.set_data(html)
@@ -7075,6 +7110,31 @@ def dashboard():
     return dispatch_web_page("dashboard")
 
 
+@alias("/dashboard/feed", methods=["POST"])
+def dashboard_feed():
+    from http.client import HTTPException
+    from srv.web.dashboard_feeds import fetch_feed
+
+    user = current_user()
+    if not user or not can_access_page(user, "dashboard"):
+        abort(403)
+    expected = session.get("dashboard_layout_csrf", "")
+    token = request.headers.get("X-OPS-CSRF", "")
+    if not expected or not hmac.compare_digest(token.encode(), expected.encode()):
+        abort(403)
+    request.max_content_length = 8192
+    payload = request.get_json(silent=True)
+    try:
+        url, xml = fetch_feed(payload.get("url") if isinstance(payload, dict) else None)
+    except ValueError:
+        return jsonify(error="Use a public HTTP or HTTPS feed up to 2 MB on its standard port."), 400
+    except (OSError, HTTPException):
+        return jsonify(error="Could not reach the public feed. Check the URL or try again later."), 502
+    response = jsonify(url=url, xml=xml)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
 @alias("/dashboard/layout", methods=["GET", "PUT"])
 def dashboard_layout():
     user = current_user()
@@ -7447,7 +7507,7 @@ register_widget_routes(
 )
 
 
-LOGIN_BACKGROUND_IMAGE_EXTENSIONS = {".png", ".jpg", ".bmp"}
+LOGIN_BACKGROUND_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
 
 def login_background_asset_path(value):
@@ -7468,10 +7528,26 @@ def login_background_asset_path(value):
     suffix = path.suffix.lower()
     valid = (
         suffix == ".png" and sample.startswith(b"\x89PNG\r\n\x1a\n")
-        or suffix == ".jpg" and sample.startswith(b"\xff\xd8\xff")
+        or suffix == ".webp" and sample[:4] == b"RIFF" and sample[8:12] == b"WEBP"
+        or suffix in (".jpg", ".jpeg") and sample.startswith(b"\xff\xd8\xff")
         or suffix == ".bmp" and sample.startswith(b"BM")
     )
     return path if valid else None
+
+
+def brand_logo_url(name):
+    return "/assets/file/brand-logo/" + quote(name, safe="")
+
+
+@app.get("/assets/file/brand-logo/<name>")
+def brand_logo_asset(name):
+    data = settings()
+    if brand_logo_url(name) not in (data.get("sidebar_logo_light"), data.get("sidebar_logo_dark")):
+        abort(404)
+    path = login_background_asset_path(name)
+    if path is None:
+        abort(404)
+    return send_file(path, conditional=True)
 
 
 @app.route("/assets/file/login-background")
@@ -7750,6 +7826,8 @@ def wakeup_calls():
     return dispatch_web_page("wake-up-calls")
 
 
+@alias("/call-detail-records/")
+@alias("/call-detail-records/<recording_id>.wav")
 @alias("/call-recordings/")
 @alias("/call-recordings/<recording_id>.wav")
 def call_recordings(recording_id=None):
@@ -7916,6 +7994,15 @@ def ensure_bell_schema():
     )
 
 
+    if "default_sound" not in table_columns("bell_schedules"):
+        execute("ALTER TABLE bell_schedules ADD COLUMN default_sound VARCHAR(255) NOT NULL DEFAULT 'OPS-Bell1.wav'")
+
+
+@alias("/bells/preferences", methods=["GET", "POST"])
+def bells_preferences():
+    return dispatch_web_page("bells/preferences")
+
+
 @app.route("/bells/")
 @alias("/bells/index")
 def bells_index():
@@ -7971,6 +8058,8 @@ def edit_endpoint_redirect():
 if __name__ == "__main__":
     from webd import start_ntp_worker
 
+    from srv.web.scheduled_broadcasts import start_worker
+    start_worker()
     start_ntp_worker(db)
     ensure_identity_access_schema()
     start_ldap_sync_worker()

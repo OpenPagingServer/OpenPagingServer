@@ -12,23 +12,15 @@ SEND_STATUS_STYLE = SPINNER_STYLE + r"""
 .status-title{font-size:1.25em;font-weight:500;margin:0 0 8px 0;color:#212121;}
 .status-detail{color:#5F6368;font-size:0.95em;margin:0 0 24px 0;line-height:1.5;}
 .status-actions{display:flex;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap;}
-.btn-return,.btn-debug{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:44px;box-sizing:border-box;color:#FFF;border:none;padding:0 20px;border-radius:24px;font-size:14px;font-weight:500;line-height:1;cursor:pointer;text-decoration:none;box-shadow:0 1px 3px rgba(0,0,0,0.2);}
-.btn-return{background:var(--ops-accent);}
-.btn-return:hover{background:var(--ops-accent-hover);}
-.btn-return svg{width:20px;height:20px;fill:#FFF;flex:0 0 auto;}
-.btn-return span{display:inline-flex;align-items:center;}
-.btn-debug{background:#616161;}
-.btn-debug:hover{background:#424242;}
+.btn-return svg{width:20px;height:20px;fill:currentColor;flex:0 0 auto;}
 @media(prefers-color-scheme:dark){
 .status-title{color:#E0E0E0;}
 .status-detail{color:#9E9E9E;}
 .md-spinner circle{stroke:var(--ops-accent);}
-.btn-return{background:var(--ops-accent);color:#FFF;}
-.btn-return:hover{background:var(--ops-accent-hover);}
-.btn-return svg{fill:#000;}
 }
 """
 
+ICON_CLOCK = '<svg class="status-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#1976D2"/><path stroke="white" stroke-width="2" stroke-linecap="round" fill="none" d="M12 6v6l4 2"/></svg>'
 ICON_SUCCESS = '<svg class="status-icon" viewBox="0 0 24 24"><path fill="#2E7D32" d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>'
 ICON_WARNING = '<svg class="status-icon" viewBox="0 0 24 24"><path fill="#F9A825" d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/></svg>'
 ICON_ERROR = '<svg class="status-icon" viewBox="0 0 24 24"><path fill="#C62828" d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/></svg>'
@@ -121,9 +113,17 @@ def handle_request():
     return_path = message_return_path()
     bid = str(request.args.get("bid") or "").strip()
     fail_key = str(request.args.get("fail") or "").strip()
-    key = bid or fail_key
+    scheduled = request.args.get("scheduled", "")
+    key = scheduled or bid or fail_key
     if not key or not SEND_STATUS_KEY_RE.fullmatch(key):
         return redirect(return_path)
+    scheduled_text = ""
+    if scheduled:
+        row = query_one("SELECT send_at FROM scheduled_broadcasts WHERE id=%s AND sender_user_id=%s AND failed=0",
+                        (scheduled, user["id"]))
+        if not row:
+            return redirect("/broadcasts/?tab=sent")
+        scheduled_text = locale_datetime_text(row["send_at"], seconds=False) + " (server time)"
     if request.args.get("debug") == "1":
         if not APP_DEBUG:
             abort(404)
@@ -146,10 +146,10 @@ def handle_request():
     content = f"""{developer_mode_banner()}
     <div class="status-wrap">
     <div class="status-card">
-        <div id="status-icon">{ICON_SPINNER}</div>
-        <p class="status-title" id="status-title">Sending broadcast...</p>
-        <p class="status-detail" id="status-detail"></p>
-        <div class="status-actions" id="status-actions" style="display:none;">
+        <div id="status-icon">{ICON_CLOCK if scheduled else ICON_SPINNER}</div>
+        <p class="status-title" id="status-title">{"Broadcast Scheduled" if scheduled else "Sending broadcast..."}</p>
+        <p class="status-detail" id="status-detail">{h(scheduled_text)}</p>
+        <div class="status-actions message-send-actions" id="status-actions" style="display:none;">
             <a href="{h(return_path)}" class="btn-return" id="return-button">{ICON_RETURN} Return <span id="return-countdown">(15)</span></a>
             <a href="{debug_url}" target="_blank" class="btn-debug" id="debug-button" style="display:none;">Show Debug</a>
         </div>
@@ -171,7 +171,9 @@ function finish(state, showDebug, detailText) {{
     const icon = document.getElementById('status-icon');
     const title = document.getElementById('status-title');
     const detail = document.getElementById('status-detail');
-    if (state === 'sent') {{
+    if (state === 'scheduled') {{
+        title.textContent = 'Broadcast Scheduled';
+    }} else if (state === 'sent') {{
         icon.innerHTML = ICONS.success;
         title.textContent = 'Broadcast sent';
         if (detailText) detail.textContent = detailText;
@@ -215,7 +217,9 @@ function poll() {{
             setTimeout(poll, 1500);
         }});
 }}
-if (INITIAL_FAILED) {{
+if ({json.dumps(bool(scheduled))}) {{
+    finish('scheduled', false);
+}} else if (INITIAL_FAILED) {{
     fetch(POLL_URL, {{credentials: 'same-origin'}})
         .then(function(resp) {{ return resp.json(); }})
         .then(function(data) {{ finish('failed', data.debug); }})
@@ -224,4 +228,4 @@ if (INITIAL_FAILED) {{
     setTimeout(poll, 700);
 }}
 """
-    return legacy_page("Sending Broadcast", ctx, "messages", SEND_STATUS_STYLE, content, script)
+    return legacy_page("Broadcast Scheduled" if scheduled else "Sending Broadcast", ctx, "messages", SEND_STATUS_STYLE, content, script, '<link rel="stylesheet" href="/assets/message-send-actions.css">')

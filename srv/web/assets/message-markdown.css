@@ -96,8 +96,8 @@
     padding: .6em;
     white-space: pre;
 }
-.markdown-body :where(a) {
-    color: inherit;
+.markdown-body a:any-link {
+    color: var(--ops-accent, inherit);
     text-decoration: underline;
 }
 .markdown-body :where(img) { max-width: 100%; height: auto; }

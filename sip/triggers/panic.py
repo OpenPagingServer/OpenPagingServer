@@ -48,7 +48,7 @@ def normalized_identity(sender="", sender_context=None):
     return cnam, cid
 
 
-def _create_alert(groups, sender="", sender_context=None):
+def _create_alert(groups, sender="", sender_context=None, on_broadcast=None):
     group_value = clean_groups(groups)
     if not group_value:
         return
@@ -67,22 +67,24 @@ def _create_alert(groups, sender="", sender_context=None):
     conn = db()
     try:
         with conn.cursor() as cur:
-            create_custom_broadcast(
+            broadcast_id, _ = create_custom_broadcast(
                 cur,
                 values,
                 groups=group_value,
-                sender=f"{cnam} ({cid})",
+                sender=(sender_context or {}).get("sender") or f"{cnam} ({cid})",
             )
         conn.commit()
+        if on_broadcast:
+            on_broadcast(broadcast_id)
     finally:
         conn.close()
 
 
-def handle(arg, group="", sender="", sender_context=None):
+def handle(arg, group="", sender="", sender_context=None, on_broadcast=None):
     groups = clean_groups(group or arg)
     threading.Thread(
         target=_create_alert,
-        args=(groups, sender, sender_context),
+        args=(groups, sender, sender_context, on_broadcast),
         daemon=True,
         name="sip-panic-alert",
     ).start()

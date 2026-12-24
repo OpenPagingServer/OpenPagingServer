@@ -160,11 +160,14 @@ if (pageAll) {
   });
 }
 async function loadMicrophones() {
-  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
-    showPermissionMessage('Please allow microphone access in your browser settings to use this page');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+  let devices;
+  try {
+    devices = await navigator.mediaDevices.enumerateDevices();
+  } catch (error) {
+    console.warn('Could not list microphones; continuing with the default microphone.', error);
     return;
   }
-  const devices = await navigator.mediaDevices.enumerateDevices();
   const inputs = devices.filter(device => device.kind === 'audioinput');
   const currentValue = micSelect.value;
   micSelect.innerHTML = '<option value="">Default microphone</option>';
@@ -286,7 +289,13 @@ async function startPaging() {
     };
     setStatus('Connecting to paging service...');
   } catch (error) {
-    setStatus(error && error.name === 'NotAllowedError' ? 'Microphone permission was denied.' : 'Unable to access the selected microphone.', 'error');
+    const reason = error && error.name ? ` (${error.name})` : '';
+    setStatus(
+      error && error.name === 'NotAllowedError'
+        ? `Microphone access was denied by the browser or Android${reason}.`
+        : `Unable to access the selected microphone${reason}.`,
+      'error'
+    );
     stopPaging();
   }
 }
@@ -297,7 +306,6 @@ async function requestInitialMicrophoneAccess() {
     else showPermissionMessage('Please allow microphone access in your browser settings to use this page');
     return;
   }
-  const startedAt = performance.now();
   try {
     const permissionStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     permissionStream.getTracks().forEach(track => track.stop());
@@ -305,9 +313,13 @@ async function requestInitialMicrophoneAccess() {
     showPagingControls();
     setStatus('Select recipients, then press the microphone.');
   } catch (error) {
-    const elapsed = performance.now() - startedAt;
-    if (!window.isSecureContext && elapsed < 700) showHttpMicrophoneHelp();
-    else showPermissionMessage('Please allow microphone access in your browser settings to use this page');
+    if (!window.isSecureContext) {
+      showHttpMicrophoneHelp();
+    } else {
+      const reason = error && error.name ? ` (${error.name})` : '';
+      showPermissionMessage(`Microphone capture failed${reason}. Check that Android microphone access is allowed and the microphone is available.`);
+      console.error('Initial microphone capture failed.', error);
+    }
   }
 }
 function stopPaging() {

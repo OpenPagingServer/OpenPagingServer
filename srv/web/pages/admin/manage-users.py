@@ -1,7 +1,8 @@
 
 from srv.web.app import *
 from srv.web import user_permission_controls as permission_controls
-from srv.web import passkeys
+from srv.web import passkeys, password_field
+from srv.web.password_field import create_generated_password
 from srv.web.passkey_views import PASSKEY_DIALOG_STYLE, passkey_script, render_passkey_list
 from group_features import ensure_group_feature_schema
 from srv import plugins
@@ -151,16 +152,6 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 .neutral-action{color:#5F6368;text-decoration:none;padding:10px 0;display:inline-flex;align-items:center;gap:8px;background:transparent;border:none;border-radius:8px;cursor:pointer;font:inherit;}
 .neutral-action:hover{color:#3C4043;background:transparent;}
 .neutral-action:focus-visible{outline:2px solid #C7C9CC;outline-offset:2px;}
-.password-inline-wrap{position:relative;display:flex;align-items:center;width:100%;overflow:hidden;border:1px solid #CCC;border-radius:4px;background:#FFF;box-sizing:border-box;}
-.password-inline-wrap:focus-within{border-color:var(--ops-accent);}
-.password-inline-wrap input{width:100%;padding-right:52px;flex:1 1 auto;border:none !important;border-radius:0;background:transparent !important;box-shadow:none;}
-.password-blurred{color:transparent !important;text-shadow:0 0 24px rgba(60,64,67,1),0 0 18px rgba(60,64,67,1),0 0 12px rgba(60,64,67,0.98),0 0 8px rgba(60,64,67,0.98);caret-color:#202124;filter:blur(10px);-webkit-filter:blur(10px);letter-spacing:0.18em;font-weight:600;}
-.password-peek-button{position:absolute;right:8px;top:50%;transform:translateY(-50%);width:32px;height:32px;border:none;background:transparent;color:#5F6368;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;}
-.password-peek-button:hover{background:#F1F3F4;color:#3C4043;}
-.password-peek-button:focus-visible{outline:2px solid #C7C9CC;outline-offset:2px;}
-.password-peek-button .icon-hide{display:none;}
-.password-peek-button.revealed .icon-show{display:none;}
-.password-peek-button.revealed .icon-hide{display:inline-block;}
 @media(max-width:767px){ .header-actions{ align-items:flex-start; flex-direction:column; } .user-item{ align-items:flex-start; flex-direction:column; } .group-actions{ margin-top:4px; } }
 @media(min-width:768px){ #mobile-header{ display:none; } }
 @media(prefers-color-scheme:dark){
@@ -211,12 +202,6 @@ body,html{ background-color:#121212; color:#E0E0E0; }
 .editor-meta,.scope-empty,.scope-choice,.switch-copy,.neutral-action{color:#BBB;}
 .scope-choice{border-color:#3C4043;background:#202124;color:#E0E0E0;}
 .toggle-input{color:#E0E0E0;}
-.password-blurred{color:transparent !important;text-shadow:0 0 24px rgba(232,234,237,1),0 0 18px rgba(232,234,237,1),0 0 12px rgba(232,234,237,0.98),0 0 8px rgba(232,234,237,0.98);caret-color:#E0E0E0;filter:blur(10px);-webkit-filter:blur(10px);}
-.password-inline-wrap{border-color:#444;background:#121212;}
-.password-inline-wrap:focus-within{border-color:var(--ops-accent);}
-.password-inline-wrap input{color:#E0E0E0;}
-.password-peek-button{color:#E0E0E0;}
-.password-peek-button:hover{background:#303030;color:#FFF;}
 .slider{background-color:#4B4F55;}
 .switch input:checked + .slider{background-color:#4B4F55;}
 .switch input:checked + .slider:before{background-color:#E8EAED;}
@@ -241,8 +226,6 @@ SELF_DELETE_SESSION_USER_KEY = "manage_users_self_delete_user_id"
 SELF_DELETE_SESSION_STAGE_KEY = "manage_users_self_delete_stage"
 SELF_DELETE_SESSION_EXPIRES_KEY = "manage_users_self_delete_expires_at"
 SELF_DELETE_STAGE_TTL_SECONDS = 300
-GENERATED_PASSWORD_LENGTH = 32
-GENERATED_PASSWORD_SYMBOLS = "!@#$%^&*()-_=+[]{}:,.?/|"
 
 
 def is_admin_role(role):
@@ -341,24 +324,6 @@ def set_self_delete_stage(user_id, stage):
     session[SELF_DELETE_SESSION_USER_KEY] = user_id_text(user_id)
     session[SELF_DELETE_SESSION_STAGE_KEY] = str(stage or "")
     session[SELF_DELETE_SESSION_EXPIRES_KEY] = str(time.time() + SELF_DELETE_STAGE_TTL_SECONDS)
-
-
-def create_generated_password(length=GENERATED_PASSWORD_LENGTH):
-    length = max(4, int(length or GENERATED_PASSWORD_LENGTH))
-    alphabet = string.ascii_lowercase + string.ascii_uppercase + string.digits + GENERATED_PASSWORD_SYMBOLS
-    required_sets = [
-        string.ascii_lowercase,
-        string.ascii_uppercase,
-        string.digits,
-        GENERATED_PASSWORD_SYMBOLS,
-    ]
-    characters = [secrets.choice(pool) for pool in required_sets]
-    while len(characters) < length:
-        characters.append(secrets.choice(alphabet))
-    shuffled = []
-    while characters:
-        shuffled.append(characters.pop(secrets.randbelow(len(characters))))
-    return "".join(shuffled)
 
 
 def effective_editor_permission_tokens(user_row):
@@ -1010,7 +975,6 @@ def handle_request():
             editor_tab = "account"
         selected_role = (edit_user or {}).get("role")
         role_options = permission_controls.role_options(current_role_select_options(selected_role), selected_role)
-        password_required = " required" if not existing_user_id else ""
         selected_permission_tokens = effective_editor_permission_tokens(edit_user or {"role": "receiver"})
         if not existing_user_id and not str((edit_user or {}).get("userperm") or "").strip():
             selected_permission_tokens = set(DEFAULT_USER_PAGE_PERMISSIONS.get("user", set()))
@@ -1227,13 +1191,7 @@ def handle_request():
         <section class="editor-section">
             <div class="field">
                 <label for="password">Password</label>
-                <div class="password-inline-wrap">
-                    <input id="password" name="password" type="text" class="password-blurred" value="{h(create_password_value)}"{password_required}>
-                    <button class="password-peek-button" type="button" id="toggleCreatePasswordButton" data-peek-mode="blur" aria-label="Press and hold to reveal password" title="Press and hold to reveal password">
-                        <i class="fa-solid fa-eye icon-show" aria-hidden="true"></i>
-                        <i class="fa-solid fa-eye-slash icon-hide" aria-hidden="true"></i>
-                    </button>
-                </div>
+                {password_field.control(create_password_value)}
             </div>
         </section>"""
         role_field_html = ""
@@ -1366,6 +1324,7 @@ def handle_request():
         auto_open_password_script = "openUserPasswordModal();" if open_password_modal and bool(password_modal) else ""
         modal_script = """
     <script>
+    """ + password_field.SCRIPT + """
     function openApiKeyCreateModal() {
       const modal = document.getElementById('apiKeyCreateModal');
       if (modal) modal.classList.add('active');
@@ -1385,48 +1344,6 @@ def handle_request():
     function closeUserPasswordModal() {
       const modal = document.getElementById('userPasswordModal');
       if (modal) modal.classList.remove('active');
-    }
-    function setPasswordPeekState(button, input, revealed) {
-      if (!button || !input) return;
-      const mode = button.getAttribute('data-peek-mode') || 'mask';
-      if (mode === 'blur') {
-        input.type = 'text';
-        input.classList.toggle('password-blurred', !revealed);
-      } else {
-        input.type = revealed ? 'text' : 'password';
-      }
-      button.classList.toggle('revealed', revealed);
-      button.setAttribute('aria-pressed', revealed ? 'true' : 'false');
-    }
-    function bindPasswordPeek(buttonId, inputId) {
-      const button = document.getElementById(buttonId);
-      const input = document.getElementById(inputId);
-      if (!button || !input) return;
-      const reveal = function(event) {
-        if (event) event.preventDefault();
-        setPasswordPeekState(button, input, true);
-      };
-      const hide = function() {
-        setPasswordPeekState(button, input, false);
-      };
-      button.addEventListener('pointerdown', reveal);
-      button.addEventListener('pointerup', hide);
-      button.addEventListener('pointerleave', hide);
-      button.addEventListener('pointercancel', hide);
-      button.addEventListener('blur', hide);
-      button.addEventListener('keydown', function(event) {
-        if (event.key === ' ' || event.key === 'Enter') {
-          reveal(event);
-        }
-      });
-      button.addEventListener('keyup', hide);
-      button.addEventListener('contextmenu', function(event) {
-        event.preventDefault();
-      });
-      if (input.form) {
-        input.form.addEventListener('submit', hide);
-      }
-      setPasswordPeekState(button, input, false);
     }
     function syncRestrictionPanel(toggleId, listId) {
       const toggle = document.getElementById(toggleId);
@@ -1772,4 +1689,4 @@ def handle_request():
     </div>
     {self_delete_modal}
     {self_delete_script}"""
-    return legacy_page("Manage Users", ctx, "users", USERS_STYLE + permission_controls.STYLE + PASSKEY_DIALOG_STYLE, content)
+    return legacy_page("Manage Users", ctx, "users", USERS_STYLE + password_field.STYLE + permission_controls.STYLE + PASSKEY_DIALOG_STYLE, content)

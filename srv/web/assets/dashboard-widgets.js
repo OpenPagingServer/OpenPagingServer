@@ -52,7 +52,8 @@
     const width = clamp(number(config.width, columns), 1, columns);
     return {
       type,
-      ...(type === 'clock' ? {clock: clockSettings(config.clock)} : {
+      ...(type === 'rss' ? {feedUrl: typeof config.feedUrl === 'string' ? config.feedUrl : ''} : {}),
+      ...(type === 'clock' ? {clock: clockSettings(config.clock)} : type === 'rss' ? {} : {
         title: config.title === null ? null : (typeof config.title === 'string' ? config.title.trim().slice(0, 80) : ''),
       }),
       width,
@@ -714,6 +715,111 @@
     }
   }
 
+  function bindFeed(card, config) {
+    const form = card.querySelector('[data-feed-form]');
+    const input = form.querySelector('input');
+    const refresh = card.querySelector('[data-feed-refresh]');
+    const heading = card.querySelector('.dash-widget-title h2');
+    heading.textContent = catalog.get('rss').dataset.widgetTitle;
+    heading.after(refresh);
+    const message = card.querySelector('[data-feed-status]');
+    const headlines = card.querySelector('[data-headlines]');
+    let request;
+
+    function webURL(value, base) {
+      try {
+        const url = new URL(value, base);
+        if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) return url.href;
+      } catch {
+        return null;
+      }
+    }
+
+    async function loadFeed() {
+      request?.abort();
+      const controller = new AbortController();
+      request = controller;
+      const timeout = setTimeout(() => controller.abort(), 15000);
+      headlines.replaceChildren();
+      refresh.hidden = false;
+      if (heading.dataset.url !== config.feedUrl) {
+        heading.dataset.url = config.feedUrl;
+        heading.textContent = new URL(config.feedUrl).hostname;
+      }
+      refresh.disabled = true;
+      message.textContent = 'Loading feed…';
+      try {
+        const response = await fetch('/dashboard/feed', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json', 'X-OPS-CSRF': grid.dataset.layoutCsrf},
+          body: JSON.stringify({url: config.feedUrl}),
+          signal: controller.signal
+        });
+        const data = await response.json();
+        if (request !== controller) return;
+        if (!response.ok) {
+          message.textContent = data.error || 'Could not load this feed.';
+          return;
+        }
+        const xml = new DOMParser().parseFromString(data.xml, 'application/xml');
+        if (!['rss', 'RDF', 'feed'].includes(xml.documentElement.localName) || xml.querySelector('parsererror')) {
+          message.textContent = 'Expected an RSS or Atom feed.';
+          return;
+        }
+        const name = xml.querySelector('channel > title, feed > title')?.textContent.trim();
+        heading.textContent = name || new URL(config.feedUrl).hostname;
+        for (const item of xml.querySelectorAll('item, entry')) {
+          const title = item.querySelector('title')?.textContent.trim();
+          if (!title) continue;
+          const link = item.querySelector('link[rel="alternate"], link:not([rel])');
+          const value = link?.getAttribute('href') || link?.textContent.trim();
+          const href = value && webURL(value, data.url);
+          const row = document.createElement('li');
+          if (href) {
+            const anchor = document.createElement('a');
+            anchor.href = href;
+            anchor.target = '_blank';
+            anchor.rel = 'noopener noreferrer';
+            anchor.textContent = title;
+            row.append(anchor);
+          } else {
+            const label = document.createElement('span');
+            label.textContent = title;
+            row.append(label);
+          }
+          headlines.append(row);
+          if (headlines.childElementCount === 10) break;
+        }
+        message.textContent = headlines.childElementCount ? '' : 'No headlines available.';
+      } catch {
+        if (request === controller) message.textContent = 'Feed request failed. Try refreshing the dashboard.';
+      } finally {
+        clearTimeout(timeout);
+        if (request === controller) refresh.disabled = false;
+      }
+    }
+
+    input.value = config.feedUrl;
+    card.addEventListener('dashboard-edit-change', () => {
+      form.hidden = !editing && !!config.feedUrl;
+      input.value = config.feedUrl;
+    });
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const url = webURL(input.value);
+      if (!url) {
+        message.textContent = 'Enter an HTTP or HTTPS URL without credentials.';
+        return;
+      }
+      config.feedUrl = url;
+      form.hidden = !editing;
+      save();
+      loadFeed();
+    });
+    refresh.addEventListener('click', loadFeed);
+    if (webURL(config.feedUrl)) loadFeed();
+  }
+
   function bindClock(card, config) {
     const settings = card.querySelector('[data-clock-settings]');
     const dialog = card.querySelector('[data-clock-dialog]');
@@ -874,6 +980,9 @@
       card.querySelector('[data-title-dialog]').remove();
       const header = card.querySelector('header');
       card.addEventListener('dashboard-edit-change', () => { header.hidden = !editing; });
+    } else if (config.type === 'rss') {
+      card.querySelector('[data-rename-widget]').remove();
+      card.querySelector('[data-title-dialog]').remove();
     } else {
       bindWidgetTitle(card, config, template?.dataset.widgetTitle || 'Unavailable plugin widget');
     }
@@ -882,6 +991,7 @@
     if (template) content.append(template.content.cloneNode(true));
     bindLayoutHandle(card, card.querySelector('[data-move]'), config, false);
     bindLayoutHandle(card, card.querySelector('[data-resize]'), config, true);
+    if (config.type === 'rss') bindFeed(card, config);
     if (config.type === 'messages') bindMessages(card, config);
     if (pluginType.test(config.type)) bindPluginWidget(card, template);
     const removeClock = config.type === 'clock' ? bindClock(card, config) : null;

@@ -432,7 +432,147 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 """
 
 
-MESSAGE_FORM_SCRIPT = r"""
+AUDIO_PICKER_SCRIPT = r"""
+let draggedAudioBlock = null;
+let activeAudioTtsItem = null;
+function escapeHtml(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+let activeAudioList = null;
+function audioBlockList() {
+    return activeAudioList || document.getElementById('audioBlockList');
+}
+function selectAudioBlockList(button) {
+    activeAudioList = button?.closest('.tl-panel')?.querySelector('.audio-block-list') || null;
+}
+function updateAudioBlockEmptyState(list) {
+    const empty = list?.querySelector('.audio-block-empty');
+    if (empty) empty.hidden = !empty.textContent.trim() || !!list.querySelector('.audio-block-item');
+}
+function openAudioFilePicker(button) {
+    selectAudioBlockList(button);
+    const modal = document.getElementById('audioFilePickerModal');
+    const backdrop = document.getElementById('audioFilePickerBackdrop');
+    if (modal) {
+        modal.classList.add('open');
+        resetAssetPickerSearch(modal);
+    }
+    if (backdrop) backdrop.classList.add('open');
+}
+function closeAudioFilePicker() {
+    const modal = document.getElementById('audioFilePickerModal');
+    const backdrop = document.getElementById('audioFilePickerBackdrop');
+    if (modal) modal.classList.remove('open');
+    if (backdrop) backdrop.classList.remove('open');
+}
+function audioBlockItemTemplate(data) {
+    const kind = data.kind;
+    const voiceLabel = kind === 'tts'
+        ? audioTtsVoiceName({ engine: data.engine, display_name: data.voiceLabel, voice: data.voice }, data.voice || 'Voice')
+        : '';
+    const label = kind === 'tts'
+        ? ('TTS - ' + voiceLabel + ': ' + summarizeAudioBlockText(data.text || '', 72))
+        : (kind === 'plugin' ? data.title : ('Asset - ' + (data.title || data.value || '')));
+    const editButton = kind === 'tts'
+        ? `<button type="button" class="audio-block-row-button" onclick="editAudioTtsBlock(this)" title="Edit TTS"${data.voiceId ? '' : ' disabled'}><i class="fa-solid fa-pen"></i></button>`
+        : '';
+    return `
+        <div class="audio-block-grip"><i class="fa-solid fa-grip-lines"></i></div>
+        <div class="audio-block-content">
+            <span class="audio-block-label" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
+        </div>
+        <div class="audio-block-actions">
+            ${editButton}
+            <button type="button" class="audio-block-row-button audio-block-delete" onclick="removeAudioBlock(this)" title="Delete"><i class="fa-solid fa-trash"></i></button>
+        </div>
+        <input type="hidden" name="audio_files[]" value="${escapeHtml(data.value || '')}">
+    `;
+}
+function createAudioBlockElement(data) {
+    const item = document.createElement('div');
+    item.className = 'audio-block-item';
+    item.draggable = true;
+    item.setAttribute('data-kind', data.kind === 'tts' || data.kind === 'plugin' ? data.kind : 'file');
+    item.setAttribute('data-value', data.value || '');
+    item.setAttribute('ondragstart', 'audioBlockDragStart(event)');
+    if (data.kind === 'tts') {
+        item.setAttribute('data-text', data.text || '');
+        item.setAttribute('data-engine', data.engine || '');
+        item.setAttribute('data-voice', data.voice || '');
+        item.setAttribute('data-voice-label', data.voiceLabel || data.voice || '');
+        item.setAttribute('data-voice-id', data.voiceId || '');
+    }
+    item.innerHTML = audioBlockItemTemplate(data);
+    if (data.kind === 'plugin') addPluginAudioLanguagePicker(item);
+    return item;
+}
+function appendAudioBlockItem(item) {
+    const list = audioBlockList();
+    if (!list || !item) return;
+    const empty = list.querySelector('.audio-block-empty');
+    item.querySelector('input[type="hidden"]').name = list.dataset.field || 'audio_files[]';
+    if (empty) list.insertBefore(item, empty);
+    else list.appendChild(item);
+    updateAudioBlockEmptyState(list);
+}
+function addAudioFileBlockFromPicker(button) {
+    const name = String(button && button.getAttribute('data-name') || '').trim();
+    const supported = String(button && button.getAttribute('data-supported') || '') === '1';
+    if (!name || !supported) return;
+    appendAudioBlockItem(createAudioBlockElement({ kind: 'file', title: name, value: name }));
+    closeAudioFilePicker();
+}
+function removeAudioBlock(button) {
+    const item = button && button.closest('.audio-block-item');
+    if (!item) return;
+    const list = item.parentElement;
+    item.remove();
+    updateAudioBlockEmptyState(list);
+}
+function audioBlockDragStart(event) {
+    const item = event.target && event.target.closest('.audio-block-item');
+    if (!item) return;
+    draggedAudioBlock = item;
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', item.getAttribute('data-value') || '');
+    setTimeout(function() { item.classList.add('dragging'); }, 0);
+}
+document.addEventListener('dragend', function(event) {
+    if (event.target.classList && event.target.classList.contains('audio-block-item')) {
+        event.target.classList.remove('dragging');
+        draggedAudioBlock = null;
+    }
+});
+function allowAudioBlockDrop(event) {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+}
+function getAudioBlockAfterElement(container, y) {
+    const draggableElements = [...container.querySelectorAll('.audio-block-item:not(.dragging)')];
+    return draggableElements.reduce((closest, child) => {
+        const box = child.getBoundingClientRect();
+        const offset = y - box.top - (box.height / 2);
+        if (offset < 0 && offset > closest.offset) return { offset: offset, element: child };
+        return closest;
+    }, { offset: Number.NEGATIVE_INFINITY }).element;
+}
+function dropAudioBlock(event) {
+    event.preventDefault();
+    if (!draggedAudioBlock) return;
+    const list = event.currentTarget;
+    if (draggedAudioBlock.parentElement !== list) return;
+    const afterElement = getAudioBlockAfterElement(list, event.clientY);
+    if (!afterElement) list.insertBefore(draggedAudioBlock, list.querySelector(".audio-block-empty"));
+    else list.insertBefore(draggedAudioBlock, afterElement);
+}
+"""
+
+MESSAGE_FORM_SCRIPT = AUDIO_PICKER_SCRIPT + r"""
 for (const picker of document.querySelectorAll('.color-picker-container')) {
     const hex = picker.querySelector('input[type="text"]');
     const swatch = picker.querySelector('input[type="color"]');
@@ -674,16 +814,6 @@ function getDragAfterElement(container, y) {
         return closest;
     }, { offset: Number.NEGATIVE_INFINITY }).element;
 }
-let draggedAudioBlock = null;
-let activeAudioTtsItem = null;
-function escapeHtml(value) {
-    return String(value == null ? '' : value)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
 function audioTtsVoiceData() {
     const element = document.getElementById('audioTtsVoiceMap');
     if (!element) return {};
@@ -709,90 +839,6 @@ function audioTtsSelectLabel(voice, key) {
     const engine = String((voice && voice.engine) || '').trim().toLowerCase();
     const prefix = engine === 'google' ? 'Cloud: ' : 'Local: ';
     return prefix + audioTtsVoiceName(voice, key);
-}
-let activeAudioList = null;
-function audioBlockList() {
-    return activeAudioList || document.getElementById('audioBlockList');
-}
-function selectAudioBlockList(button) {
-    activeAudioList = button?.closest('.tl-panel')?.querySelector('.audio-block-list') || null;
-}
-function updateAudioBlockEmptyState(list) {
-    const empty = list?.querySelector('.audio-block-empty');
-    if (empty) empty.hidden = !empty.textContent.trim() || !!list.querySelector('.audio-block-item');
-}
-function openAudioFilePicker(button) {
-    selectAudioBlockList(button);
-    const modal = document.getElementById('audioFilePickerModal');
-    const backdrop = document.getElementById('audioFilePickerBackdrop');
-    if (modal) {
-        modal.classList.add('open');
-        resetAssetPickerSearch(modal);
-    }
-    if (backdrop) backdrop.classList.add('open');
-}
-function closeAudioFilePicker() {
-    const modal = document.getElementById('audioFilePickerModal');
-    const backdrop = document.getElementById('audioFilePickerBackdrop');
-    if (modal) modal.classList.remove('open');
-    if (backdrop) backdrop.classList.remove('open');
-}
-function audioBlockItemTemplate(data) {
-    const kind = data.kind;
-    const voiceLabel = kind === 'tts'
-        ? audioTtsVoiceName({ engine: data.engine, display_name: data.voiceLabel, voice: data.voice }, data.voice || 'Voice')
-        : '';
-    const label = kind === 'tts'
-        ? ('TTS - ' + voiceLabel + ': ' + summarizeAudioBlockText(data.text || '', 72))
-        : (kind === 'plugin' ? data.title : ('Asset - ' + (data.title || data.value || '')));
-    const editButton = kind === 'tts'
-        ? `<button type="button" class="audio-block-row-button" onclick="editAudioTtsBlock(this)" title="Edit TTS"${data.voiceId ? '' : ' disabled'}><i class="fa-solid fa-pen"></i></button>`
-        : '';
-    return `
-        <div class="audio-block-grip"><i class="fa-solid fa-grip-lines"></i></div>
-        <div class="audio-block-content">
-            <span class="audio-block-label" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
-        </div>
-        <div class="audio-block-actions">
-            ${editButton}
-            <button type="button" class="audio-block-row-button audio-block-delete" onclick="removeAudioBlock(this)" title="Delete"><i class="fa-solid fa-trash"></i></button>
-        </div>
-        <input type="hidden" name="audio_files[]" value="${escapeHtml(data.value || '')}">
-    `;
-}
-function createAudioBlockElement(data) {
-    const item = document.createElement('div');
-    item.className = 'audio-block-item';
-    item.draggable = true;
-    item.setAttribute('data-kind', data.kind === 'tts' || data.kind === 'plugin' ? data.kind : 'file');
-    item.setAttribute('data-value', data.value || '');
-    item.setAttribute('ondragstart', 'audioBlockDragStart(event)');
-    if (data.kind === 'tts') {
-        item.setAttribute('data-text', data.text || '');
-        item.setAttribute('data-engine', data.engine || '');
-        item.setAttribute('data-voice', data.voice || '');
-        item.setAttribute('data-voice-label', data.voiceLabel || data.voice || '');
-        item.setAttribute('data-voice-id', data.voiceId || '');
-    }
-    item.innerHTML = audioBlockItemTemplate(data);
-    if (data.kind === 'plugin') addPluginAudioLanguagePicker(item);
-    return item;
-}
-function appendAudioBlockItem(item) {
-    const list = audioBlockList();
-    if (!list || !item) return;
-    const empty = list.querySelector('.audio-block-empty');
-    item.querySelector('input[type="hidden"]').name = list.dataset.field || 'audio_files[]';
-    if (empty) list.insertBefore(item, empty);
-    else list.appendChild(item);
-    updateAudioBlockEmptyState(list);
-}
-function addAudioFileBlockFromPicker(button) {
-    const name = String(button && button.getAttribute('data-name') || '').trim();
-    const supported = String(button && button.getAttribute('data-supported') || '') === '1';
-    if (!name || !supported) return;
-    appendAudioBlockItem(createAudioBlockElement({ kind: 'file', title: name, value: name }));
-    closeAudioFilePicker();
 }
 function addPluginAudioLanguagePicker(item) {
     const template = document.getElementById('pluginAudioLanguageTemplate');
@@ -829,49 +875,6 @@ function updateAudioSilenceBlock(control) {
     const value = valid ? 'silence/' + milliseconds + '/' + unit.value : '';
     item.dataset.value = value;
     item.querySelector('input[type="hidden"]').value = value;
-}
-function removeAudioBlock(button) {
-    const item = button && button.closest('.audio-block-item');
-    if (!item) return;
-    const list = item.parentElement;
-    item.remove();
-    updateAudioBlockEmptyState(list);
-}
-function audioBlockDragStart(event) {
-    const item = event.target && event.target.closest('.audio-block-item');
-    if (!item) return;
-    draggedAudioBlock = item;
-    event.dataTransfer.effectAllowed = 'move';
-    event.dataTransfer.setData('text/plain', item.getAttribute('data-value') || '');
-    setTimeout(function() { item.classList.add('dragging'); }, 0);
-}
-document.addEventListener('dragend', function(event) {
-    if (event.target.classList && event.target.classList.contains('audio-block-item')) {
-        event.target.classList.remove('dragging');
-        draggedAudioBlock = null;
-    }
-});
-function allowAudioBlockDrop(event) {
-    event.preventDefault();
-    event.dataTransfer.dropEffect = 'move';
-}
-function getAudioBlockAfterElement(container, y) {
-    const draggableElements = [...container.querySelectorAll('.audio-block-item:not(.dragging)')];
-    return draggableElements.reduce((closest, child) => {
-        const box = child.getBoundingClientRect();
-        const offset = y - box.top - (box.height / 2);
-        if (offset < 0 && offset > closest.offset) return { offset: offset, element: child };
-        return closest;
-    }, { offset: Number.NEGATIVE_INFINITY }).element;
-}
-function dropAudioBlock(event) {
-    event.preventDefault();
-    if (!draggedAudioBlock) return;
-    const list = event.currentTarget;
-    if (draggedAudioBlock.parentElement !== list) return;
-    const afterElement = getAudioBlockAfterElement(list, event.clientY);
-    if (!afterElement) list.insertBefore(draggedAudioBlock, list.querySelector(".audio-block-empty"));
-    else list.insertBefore(draggedAudioBlock, afterElement);
 }
 function audioTtsModalElements() {
     return {
@@ -2291,19 +2294,21 @@ def _audio_block_item_html(value, tts_voices, plugin_clips=None):
                     </div>"""
 
 
-def audio_transfer_html(available_files, selected_files=None, *, offline_only=False, plugin_clips=None, addon="", public=False, shared=False):
+def audio_transfer_html(available_files, selected_files=None, *, offline_only=False, plugin_clips=None, addon="", public=False, shared=False, assets_field=None):
     selected_files = selected_files or []
-    tts_voices = available_tts_voices()
+    tts_voices = [] if assets_field else available_tts_voices()
     if offline_only:
         tts_voices = [voice for voice in tts_voices if voice.get("engine") != "google"]
     selected_items = "\n".join(_audio_block_item_html(value, tts_voices, plugin_clips) for value in selected_files)
     field = "public_audio_files[]" if public else "audio_files[]"
-    if public:
+    if assets_field:
+        field = h(assets_field)
+    if public or assets_field:
         selected_items = selected_items.replace('name="audio_files[]"', f'name="{field}"')
     picker_options = _audio_picker_options() if not shared else []
-    if offline_only:
+    if offline_only or assets_field:
         allowed = set(available_files)
-        picker_options = [item for item in picker_options if item["name"] in allowed]
+        picker_options = [item for item in picker_options if item["name"] in allowed and (not assets_field or item["supported"])]
     tts_help = "Install a local TTS voice to add speech" if offline_only and not tts_voices else "Add TTS"
     extra_controls = (
         f'<button type="button" class="audio-block-header-button" onclick="openAudioTtsModal(this)"'
@@ -2317,9 +2322,7 @@ def audio_transfer_html(available_files, selected_files=None, *, offline_only=Fa
         if file_items
         else '<div class="message-icon-picker-empty">No assets are stored on the server yet.</div>'
     )
-    dialogs = f"""
-                <template id="audioSilenceTemplate">{_silence_block_html("silence/1000/seconds", 1000, "seconds")}</template>
-                <script type="application/json" id="audioTtsVoiceMap">{_audio_tts_voice_map_json(tts_voices)}</script>
+    file_dialog = f"""
                 <div id="audioFilePickerBackdrop" class="message-icon-picker-backdrop" onclick="closeAudioFilePicker()"></div>
                 <div id="audioFilePickerModal" class="message-icon-picker-modal" role="dialog" aria-modal="true" aria-labelledby="audioFilePickerTitle">
                     <div class="message-icon-picker-header">
@@ -2331,6 +2334,10 @@ def audio_transfer_html(available_files, selected_files=None, *, offline_only=Fa
                         {picker_body}
                     </div>
                 </div>
+"""
+    dialogs = "" if assets_field else f"""
+                <template id="audioSilenceTemplate">{_silence_block_html("silence/1000/seconds", 1000, "seconds")}</template>
+                <script type="application/json" id="audioTtsVoiceMap">{_audio_tts_voice_map_json(tts_voices)}</script>
                 <div id="audioTtsBackdrop" class="audio-block-modal-backdrop" onclick="closeAudioTtsModal()"></div>
                 <div id="audioTtsModal" class="audio-block-modal" role="dialog" aria-modal="true" aria-labelledby="audioTtsModalTitle">
                     <div class="audio-block-modal-header">
@@ -2362,7 +2369,7 @@ def audio_transfer_html(available_files, selected_files=None, *, offline_only=Fa
                     <div class="tl-header audio-block-header">
                         <span class="audio-block-header-actions">
                             <button type="button" class="audio-block-header-button" onclick="openAudioFilePicker(this)" title="Add Audio File" aria-label="Add Audio File"><i class="fa-solid fa-file-audio"></i></button>
-                            {extra_controls}
+                            {extra_controls if not assets_field else ''}
                             {addon}
                         </span>
                     </div>
@@ -2371,7 +2378,7 @@ def audio_transfer_html(available_files, selected_files=None, *, offline_only=Fa
                         <div class="audio-block-empty"{' hidden' if selected_files or not public else ''}>{'Inherit from main' if public else ''}</div>
                     </div>
                 </div>
-{dialogs if not shared else ""}"""
+{file_dialog + dialogs if not shared else ""}"""
 
 
 VENDOR_FIELD_PREFIX = "vendor_specific__"

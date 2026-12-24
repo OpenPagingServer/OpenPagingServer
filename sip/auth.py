@@ -1,4 +1,6 @@
 import os
+import json
+import time
 import pymysql
 from dotenv import load_dotenv
 from pathlib import Path
@@ -46,14 +48,26 @@ def auth_ip(ipaddr):
         conn.close()
 
 def get_password_for_user(username):
+    passwords, address = passwords_for_user(username)
+    return (passwords[0] if passwords else None), address
+
+
+def passwords_for_user(username):
     conn = connect_db()
     try:
         with conn.cursor(pymysql.cursors.DictCursor) as cur:
-            cur.execute("SELECT password, ipaddr FROM `sip-trunks` WHERE auth='USERPASS' AND username=%s", (username,))
+            cur.execute("SELECT password, ipaddr, prov_grace, prov_token, prov_rotate_after FROM `sip-trunks` WHERE auth='USERPASS' AND username=%s", (username,))
             entries = cur.fetchall()
             if entries:
-                return entries[0].get('password'), entries[0].get('ipaddr')
-        return None, None
+                row = entries[0]
+                if row["password"]:
+                    grace = json.loads(row.get("prov_grace") or "{}")
+                    now = time.time()
+                    rotate_after = row.get("prov_rotate_after")
+                    if row.get("prov_token") and rotate_after is not None and now >= rotate_after + 86400:
+                        return [], row["ipaddr"]
+                    return [row["password"], *(value for value, expiry in grace.items() if expiry > now)], row["ipaddr"]
+        return [], None
     finally:
         conn.close()
 
@@ -109,7 +123,7 @@ def update_trunk_status_by_user(username, status):
     finally:
         conn.close()
 
-def update_trunk_connection_by_user(username, connected_server, connected_transport):
+def update_trunk_connection_by_user(username, connected_server, connected_transport, expires=None):
     wanted = str(username or "").strip()
     if not wanted:
         return 0
@@ -118,12 +132,15 @@ def update_trunk_connection_by_user(username, connected_server, connected_transp
         with conn.cursor() as cur:
             try:
                 cur.execute(
-                    f"UPDATE `{TRUNK_TABLE}` SET connected_server=%s, connected_transport=%s "
-                    f"WHERE auth='USERPASS' AND username=%s",
+                    f"UPDATE `{TRUNK_TABLE}` SET connected_server=%s, connected_transport=%s, "
+                    "prov_rotate_after=CASE WHEN prov_token IS NULL THEN prov_rotate_after "
+                    "WHEN %s IS NOT NULL THEN UNIX_TIMESTAMP()+86400+%s "
+                    "WHEN %s='' THEN LEAST(COALESCE(prov_rotate_after,UNIX_TIMESTAMP()+86400), UNIX_TIMESTAMP()+86400) "
+                    "ELSE prov_rotate_after END WHERE auth='USERPASS' AND username=%s",
                     (
                         str(connected_server or "").strip(),
                         str(connected_transport or "").strip(),
-                        wanted,
+                        expires, expires, connected_server, wanted,
                     ),
                 )
                 return cur.rowcount

@@ -31,6 +31,8 @@ def handle_request():
             "Allow users to set their own custom CSS (0/1)",
         )
         save_setting("disable_all_recipients", disable_all_recipients, "")
+        save_setting("enable_scheduled_broadcasts", "1" if request.form.get("enable_scheduled_broadcasts") else "0",
+                     "Enable scheduled broadcasts (0/1)")
         save_setting("allow_senders_stop_broadcasts", "1" if request.form.get("allow_senders_stop_broadcasts") else "0",
                      "Allow senders to stop their own broadcasts (0/1)")
         save_setting("allow_user_ui_font", "1" if request.form.get("allow_user_ui_font") else "0", "Allow users to change their UI font (0/1)")
@@ -43,6 +45,7 @@ def handle_request():
     ctx = legacy_user_context(user)
     checked = " checked" if data.get("allow_user_custom_css", "0") == "1" else ""
     font_checked = " checked" if data.get("allow_user_ui_font") == "1" else ""
+    scheduled_checked = " checked" if data.get("enable_scheduled_broadcasts", "1") == "1" else ""
     stop_own_checked = " checked" if data.get("allow_senders_stop_broadcasts") == "1" else ""
     all_recipients_checked = " checked" if data.get("disable_all_recipients", "0") == "1" else ""
     recording_tone_checked = " checked" if data.get("play_recording_tone", "1") == "1" else ""
@@ -74,6 +77,10 @@ def handle_request():
                 <label class="info-row">
                     <span class="info-label">Allow user to change their UI font</span>
                     <span class="switch"><input type="checkbox" name="allow_user_ui_font"{font_checked}><span class="slider"></span></span>
+                </label>
+                <label class="info-row">
+                    <span class="info-label">Enable scheduled broadcasts</span>
+                    <span class="switch"><input type="checkbox" name="enable_scheduled_broadcasts"{scheduled_checked}><span class="slider"></span></span>
                 </label>
                 <label class="info-row">
                     <span class="info-label">Allow senders to stop their own broadcasts</span>

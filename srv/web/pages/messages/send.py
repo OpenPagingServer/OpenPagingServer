@@ -183,7 +183,7 @@ def handle_request():
 
             <div class="info-row message-send-actions" style="margin-top: 20px; justify-content: flex-end; gap: 15px; border-bottom: none;">
                 <a href="{h(return_path)}" class="btn-cancel">Cancel</a>
-                <button type="submit" class="btn-send"><i class="fa-solid fa-eye" style="margin-right:8px;"></i> Review</button>
+                <button type="submit" class="btn-send"><i class="fa-solid fa-eye" aria-hidden="true"></i> Review</button>
             </div>
         </div>
     </form>"""

@@ -66,8 +66,8 @@ strong { font-weight:700; }
 .settings-tab:focus-visible, .settings-tab-arrow:focus-visible { outline:2px solid var(--ops-accent); outline-offset:-3px; }
 .tab-content { display: none; }
 .tab-content.active { display: block; }
-.login-settings button { background:var(--ops-accent); color:#FFF; border:none; padding:10px 16px; border-radius:6px; font-size:14px; cursor:pointer; }
-.login-settings button:hover { background:var(--ops-accent-hover); }
+.login-settings button:where(:not(.message-audio-fields *)) { background:var(--ops-accent); color:#FFF; border:none; padding:10px 16px; border-radius:6px; font-size:14px; cursor:pointer; }
+.login-settings button:where(:not(.message-audio-fields *)):hover { background:var(--ops-accent-hover); }
 .login-settings h4 { margin: 0 0 4px 0; font-weight: 500; font-size: 1.1em; }
 .login-settings p { margin: 0 0 12px 0; font-size: 0.9em; color: #666; }
 .port-error-text { color: #F44336; font-size: 0.8em; margin-top: 4px; display: none; }
@@ -103,8 +103,8 @@ h2,h3,h4{ color:var(--ops-accent); }
 .tab-link.active { background:var(--ops-accent); color:#FFF; }
 .settings-tabs { border-bottom-color:#444; }
 .settings-tab, .settings-tabs .settings-tab-arrow { color:#BBB; }
-.login-settings button { background:var(--ops-accent); color:#FFF; }
-.login-settings button:hover { background:var(--ops-accent-hover); }
+.login-settings button:where(:not(.message-audio-fields *)) { background:var(--ops-accent); color:#FFF; }
+.login-settings button:where(:not(.message-audio-fields *)):hover { background:var(--ops-accent-hover); }
 .login-settings p { color: #AAA; }
 .port-error-text { color: #ff5252; }
 .invalid-port { border-color: #ff5252 !important; }

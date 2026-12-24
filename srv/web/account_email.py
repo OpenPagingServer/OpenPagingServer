@@ -249,7 +249,7 @@ def account_page(config, title, content, *, login_layout=False):
     banner = login_banner_markup(config) if login_layout else ""
     logo_script = f"<script>{LOGIN_LOGO_SCRIPT}</script>" if login_layout else ""
     response = web.Response(f"""<!doctype html>
-<html lang="en" style="--ops-accent:{accent};--ops-accent-hover:{hover};--ops-on-accent:{text};--ops-login-background:{background}">
+<html lang="en" class="{'no-wallpaper' if background == 'none' else ''}" style="--ops-accent:{accent};--ops-accent-hover:{hover};--ops-on-accent:{text};--ops-login-background:{background}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">

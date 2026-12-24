@@ -15,6 +15,10 @@
     border-radius: var(--ops-button-radius) !important;
 }
 
+:where(#sidebar, .sidebar) :is(.login-btn, .logout-btn, .logout) {
+    --ops-button-radius: 0;
+}
+
 :where(
     button,
     input[type="button"], input[type="submit"], input[type="reset"],

@@ -60,7 +60,7 @@ REGISTRATION_EMAIL_SCRIPT = """
     const suffix = document.getElementById('email-suffix');
     const form = email.form;
     const questions = Array.from(form.querySelectorAll('[data-registration-question]'));
-    let lastDomain = null;
+    let lastAddress = null;
     let version = 0;
     let timer;
 
@@ -77,15 +77,13 @@ REGISTRATION_EMAIL_SCRIPT = """
         const explicitDomain = address.includes('@');
         if (suffix) suffix.hidden = explicitDomain;
         if (!questions.length) return;
-        const domain = explicitDomain ? address.slice(address.lastIndexOf('@') + 1).toLowerCase()
-                                      : (suffix?.textContent.slice(1) || '');
-        if (domain === lastDomain) return;
-        lastDomain = domain;
+        if (address === lastAddress) return;
+        lastAddress = address;
         if (initial) return;
         const requestVersion = ++version;
         clearTimeout(timer);
         syncQuestions([]);
-        if (!domain) return;
+        if (!explicitDomain && !suffix) return;
         timer = setTimeout(async () => {
             try {
                 const response = await fetch(form.action, {
@@ -93,7 +91,7 @@ REGISTRATION_EMAIL_SCRIPT = """
                     body: new URLSearchParams({
                         csrf: form.elements.csrf.value,
                         registration_action: 'question_preview',
-                        domain
+                        email: address
                     })
                 });
                 if (!response.ok) return;
@@ -139,16 +137,23 @@ def _domain_expression(pattern):
     return pattern
 
 
-def _rule_expression(pattern, *, domain_only=False):
+def _question_domain_pattern(pattern):
+    for prefix in (".*@", "*@", "@"):
+        if pattern.startswith(prefix):
+            return pattern[len(prefix):]
+    return pattern if "@" not in pattern else None
+
+
+def _rule_expression(pattern, *, question_rule=False):
     if pattern == "*":
         return ".*"
-    if domain_only:
-        for prefix in (".*@", "*@", "@"):
-            if pattern.startswith(prefix):
-                pattern = pattern[len(prefix):]
-                break
-        return _domain_expression(pattern)
     local, separator, domain = pattern.rpartition("@")
+    if question_rule:
+        domain_pattern = _question_domain_pattern(pattern)
+        if domain_pattern is not None:
+            return _domain_expression(domain_pattern)
+        if regex.fullmatch(r"[A-Za-z0-9._%+-]+", local) and domain_name(domain):
+            return regex.escape(pattern)
     if separator:
         if local in ("", "*"):
             local = ".+"
@@ -158,7 +163,7 @@ def _rule_expression(pattern, *, domain_only=False):
     return pattern
 
 
-def normalize_rules(value, *, domain_only=False):
+def normalize_rules(value, *, question_rule=False):
     if isinstance(value, str):
         value = value.splitlines()
     if not isinstance(value, list) or not all(isinstance(line, str) for line in value):
@@ -169,7 +174,7 @@ def normalize_rules(value, *, domain_only=False):
         raise ValueError(f"Enter up to {MAX_EMAIL_RULES} patterns of {MAX_EMAIL_RULE_LENGTH} characters each.")
     for pattern in patterns:
         try:
-            expression = _rule_expression(pattern, domain_only=domain_only)
+            expression = _rule_expression(pattern, question_rule=question_rule)
             if not expression:
                 raise regex.error("Empty pattern")
             regex.compile(expression, regex.IGNORECASE)
@@ -185,10 +190,10 @@ def _matches_expression(expression, value):
         return False
 
 
-def _matches_rules(patterns, value, *, domain_only=False):
+def _matches_rules(patterns, value):
     if not patterns:
         return True
-    return any(_matches_expression(_rule_expression(pattern, domain_only=domain_only), value)
+    return any(_matches_expression(_rule_expression(pattern), value)
                for pattern in patterns if isinstance(pattern, str))
 
 
@@ -233,13 +238,21 @@ def registration_domain(value, address):
     return value.get("default_domain", "")
 
 
-def question_applies(question, domain):
+def question_applies(question, domain, email):
     patterns = question.get("restricted_domains", [])
-    return not patterns or bool(domain and _matches_rules(patterns, domain, domain_only=True))
+    for pattern in patterns:
+        if not isinstance(pattern, str):
+            continue
+        target = email if _question_domain_pattern(pattern) is None else domain
+        if target and _matches_expression(_rule_expression(pattern, question_rule=True), target):
+            return True
+    return not patterns
 
 
-def question_indices(value, domain):
-    return [index for index, question in enumerate(value["questions"]) if question_applies(question, domain)]
+def question_indices(value, address):
+    domain = registration_domain(value, address)
+    email = registration_address(value, address)
+    return [index for index, question in enumerate(value["questions"]) if question_applies(question, domain, email)]
 
 
 def account_role(value):
@@ -302,7 +315,7 @@ def ensure_schema():
 
 def matching_answers(value, form, email=""):
     matches = []
-    for index in question_indices(value, registration_domain(value, email)):
+    for index in question_indices(value, email):
         question = value["questions"][index]
         key = f"answer_{index}"
         kind = question.get("type", "choice")
@@ -324,7 +337,7 @@ def matching_answers(value, form, email=""):
 
 
 def access_profile(value, matches, email=""):
-    applicable = set(question_indices(value, registration_domain(value, email)))
+    applicable = set(question_indices(value, email))
     answers = [value["questions"][question]["answers"][answer] for question, answer in matches if question in applicable]
     profiles = [value, *answers]
     user_profiles = [entry for entry in profiles if account_role(entry) == "user"]
@@ -679,7 +692,7 @@ def _registration(config, csrf):
         suffix=f"@{default_domain}" if default_domain else "", suffix_hidden="@" in address,
     )
     fields += _password_fields()
-    active_questions = set(question_indices(value, registration_domain(value, address)))
+    active_questions = set(question_indices(value, address))
     for index, question in enumerate(value["questions"]):
         visible = index in active_questions
         field = _question_field(index, question, form, visible=visible)
@@ -812,8 +825,8 @@ def handle_request(*, verify):
             if limited is not None:
                 return limited
             value = policy(config)
-            domain = domain_name(web.request.form.get("domain", ""))
-            return web.jsonify(questions=question_indices(value, domain), policy_digest=_digest(encode_policy(value)))
+            address = web.request.form.get("email", "").strip()
+            return web.jsonify(questions=question_indices(value, address), policy_digest=_digest(encode_policy(value)))
         limited = web.check_rate_limit("registration-verify" if verify else "registration", web.client_ip(), 10, 900)
         if limited is not None:
             return limited

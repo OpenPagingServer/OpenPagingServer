@@ -27,7 +27,10 @@ def render_bells_ui(scope_schedule_id, post_path, hidden_fields, demo=False, act
             events.setdefault(int(event["list_id"]), []).append(event)
     
     files = audio_files()
-    preferred_audio = "OPS-Bell1.wav" if "OPS-Bell1.wav" in files else ""
+    schedule = query_one("SELECT default_sound FROM bell_schedules WHERE id=%s", (scope_schedule_id,))
+    preferred_audio = (schedule or {}).get("default_sound") or "OPS-Bell1.wav"
+    if preferred_audio not in files:
+        preferred_audio = "OPS-Bell1.wav" if "OPS-Bell1.wav" in files else ""
     audio_options = "".join(
         f'<option value="{h(file)}"{" selected" if file == preferred_audio else ""}>{h(file)}</option>'
         for file in files

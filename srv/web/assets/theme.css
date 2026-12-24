@@ -8,6 +8,10 @@
     --ops-sidebar-border: #EBC9C0;
 }
 
+p a:any-link:not([class], [role], [style]) {
+    color: var(--ops-accent);
+}
+
 #sidebar,
 .sidebar {
     background: var(--ops-sidebar-background);

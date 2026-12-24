@@ -16,7 +16,10 @@ from broadcasts import (
 from clientd import GUEST_MEMBER_TOKEN, is_desktop_member_token
 from group_features import monitor_targets_for_rows, regular_group_targets
 from srv import developer_short_message
+from srv.web import scheduled_broadcasts
+from srv.web.schedule_picker import PICKER_STYLE, PICKER_SCRIPT, schedule_dialog, scheduled_time
 from srv.web.app import (
+    settings,
     ASSET_DIR, Response, abort, all_recipients_disabled, asset_path, can_send_messages, db,
     demo_mode_enabled, endpoint_ipc, endpoint_output_capable, ensure_message_vendor_schema,
     filter_message_rows_for_user, h, legacy_page, legacy_user_context, locale_datetime_text, query_all, query_one,
@@ -33,7 +36,10 @@ REVIEW_PATH = "/messages/send"
 REVIEW_TTL = 900
 REVIEW_STYLE = """
 .review-actions{display:flex;gap:12px;justify-content:flex-end;align-items:center;flex-wrap:wrap;margin-top:16px}
-.review-actions i{margin-right:8px}
+.review-actions .fa-solid{flex:0 0 1em;text-align:center}
+.review-actions .btn-cancel{min-inline-size:6em}
+.review-actions .btn-edit{min-inline-size:10em}
+.review-actions .btn-send{min-inline-size:10.5em}
 .review-details h2{margin:0 0 8px;font-size:1.2rem;font-weight:500}
 """
 
@@ -81,7 +87,7 @@ def start_review(user, values, group_ids, *, draft=None, send_all=False, return_
     return redirect(message_url(REVIEW_PATH, return_path, review=token), code=303)
 
 
-def load_review(user, token, *, consume=False):
+def load_review(user, token, *, consume=False, schedule_at=None):
     with closing(review_connection()) as store, store:
         params = (token, str(user["id"]), int(time.time()))
         if consume:
@@ -91,6 +97,8 @@ def load_review(user, token, *, consume=False):
             params,
         ).fetchone()
         if row and consume:
+            if schedule_at:
+                scheduled_broadcasts.enqueue(user, json.loads(row[0]), schedule_at)
             store.execute("DELETE FROM message_reviews WHERE token = ?", (token,))
     return json.loads(row[0]) if row else None
 
@@ -282,7 +290,7 @@ def review_audio_button(token, record):
     return f'<div class="msg-audio">{message_audio_button(attributes)}</div>'
 
 
-def render_review(user, token, review, groups):
+def render_review(user, token, review, groups, error=""):
     record = review["record"]
     return_path = message_return_path(review.get("returnto", message_return_path()))
     edit_link = ""
@@ -311,9 +319,11 @@ def render_review(user, token, review, groups):
         "may be visible to recipients.</h2>"
     )
     submit = (
-        '<button type="submit" class="btn-send"><i class="fa-solid fa-paper-plane" aria-hidden="true"></i>'
+        '<button type="submit" class="btn-send message-send-entry"><i class="fa-solid fa-paper-plane" aria-hidden="true"></i>'
         'Send Message</button>' if available else ""
     )
+    schedule = available and settings().get("enable_scheduled_broadcasts", "1") == "1"
+    opener = '<button type="button" class="schedule-button" id="openSchedule" aria-haspopup="dialog"><i class="fa-regular fa-clock"></i>Schedule</button>' if schedule else ""
     content = f"""<h1>Review message</h1>
     {card}
     <p id="review-audio-status" role="status" hidden>Audio preview is unavailable.</p>
@@ -326,13 +336,15 @@ def render_review(user, token, review, groups):
         <input type="hidden" name="review" value="{h(token)}">
         <a href="{h(return_path)}" class="btn-cancel"><i class="fa-solid fa-arrow-left" aria-hidden="true"></i>Back</a>
         {edit_link}
+        {opener}
         {submit}
-    </form>"""
+    </form>
+    {schedule_dialog(token, error) if schedule else ""}"""
     return legacy_page(
-        "Review message", legacy_user_context(user), "messages", DASHBOARD_STYLE + REVIEW_STYLE,
+        "Review message", legacy_user_context(user), "messages", DASHBOARD_STYLE + REVIEW_STYLE + PICKER_STYLE,
         content, extra_after=(
             MARKDOWN_STYLESHEET + '<link rel="stylesheet" href="/assets/message-send-actions.css">'
-            '<script defer src="/assets/message-review.js?v=3"></script>'
+            '<script defer src="/assets/message-review.js?v=5"></script>' + PICKER_SCRIPT
         ),
     )
 
@@ -353,10 +365,23 @@ def handle_request():
     if request.method == "POST":
         if not all(group in groups for group in review["groups"]):
             abort(409)
-        review = load_review(user, token, consume=True)
+        when = None
+        action = request.form.get("action", "send")
+        if action == "schedule":
+            if settings().get("enable_scheduled_broadcasts", "1") != "1":
+                abort(403)
+            try:
+                when = scheduled_time(request.form)
+            except (ValueError, OverflowError, OSError):
+                return render_review(user, token, review, groups, "Choose a valid future date and time."), 400
+        elif action != "send":
+            abort(400)
+        review = load_review(user, token, consume=True, schedule_at=when)
         if not review:
             abort(409)
         return_path = message_return_path(review.get("returnto", message_return_path()))
+        if when:
+            return redirect(message_url("/messages/send-status", return_path, scheduled=review["record"]["id"]), code=303)
         try:
             broadcast_id = send_reviewed_message(review, user)
         except Exception:

@@ -1,34 +1,63 @@
-.message-send-actions .btn-send,
-.message-send-actions .btn-cancel,
-.message-send-actions .btn-edit {
-    min-height:40px;
-    padding:10px 16px;
-    border-radius:6px !important;
-    font-size:14px;
-    line-height:20px;
-    box-sizing:border-box;
-    cursor:pointer;
-    text-decoration:none;
-    display:inline-flex;
-    align-items:center;
-    justify-content:center;
-    gap:8px;
-    transition:none;
-    animation:none;
-    transform:none;
-    background-image:none !important;
+.message-send-actions {
+    flex-wrap: wrap;
 }
-.message-send-actions .btn-send { background:#2E7D32; color:#FFF; border:none; box-shadow:0 1px 2px rgba(0,0,0,0.1); }
-.message-send-actions .btn-send:hover { background:#1B5E20; box-shadow:0 2px 4px rgba(0,0,0,0.2); }
-.message-send-actions .btn-cancel { background:#757575; color:#FFF; border:none; box-shadow:0 1px 2px rgba(0,0,0,0.1); }
-.message-send-actions .btn-cancel:hover { background:#616161; box-shadow:0 2px 4px rgba(0,0,0,0.2); }
-.message-send-actions .btn-edit { background:#1976D2; color:#FFF; border:none; box-shadow:0 1px 2px rgba(0,0,0,0.1); }
-.message-send-actions .btn-edit:hover { background:#1565C0; box-shadow:0 2px 4px rgba(0,0,0,0.2); }
-@media(prefers-color-scheme:dark){
-    .message-send-actions .btn-send { background:#81C784; color:#000; }
-    .message-send-actions .btn-send:hover { background:#66BB6A; }
-    .message-send-actions .btn-cancel { background:#B0BEC5; color:#000; }
-    .message-send-actions .btn-cancel:hover { background:#90A4AE; }
-    .message-send-actions .btn-edit { background:#64B5F6; color:#000; }
-    .message-send-actions .btn-edit:hover { background:#42A5F5; }
+
+.message-send-actions > :is(.btn-send, .btn-cancel, .btn-edit, .btn-return, .btn-debug),
+a.message-send-entry {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 40px;
+    padding: 10px 16px;
+    box-sizing: border-box;
+    border: 0;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 20px;
+    text-decoration: none;
+    cursor: pointer;
+    background-color: var(--ops-accent);
+    color: var(--ops-on-accent);
+}
+
+a.message-send-entry,
+.message-send-actions > .message-send-entry {
+    background-color: #2E7D32;
+    color: #FFF;
+}
+
+@media (prefers-color-scheme: dark) {
+    a.message-send-entry,
+    .message-send-actions > .message-send-entry {
+        background-color: #81C784;
+        color: #000;
+    }
+}
+
+.message-send-actions > :is(.btn-edit, .btn-debug) {
+    background-color: color-mix(in srgb, var(--ops-accent) 16%, transparent);
+    color: var(--ops-accent);
+}
+
+.message-send-actions > .btn-cancel {
+    background-color: transparent;
+    color: var(--ops-accent);
+}
+
+a.message-send-entry.btn-send {
+    min-height: 32px;
+    padding: 6px 12px;
+    font-size: 13px;
+}
+
+.message-send-actions > :is(button, a):hover,
+a.message-send-entry:hover {
+    text-decoration: none;
+}
+
+.message-send-actions > button:disabled {
+    opacity: .38;
+    cursor: default;
 }

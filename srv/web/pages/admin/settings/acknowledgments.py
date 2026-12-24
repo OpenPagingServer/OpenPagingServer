@@ -1,7 +1,7 @@
 import html
 import re
 
-from srv.web.app import ACKNOWLEDGMENTS_PATH, Response, abort, legacy_user_context, require_admin
+from srv.web.app import ACCENT_COLORS, ACKNOWLEDGMENTS_PATH, Response, accent_color_key, abort, legacy_user_context, require_admin
 
 
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -132,12 +132,11 @@ h4,h5,h6{font-weight:500}
 p,li{line-height:1.6}
 p{margin:0 0 14px}
 ul,ol{margin:0 0 16px;padding-left:28px}
-a{color:#a94731;overflow-wrap:anywhere}
+main a:any-link{color:var(--ops-accent);overflow-wrap:anywhere}
 code{padding:2px 4px;border-radius:3px;background:#eee;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
 html[data-theme="dark"] body{background:#121212;color:#e0e0e0}
 html[data-theme="dark"] .logo-light{display:none}
 html[data-theme="dark"] .logo-dark{display:block}
-html[data-theme="dark"] a{color:#e7907b}
 html[data-theme="dark"] code{background:#303030}
 html[data-theme="dark"] .card{background:#1e1e1e;border-color:#3a3a3a;box-shadow:0 2px 8px rgba(0,0,0,.3)}
 html[data-theme="dark"] .card h3{background:#292929;border-bottom-color:#3a3a3a}
@@ -145,7 +144,6 @@ html[data-theme="dark"] .card h3{background:#292929;border-bottom-color:#3a3a3a}
 html[data-theme="system"] body{background:#121212;color:#e0e0e0}
 html[data-theme="system"] .logo-light{display:none}
 html[data-theme="system"] .logo-dark{display:block}
-html[data-theme="system"] a{color:#e7907b}
 html[data-theme="system"] code{background:#303030}
 html[data-theme="system"] .card{background:#1e1e1e;border-color:#3a3a3a;box-shadow:0 2px 8px rgba(0,0,0,.3)}
 html[data-theme="system"] .card h3{background:#292929;border-bottom-color:#3a3a3a}
@@ -165,6 +163,7 @@ def handle_request():
     theme = str(preferences.get("theme") or "system").strip().lower()
     if theme not in {"system", "light", "dark"}:
         theme = "system"
+    accent = ACCENT_COLORS[accent_color_key(preferences.get("accent_color"))][0]
     markdown_html = render_acknowledgments(ACKNOWLEDGMENTS_PATH.read_text(encoding="utf-8"))
     document = f"""<!DOCTYPE html>
 <html lang="en" data-theme="{theme}">
@@ -176,7 +175,7 @@ def handle_request():
 <style>{PAGE_STYLE}</style>
 </head>
 <body>
-<main>
+<main style="--ops-accent:{accent}">
 <img src="/assets/OPENPAGINGSERVER-768x576-LIGHTMODE.png" class="logo logo-light" alt="Open Paging Server">
 <img src="/assets/OPENPAGINGSERVER-768x576-DARKMODE.png" class="logo logo-dark" alt="Open Paging Server">
 {markdown_html}

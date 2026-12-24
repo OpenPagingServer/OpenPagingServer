@@ -52,7 +52,6 @@ def unavailable_permissions(settings):
         key for key, available in (
             ("bells", bells_enabled(settings)),
             ("wake-up-calls", web.wakeup_feature_available(settings)),
-            ("call-recordings", web.call_recording_available(settings)),
         ) if not available
     }
 

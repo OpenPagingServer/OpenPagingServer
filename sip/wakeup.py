@@ -7,6 +7,7 @@ import re
 import time
 
 from sip.audio_utils import generate_wav
+from sip import routes
 from srv import print_developer_log
 from srv.optional_features import WAKEUP_CALLS, read_feature_enabled
 
@@ -68,9 +69,19 @@ def next_call_time(digits, now=None, *, period=None):
     return to_utc(candidate)
 
 
+def valid_route(connect, route):
+    token = str(route or "")
+    if not re.fullmatch(r"(?:partition:)?[0-9]+", token):
+        return False
+    table = "sip_partitions" if token.startswith("partition:") else "`sip-trunks`"
+    with connect() as db, db.cursor() as cur:
+        cur.execute(f"SELECT id FROM {table} WHERE id=%s", (token.split(":")[-1],))
+        return bool(cur.fetchone())
+
+
 def schedule(connect, trunk_id, destination, when):
-    if not valid_destination(destination) or not str(trunk_id).isdigit():
-        raise ValueError("Choose a SIP trunk and enter a valid destination.")
+    if not valid_destination(destination) or not valid_route(connect, trunk_id):
+        raise ValueError("Choose a partition or direct trunk and enter a valid destination.")
     if when <= datetime.now(timezone.utc).replace(tzinfo=None):
         raise ValueError("Choose a time in the future.")
     conn = connect()
@@ -172,7 +183,9 @@ def _deliver(server, job):
         if not enabled(server.connect_db):
             status = "pending"
             return
-        call = server.place_outbound_call(trunk, destination, answer_timeout=30, cancel_event=server.stop_event)
+        overrides = {}
+        target, number = routes.callback(server, trunk, destination, overrides)
+        call = server.place_outbound_call(target, number, answer_timeout=30, cancel_event=server.stop_event, **overrides)
         if not call.answered:
             return
         next_send = time.monotonic()

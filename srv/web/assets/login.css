@@ -49,6 +49,12 @@ body { background-image: var(--ops-login-background, none); background-size: cov
 }
 
 
+html.no-wallpaper, .no-wallpaper body { background-color: #fff; }
+.no-wallpaper .login-box { background: transparent; border-radius: 0; box-shadow: none; }
+@media (prefers-color-scheme: dark) {
+  html.no-wallpaper, .no-wallpaper body { background-color: #1e1e1e; }
+}
+
 .login-box a.text-action { display:inline-flex; align-items:center; text-decoration:none; }
 .login-account-actions { display:flex; justify-content:center; flex-wrap:wrap; gap:8px; margin-top:12px; }
 .login-box .login-account-link {

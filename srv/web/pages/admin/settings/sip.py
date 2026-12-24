@@ -1,4 +1,8 @@
 import hmac
+import json
+import endpoints
+from sip import moh
+from srv.web.pages.messages.form_common import AUDIO_PICKER_SCRIPT, MESSAGE_FORM_STYLE, audio_transfer_html, material_radio_group_html
 import ipaddress
 import os
 import urllib.request
@@ -305,12 +309,49 @@ def verify_sensitive_change_response(user):
     return jsonify(status="success")
 
 
+def music_on_hold_html(data):
+    config = moh.parse(data.get(moh.SETTING))
+    mode = config.get("mode", "none")
+    sources = {key: label for key, label in moh.MODES.items() if key != "none"}
+    source = mode if mode in sources else config.get("source", "files")
+    available = moh.assets()
+    playlist = moh.resolve(config.get("files", []), available)
+    inputs = endpoints.sound_card_input_sources()
+    linein = config.get("linein", "")
+    lines = "".join(f'<option value="{h(item["id"])}"{" selected" if linein == item["id"] else ""}>{h(item["name"])}</option>'
+                    for item in inputs)
+    if linein and not any(item["id"] == linein for item in inputs):
+        lines += f'<option value="{h(linein)}" selected>Unavailable input</option>'
+    return f"""
+    <style>
+    @scope (#mohSettings, #natOptions .md-radio-group) {{ {MESSAGE_FORM_STYLE} }}
+    :is(#mohSettings, #natOptions) .md-radio-group {{display:flex;flex-direction:column;gap:6px}}
+    :is(#mohSettings, #natOptions) .md-radio-option {{margin:0}}
+    #mohSettings:not([hidden]) {{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;padding-top:10px}}
+    </style>
+    <div class="info-row" style="border-bottom:none; padding-bottom:0;">
+      <label class="info-label" for="mohToggle">Music on hold</label>
+      <span><label class="switch"><input type="checkbox" id="mohToggle" aria-controls="mohSettings"{" checked" if mode != "none" else ""}><span class="slider"></span></label></span>
+    </div>
+    <input type="hidden" name="moh_mode" value="{h(mode)}">
+    <div id="mohSettings"{" hidden" if mode == "none" else ""}>
+      {material_radio_group_html("moh_source", sources.items(), source)}
+      <div data-moh="files" class="message-audio-fields" hidden>
+        {audio_transfer_html(available, playlist, assets_field="moh_file")}
+      </div>
+      <div data-moh="linein" hidden><select name="moh_linein" aria-label="Line-in input"><option value="">Select an input</option>{lines}</select></div>
+      <div data-moh="network" hidden><input type="text" name="moh_network" aria-label="Network stream URL" value="{h(config.get('network',''))}" placeholder="https:// or rtp://host:port"></div>
+    </div>
+    <div class="sip-security-divider"></div>"""
+
+
 def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token=""):
     udp_checked = " checked" if data.get("enable_insecure_sip", "0") == "1" else ""
     udp_disabled = "" if udp_checked else " disabled"
     tls_checked = " checked" if str(data.get("enable_secure_sip", "0") or "0") not in {"", "0"} else ""
     tls_disabled = "" if tls_checked else " disabled"
     nat_enabled = clean_sip_nat_support_mode(data.get("sip_nat_support", "1")) != "no"
+    cross_checked = " checked" if str(data.get("sip_direct_media_cross_subnets", "0")) == "1" else ""
     nat_checked = " checked" if nat_enabled else ""
     sip_codec_order = stored_sip_codec_order(data.get("sip_codecs_order", ""))
     if not sip_codec_order:
@@ -358,9 +399,10 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
         f"""
                     <div class="sip-codec-item" draggable="true" data-codec="{h(codec)}">
                         <span class="sip-codec-drag" aria-hidden="true">&#9776;</span>
-                        <label class="sip-codec-label">
+                        <label class="md-checkbox-container">
                             <input type="checkbox" class="sip-codec-checkbox" data-codec="{h(codec)}"{" checked" if codec in sip_codec_enabled else ""}>
-                            <span>{h(codec)}</span>
+                            <span class="md-checkmark" aria-hidden="true"></span>
+                            <span class="md-checkbox-text">{h(codec)}</span>
                         </label>
                     </div>
         """
@@ -391,7 +433,7 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
     }}
     .sip-security-divider {{
         border-top:1px solid #808080;
-        margin:8px 0 12px 0;
+        margin:14px 0 4px;
     }}
     .sip-sensitive-modal-backdrop {{
         display:none;
@@ -508,8 +550,15 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
         font-size:0.9em;
         margin-top:10px;
     }}
-    .sip-codec-section {{
-        padding:16px 0 0 0;
+    #sipSettingsForm .info-row {{
+        column-gap:16px;
+    }}
+    #sipSettingsForm .sip-field {{
+        flex-direction:column;
+        align-items:flex-start;
+        gap:8px;
+        border-bottom:none;
+        padding-bottom:0;
     }}
     .sip-codec-list {{
         display:flex;
@@ -536,12 +585,17 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
         line-height:1;
         color:#777;
     }}
-    .sip-codec-label {{
-        display:flex;
-        align-items:center;
-        gap:10px;
-        cursor:pointer;
-        width:100%;
+    .sip-codec-item .md-checkbox-container {{
+        flex:1;
+        margin:0;
+    }}
+    #natOptions input:focus-visible + .md-radio-indicator {{
+        outline:2px solid var(--ops-accent);
+        outline-offset:2px;
+    }}
+    .sip-codec-checkbox:focus-visible + .md-checkmark {{
+        outline:2px solid var(--ops-accent);
+        outline-offset:2px;
     }}
     @media (max-width:768px) {{
         .sip-sensitive-login-box {{
@@ -563,8 +617,8 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
         .switch.static.checked .slider:before {{
             background-color:var(--ops-accent);
         }}
-        .sip-security-divider {{
-            border-top-color:#808080;
+        #sipSettingsForm .info-row, #sipSettingsForm .sip-security-divider {{
+            border-color:#333;
         }}
         .sip-sensitive-login-box {{
             background:#1E1E1E;
@@ -611,18 +665,19 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
                     <span class="info-label">Enable SIP over UDP/TCP</span>
                     <span><label class="switch"><input type="checkbox" name="enable_insecure_sip" id="udpToggle"{udp_checked}><span class="slider"></span></label></span>
                 </div>
-                <div class="info-row" style="flex-direction: column; align-items: flex-start; gap: 8px; margin-bottom:16px;">
+                <div class="info-row sip-field">
                     <span class="info-label">Port</span>
                     <input type="number" name="insecure_sip_port" id="udpPort" min="1" max="65535" value="{h(data.get("insecure_sip_port", "5060"))}"{docker_port_disabled if docker_mode else udp_disabled}{docker_port_style}>
                     {docker_port_notice}
                     <span id="udpPortError" class="port-error-text">Please enter a valid port (1-65535).</span>
                 </div>
+                <div class="sip-security-divider"></div>
                 <div class="info-row" style="border-bottom:none; padding-bottom:0;">
                     <span class="info-label">Enable SIP over TLS</span>
                     <span><label class="switch"><input type="checkbox" name="enable_secure_sip" id="tlsToggle"{tls_checked}><span class="slider"></span></label></span>
                 </div>
                 <div id="sipTlsSettings">
-                    <div class="info-row" style="flex-direction: column; align-items: flex-start; gap: 8px; border-bottom:none;">
+                    <div class="info-row sip-field">
                         <span class="info-label">TLS Port</span>
                         <input type="number" name="secure_sip_port" id="tlsPort" min="1" max="65535" value="{h(data.get("secure_sip_port", "5061") or "5061")}"{docker_port_disabled if docker_mode else tls_disabled}{docker_port_style}>
                         {docker_port_notice}
@@ -638,8 +693,14 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
                         <input type="number" name="sip_rtp_port_end" id="rtpPortEnd" min="1024" max="65535" value="{h(data.get("sip_rtp_port_end", SIP_RTP_DEFAULT_PORT_END))}" style="width:120px;">
                     </div>
                 </div>
-                <div style="margin:-8px 0 16px 0;">
-                    <span id="rtpPortError" class="port-error-text">Please enter a valid RTP port range within 1024-65535.</span>
+                <span id="rtpPortError" class="port-error-text">Please enter a valid RTP port range within 1024-65535.</span>
+                <div class="info-row">
+                    <span>
+                        <span class="info-label">Direct media</span>
+                        <label for="crossSubnets">Allow direct media for endpoints on separate subnets/VLANS in a local network</label>
+                        <span class="info-description">Ensure firewall rules allow passing through RTP before enabling</span>
+                    </span>
+                    <span><label class="switch"><input type="checkbox" name="sip_direct_media_cross_subnets" id="crossSubnets"{cross_checked}><span class="slider"></span></label></span>
                 </div>
                 <div class="info-row" style="border-bottom:none; padding-bottom:0;">
                     <span>
@@ -649,21 +710,15 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
                     <span><label class="switch"><input type="checkbox" name="sip_nat_support" id="natToggle"{nat_checked}><span class="slider"></span></label></span>
                 </div>
                 <div id="natOptions">
-                    <div class="info-row" style="flex-direction: column; align-items: flex-start; gap: 10px; margin-bottom:16px;">
+                    <div class="info-row sip-field">
                         <span class="info-label">External IPv4</span>
-                        <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
-                            <input type="radio" name="sip_external_ipv4_mode" id="externalIpv4ModeAuto" value="auto"{" checked" if external_mode == "auto" else ""}>
-                            <span>Detect automatically</span>
-                        </label>
-                        <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
-                            <input type="radio" name="sip_external_ipv4_mode" id="externalIpv4ModeManual" value="manual"{" checked" if external_mode == "manual" else ""}>
-                            <span>Manual</span>
-                        </label>
+                        {material_radio_group_html("sip_external_ipv4_mode", (("auto", "Detect automatically"), ("manual", "Manual")), external_mode)}
                         <input type="text" name="sip_external_ipv4" id="externalIpv4Field" value="{h(displayed_external_ipv4)}" data-auto-value="{h(detected_external_ipv4)}" data-manual-value="{h(manual_external_ipv4)}" placeholder="203.0.113.10"{" readonly" if external_mode == "auto" else ""} style="{h(external_field_style)}">
                         <span id="externalIpv4Error" class="port-error-text">Please enter a valid publicly routable IPv4 address.</span>
                     </div>
                 </div>
                 <div class="sip-security-divider"></div>
+                {music_on_hold_html(data)}
                 <div class="sip-codec-section">
                     <div class="info-row" style="border-bottom:none; padding-bottom:0; align-items:flex-start;">
                         <span>
@@ -743,6 +798,20 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
 SCRIPT_TEMPLATE = r"""
 document.addEventListener('DOMContentLoaded', function() {
     const form = document.getElementById('sipSettingsForm');
+    const hold = form.querySelector('#mohSettings');
+    const holdToggle = form.querySelector('#mohToggle');
+    function updateHold() {
+        hold.hidden = !holdToggle.checked;
+        const mode = holdToggle.checked ? form.elements.moh_source.value : 'none';
+        form.elements.moh_mode.value = mode;
+        hold.querySelectorAll('[data-moh]').forEach(panel => panel.hidden = panel.dataset.moh !== mode);
+    }
+    holdToggle.addEventListener('change', updateHold);
+    hold.addEventListener('change', updateHold);
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') closeAudioFilePicker();
+    });
+    updateHold();
     const saveBtn = document.getElementById('saveSipBtn');
     const status = document.getElementById('sip-save-status');
     const udpToggle = document.getElementById('udpToggle');
@@ -754,8 +823,8 @@ document.addEventListener('DOMContentLoaded', function() {
     const tlsPortError = document.getElementById('tlsPortError');
     const natToggle = document.getElementById('natToggle');
     const natOptions = document.getElementById('natOptions');
-    const externalIpv4ModeAuto = document.getElementById('externalIpv4ModeAuto');
-    const externalIpv4ModeManual = document.getElementById('externalIpv4ModeManual');
+    const externalIpv4ModeAuto = form.querySelector('input[name="sip_external_ipv4_mode"][value="auto"]');
+    const externalIpv4ModeManual = form.querySelector('input[name="sip_external_ipv4_mode"][value="manual"]');
     const externalIpv4Field = document.getElementById('externalIpv4Field');
     const externalIpv4Error = document.getElementById('externalIpv4Error');
     const rtpPortStart = document.getElementById('rtpPortStart');
@@ -1256,7 +1325,7 @@ def sip_settings_script(data, unlock_page_token=""):
     script = SCRIPT_TEMPLATE
     for token, value in replacements.items():
         script = script.replace(token, value)
-    return script
+    return AUDIO_PICKER_SCRIPT + script
 
 
 def render_sip_settings_page(user, data, detected_external_ipv4):
@@ -1311,6 +1380,7 @@ def handle_request():
         udp_port = request.form.get("insecure_sip_port", "5060").strip()
         tls_enabled = "1" if request.form.get("enable_secure_sip") else "0"
         tls_port = request.form.get("secure_sip_port", "5061").strip()
+        cross_subnets = "1" if request.form.get("sip_direct_media_cross_subnets") else "0"
         nat_support = "1" if request.form.get("sip_nat_support") else "0"
         external_mode = str(request.form.get("sip_external_ipv4_mode", "auto") or "auto").strip().lower()
         stored_manual_external_ipv4 = str(data.get("sip_external_ipv4", "") or "").strip()
@@ -1332,6 +1402,12 @@ def handle_request():
         disabling_sensitive = disabling_scanners or disabling_intrusion
         sensitive_verify_required = False
         errors = []
+        hold_config = data.get(moh.SETTING, "")
+        if "moh_mode" in request.form:
+            try:
+                hold_config = moh.from_form(request.form, hold_config)
+            except ValueError as exc:
+                errors.append(str(exc))
 
         if external_mode not in {"auto", "manual"}:
             external_mode = "auto"
@@ -1386,6 +1462,8 @@ def handle_request():
                     "insecure_sip_port": udp_port,
                     "enable_secure_sip": tls_enabled,
                     "secure_sip_port": tls_port,
+                    "sip_direct_media_cross_subnets": cross_subnets,
+                    moh.SETTING: hold_config,
                     "sip_nat_support": nat_support,
                     "sip_external_ipv4_mode": external_mode,
                     "sip_external_ipv4": manual_external_ipv4,
@@ -1423,6 +1501,9 @@ def handle_request():
         save_setting("insecure_sip_port", udp_port, "SIP UDP/TCP Port")
         save_setting("enable_secure_sip", tls_enabled, "Enable SIP over TLS (0/1)")
         save_setting("secure_sip_port", tls_port, "Port for TLS SIP")
+        if "moh_mode" in request.form:
+            save_setting(moh.SETTING, hold_config, "SIP music on hold")
+        save_setting("sip_direct_media_cross_subnets", cross_subnets, "Allow local cross-subnet direct RTP")
         save_setting("sip_nat_support", nat_support, "Enable NAT support for SIP (0/1)")
         save_setting("sip_external_ipv4_mode", external_mode, "SIP external IPv4 mode (auto/manual)")
         save_setting("sip_external_ipv4", manual_external_ipv4, "Manual SIP external IPv4 address")

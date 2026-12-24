@@ -267,7 +267,6 @@ document.addEventListener('DOMContentLoaded', () => {
             syncText.textContent = data.synchronized ? 'Synchronized' : 'Unsynchronized';
             tick();
         } catch {
-            // The clock keeps ticking from the last server reading.
         } finally {
             pending = false;
         }
@@ -331,7 +330,6 @@ document.addEventListener('DOMContentLoaded', () => {
             if (warnings.textContent !== problems) warnings.textContent = problems;
             warnings.hidden = !problems;
         } catch {
-            // Retain the most recent result and retry at the next interval.
         } finally {
             pending = false;
         }

@@ -265,7 +265,7 @@ def insert_broadcast(cursor, template, groups, sender):
     return insert_broadcast_record(cursor, values)
 
 
-def _create_broadcast(arg, sender=""):
+def _create_broadcast(arg, sender="", on_broadcast=None):
     try:
         raw = str(arg or "").strip()
         if not raw:
@@ -291,14 +291,16 @@ def _create_broadcast(arg, sender=""):
                 expire_message_rule_broadcasts(cur, expires_rule, group_id, exclude_broadcast_ids=[broadcast_id])
                 expire_triggered_broadcasts(cur, message_id, group_id, exclude_broadcast_ids=[broadcast_id])
             conn.commit()
+            if on_broadcast:
+                on_broadcast(broadcast_id)
         finally:
             conn.close()
     except Exception:
         pass
 
 
-def handle(arg, sender=""):
-    threading.Thread(target=_create_broadcast, args=(arg, sender), daemon=True).start()
+def handle(arg, sender="", on_broadcast=None):
+    threading.Thread(target=_create_broadcast, args=(arg, sender, on_broadcast), daemon=True).start()
 
     return {
         "session_class": None,

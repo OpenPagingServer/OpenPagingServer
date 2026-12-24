@@ -25,8 +25,8 @@ def handle_request():
             try:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "INSERT INTO bell_schedules (name, enabled, timezone) VALUES (%s,0,%s)",
-                        (name, source.get("timezone") or "server"),
+                        "INSERT INTO bell_schedules (name, enabled, timezone, default_sound) VALUES (%s,0,%s,%s)",
+                        (name, source.get("timezone") or "server", source["default_sound"]),
                     )
                     new_schedule_id = cur.lastrowid
                     cur.execute(

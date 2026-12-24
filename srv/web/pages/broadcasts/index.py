@@ -12,6 +12,8 @@ from urllib.parse import quote
 
 from group_features import fetch_group_rows, record_is_bell, record_is_immediate, record_is_livepage, selected_group_ids
 from srv.web.app import *
+from srv.web import scheduled_broadcasts
+from srv.web.schedule_picker import PICKER_STYLE, PICKER_SCRIPT, schedule_dialog, scheduled_time
 from srv.web.pages.dashboard import (
     DASHBOARD_STYLE, MARKDOWN_STYLESHEET, broadcast_cards,
     broadcast_cards_response, broadcast_cards_script,
@@ -341,13 +343,15 @@ def render_broadcast_list(user, *, sent=False, include_expired=False):
     try:
         with conn.cursor() as cur:
             group_rows = fetch_group_rows(cur)
+            scheduled = scheduled_broadcasts.visible(user, cur, sent, broadcast_matches_scope)
             visible = sent_broadcast_records(user, include_expired=include_expired) if sent else visible_records_for_user(user, cur)
     finally:
         conn.close()
     group_rows = filter_group_rows_for_user(user, group_rows)
     sender_head = "" if sent else "<div>Sender</div>"
     table_class = "broadcast-table sent" if sent else "broadcast-table"
-    allow_stop = not sent or settings().get("allow_senders_stop_broadcasts") == "1"
+    policies = settings()
+    allow_stop = not sent or policies.get("allow_senders_stop_broadcasts") == "1"
     empty_label = "No sent broadcasts." if sent else "No active broadcasts."
     manual_expirable_count = sum(1 for record in visible if can_expire_record(record))
     has_non_manual_visible = any(not can_expire_record(record) for record in visible)
@@ -355,7 +359,7 @@ def render_broadcast_list(user, *, sent=False, include_expired=False):
         f'data-expire-all-count="{manual_expirable_count}" '
         f'data-expire-all-has-non-manual="{"1" if has_non_manual_visible else "0"}"'
     )
-    if not visible:
+    if not visible and not scheduled:
         return f"""<div class="{table_class}" {table_meta}>
 <div class="broadcast-head">
     <div>Broadcast</div>
@@ -375,10 +379,34 @@ def render_broadcast_list(user, *, sent=False, include_expired=False):
     <div>Type</div>
     <div>Recipients</div>
     {sender_head}
-    <div>Started</div>
+    <div>{"Started / Scheduled for" if scheduled else "Started"}</div>
     <div>Actions</div>
 </div>"""
     ]
+    for record in scheduled:
+        sender_cell = "" if sent else f'<div class="broadcast-cell" data-label="Sender">{h(sender_label(record))}</div>'
+        label = "Failed to send" if record["schedule_failed"] else "Scheduled"
+        action = "Dismiss" if record["schedule_failed"] else "Cancel"
+        when = locale_datetime_text(record["scheduled_at"], seconds=False)
+        reschedule = ""
+        if not record["schedule_failed"] and policies.get("enable_scheduled_broadcasts", "1") == "1":
+            original = record["scheduled_at"].isoformat(timespec="minutes")
+            reschedule = (f'<button type="button" class="btn-secondary" aria-haspopup="dialog" '
+                          f'data-reschedule="{h(record["id"])}" data-when="{original}">Reschedule</button>')
+        rows.append(f"""<div class="broadcast-row">
+    <div class="broadcast-primary">
+        <div class="broadcast-title">{h(title_label(record))}</div>
+        <div class="broadcast-subtitle"><i class="fa-regular fa-clock" aria-hidden="true"></i> {label}</div>
+    </div>
+    <div class="broadcast-cell muted" data-label="Type">{h(kind_label(record))}</div>
+    <div class="broadcast-cell" data-label="Recipients">{h(groups_label(record, group_rows))}</div>
+    {sender_cell}
+    <div class="broadcast-cell muted" data-label="Scheduled for">{h(when)}</div>
+    <div class="broadcast-actions" data-label="Actions">
+        {reschedule}
+        <button type="button" class="btn-secondary" onclick="performBroadcastAction('cancel_schedule', '{h(record["id"])}')">{action}</button>
+    </div>
+</div>""")
     for record in visible:
         title = title_label(record)
         can_expire = record["sender_can_expire"] if sent else can_expire_record(record)
@@ -502,6 +530,24 @@ def handle_request():
         broadcast_id = str(request.form.get("broadcast_id") or "").strip()
         if not action:
             return jsonify(ok=False, error="Missing action."), 400
+        if action in {"cancel_schedule", "reschedule"}:
+            expected = session.get("sent_broadcasts_csrf") or ""
+            if not expected or not secrets.compare_digest(expected, request.headers.get("X-OPS-CSRF", "")):
+                abort(403)
+            when = None
+            if action == "reschedule":
+                if settings().get("enable_scheduled_broadcasts", "1") != "1":
+                    abort(403)
+                try:
+                    when = scheduled_time(request.form)
+                except (ValueError, OverflowError, OSError):
+                    return jsonify(ok=False, error="Choose a valid future date and time."), 400
+            if not scheduled_broadcasts.change_schedule(user, broadcast_id, sent, broadcast_matches_scope,
+                                                        when, request.form.get("original")):
+                if when:
+                    return jsonify(ok=False, error="The schedule changed or is no longer available. Reopen it to try again."), 409
+                return jsonify(ok=False, error="This broadcast is no longer scheduled."), 409
+            return jsonify(ok=True)
         if sent:
             record = fetch_active_broadcast(broadcast_id)
             if not record or str(record.get("sender_user_id") or "") != str(user["id"]):
@@ -595,7 +641,7 @@ def handle_request():
     if not (can_send if sent else can_manage):
         abort(403)
     title = "Sent Broadcasts" if sent else "Manage Active Broadcasts"
-    csrf = session.setdefault("sent_broadcasts_csrf", secrets.token_urlsafe(32)) if sent else ""
+    csrf = session.setdefault("sent_broadcasts_csrf", secrets.token_urlsafe(32))
     menu = """<div class="header-actions broadcast-management-actions">
     <div class="dropdown">
         <button type="button" class="dropbtn" onclick="event.stopPropagation(); toggleBroadcastMenu(this);" aria-label="Broadcast actions"><i class="fa-solid fa-ellipsis-vertical"></i></button>
@@ -609,7 +655,7 @@ def handle_request():
     <label><input type="checkbox" name="show_expired" value="1"{" checked" if show_expired else ""} onchange="this.form.submit()"> Show expired broadcasts</label>
 </form>""" if sent else ""
     content = broadcasts_header(tab, can_manage, can_send) + f"""<section aria-label="{title}">
-{menu}{expired_filter}<div id="broadcastListRoot">{render_broadcast_list(user, sent=sent, include_expired=show_expired)}</div></section>"""
+{menu}{expired_filter}<div id="broadcastListRoot">{render_broadcast_list(user, sent=sent, include_expired=show_expired)}</div></section>{schedule_dialog()}"""
     management_path = "/broadcasts/?tab=" + tab + ("&show_expired=1" if show_expired else "")
     script = f"const broadcastManagementPath = {json.dumps(management_path)}; const broadcastManagementCsrf = {json.dumps(csrf)};" + r"""
 function toggleBroadcastMenu(button) {
@@ -641,13 +687,13 @@ function expireAllPromptMessage() {
   }
   return lines.join('\n');
 }
-async function performBroadcastAction(action, broadcastId) {
+async function performBroadcastAction(action, broadcastId, fields = {}) {
   try {
     document.querySelectorAll('.dropdown-content.open').forEach(function(menu) { menu.classList.remove('open'); });
     if (action === 'expire_all' && !window.confirm(expireAllPromptMessage())) {
       return;
     }
-    const params = new URLSearchParams({ action: action });
+    const params = new URLSearchParams({ action, ...fields });
     if (broadcastId) params.set('broadcast_id', broadcastId);
     const response = await fetch(broadcastManagementPath, {
       method: 'POST',
@@ -660,6 +706,7 @@ async function performBroadcastAction(action, broadcastId) {
       return;
     }
     await refreshBroadcasts();
+    return true;
   } catch (_error) {
     alert('Action failed.');
   }
@@ -667,5 +714,5 @@ async function performBroadcastAction(action, broadcastId) {
 setInterval(refreshBroadcasts, 2000);
 """
     return legacy_page(
-        title, ctx, "broadcasts", BROADCASTS_STYLE, content, script,
+        title, ctx, "broadcasts", BROADCASTS_STYLE + PICKER_STYLE, content, script, PICKER_SCRIPT,
     )

@@ -208,6 +208,7 @@ def schedule_settings_card(schedule, active_tab="settings", return_to=""):
     tabs = [
         ("calendar", "Calendar", f"/bells/calendar?{urlencode({'schedule_id': sid})}", "fa-calendar-days"),
         ("bells", "Bells", f"/bells/lists?{urlencode({'schedule_id': sid})}", "fa-bell"),
+        ("preferences", "Preferences", f"/bells/preferences?{urlencode({'schedule_id': sid})}", "fa-sliders"),
         ("groups", "Groups", f"/bells/groups?{urlencode({'schedule_id': sid})}", "fa-user-group"),
     ]
     tab_links = "".join(f'<a class="{"active" if active_tab == key else ""}" href="{h(url)}"><i class="fa-solid {icon}"></i> {h(label)}</a>' for key, label, url, icon in tabs)
@@ -231,7 +232,7 @@ def schedule_settings_card(schedule, active_tab="settings", return_to=""):
 
 
 def schedule_or_404(schedule_id):
-    row = query_one("SELECT id, name, enabled, timezone FROM bell_schedules WHERE id=%s LIMIT 1", (schedule_id,))
+    row = query_one("SELECT id, name, enabled, timezone, default_sound FROM bell_schedules WHERE id=%s LIMIT 1", (schedule_id,))
     if not row:
         abort(404)
     user = current_user()

@@ -295,6 +295,19 @@ def _prune_expired_records(conn):
     return list(ends)
 
 
+def broadcast_line_states():
+    with _connect() as conn:
+        _prune_expired_records(conn)
+        return {
+            row["id"]: (row["template_id"], row["groups_value"], row["delivery"] == "live" or row["delivery"].startswith("sending:playing:"))
+            for row in conn.execute(
+                "SELECT id, template_id, groups_value, delivery FROM active_broadcasts "
+                "WHERE delivery NOT IN ('failed', 'expired', 'cancelled') "
+                "AND NOT EXISTS (SELECT 1 FROM broadcast_end_times e WHERE e.id = active_broadcasts.id)"
+            )
+        }
+
+
 def broadcast_widget_visibility(retention_seconds, broadcast_id=None):
     with _connect() as conn:
         _prune_expired_records(conn)

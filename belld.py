@@ -138,6 +138,8 @@ def ensure_schema():
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
                 """
             )
+            if "default_sound" not in table_columns(cur, "bell_schedules"):
+                cur.execute("ALTER TABLE bell_schedules ADD COLUMN default_sound VARCHAR(255) NOT NULL DEFAULT 'OPS-Bell1.wav'")
             try:
                 cur.execute("ALTER TABLE bell_schedules ADD COLUMN timezone VARCHAR(64) NOT NULL DEFAULT 'server'")
             except Exception:

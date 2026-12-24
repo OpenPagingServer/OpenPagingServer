@@ -4,6 +4,36 @@ from srv.web.asset_picker_search import ASSET_PICKER_SEARCH_HTML
 from srv.web.pages.admin.settings.common import settings_page
 
 
+DEFAULT_LIGHT = "/assets/OPENPAGINGSERVER-768x576-LIGHTMODE.png"
+DEFAULT_DARK = "/assets/OPENPAGINGSERVER-768x576-DARKMODE.png"
+
+
+def _logo_asset(url):
+    if not url or url in (DEFAULT_LIGHT, DEFAULT_DARK):
+        return ""
+    name = unquote(urlsplit(url).path.rsplit("/", 1)[-1])
+    path = login_background_asset_path(name)
+    return path.name if path else ""
+
+
+def _logo_field(key, label, name):
+    preview = media_preview_html(f'<img src="{h(brand_logo_url(name))}" alt="">') if name else '<i class="fa-solid fa-image"></i>'
+    return f"""
+    <div class="message-icon-selection">
+        <input type="hidden" id="{key}Value" name="{key}" value="{h(name)}">
+        <div class="message-icon-summary">
+            <div class="message-icon-preview" id="{key}Preview">{preview}</div>
+            <div class="message-icon-text"><div class="message-icon-name">{label}</div>
+                <div class="message-icon-meta" id="{key}Name">{h(name or "No image selected")}</div>
+            </div>
+        </div>
+        <div class="message-icon-actions">
+            <button type="button" onclick="openLoginBackgroundPicker('{key}')">Select Image</button>
+            <button type="button" class="message-icon-clear" id="{key}Clear" onclick="clearImage('{key}')"{' disabled' if not name else ''}>Clear</button>
+        </div>
+    </div>"""
+
+
 def _login_background_value(value):
     if not str(value or "").strip():
         return ""
@@ -68,6 +98,14 @@ def handle_request():
         if demo_mode_enabled():
             return jsonify(status="error", message="Demo Mode is enabled.") if request.headers.get("X-Requested-With") == "XMLHttpRequest" else demo_mode_page("Branding", legacy_user_context(user), "settings", "settings")
         try:
+            light, dark = DEFAULT_LIGHT, DEFAULT_DARK
+            if request.form.get("logo_mode") == "custom":
+                primary = _login_background_value(request.form.get("logoLight"))
+                secondary = _login_background_value(request.form.get("logoDark"))
+                if not primary:
+                    raise ValueError("Select a logo image.")
+                light = brand_logo_url(primary)
+                dark = brand_logo_url(secondary or primary)
             login_background = _login_background_value(request.form.get("login_background_image", ""))
         except ValueError as exc:
             if request.headers.get("X-Requested-With") == "XMLHttpRequest":
@@ -76,13 +114,15 @@ def handle_request():
         save_setting("product_name", request.form.get("product_name", "Open Paging Server"), "Name of this server.")
         save_setting("organization_name", request.form.get("organization_name", "").strip()[:255], "")
         save_setting("use_logo_in_sidebar", "1" if request.form.get("use_logo_in_sidebar") else "0", "Use a logo in the sidebar, if disabled the product name will show")
-        save_setting("sidebar_logo_light", request.form.get("sidebar_logo_light", "/assets/OPENPAGINGSERVER-768x576-LIGHTMODE.png").strip(), "Light mode logo for the sidebar")
-        save_setting("sidebar_logo_dark", request.form.get("sidebar_logo_dark", "/assets/OPENPAGINGSERVER-768x576-DARKMODE.png").strip(), "Dark mode logo for the sidebar")
+        save_setting("sidebar_logo_light", light, "Light mode logo for the sidebar")
+        save_setting("sidebar_logo_dark", dark, "Dark mode logo for the sidebar")
         save_setting("login_background_image", login_background, "Background image shown on the login page")
         if request.headers.get("X-Requested-With") == "XMLHttpRequest":
             return jsonify(status="success")
         return redirect("/admin/settings/branding")
     ctx = legacy_user_context(user)
+    primary = _logo_asset(data.get("sidebar_logo_light"))
+    secondary = _logo_asset(data.get("sidebar_logo_dark"))
     checked = " checked" if truthy(data.get("use_logo_in_sidebar", "1")) else ""
     try:
         selected_background = _login_background_value(data.get("login_background_image", ""))
@@ -96,6 +136,10 @@ def handle_request():
     background_options = _login_background_options(selected_background)
     body = f"""
     <style>
+    #customLogos:not([hidden]){{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(235px,100%),1fr));gap:16px;margin-top:16px}}
+    #customLogos .message-icon-preview img{{object-fit:contain}}
+    #logoMode{{padding:10px;border:1px solid color-mix(in srgb,currentColor 30%,transparent);border-radius:10px;background:inherit;color:inherit;max-width:100%}}
+    #logoMode:focus-visible{{outline:2px solid var(--ops-accent)}}
     .message-icon-selection{{display:flex;flex-direction:column;align-items:flex-start;gap:12px}}
     .message-icon-summary{{display:flex;align-items:center;gap:14px;min-width:0;width:100%}}
     .message-icon-preview{{width:72px;height:72px;border-radius:14px;border:1px solid #e0e0e0;background:#f8fafd;display:flex;align-items:center;justify-content:center;overflow:hidden;color:#5f6368;font-size:1.4em;flex:0 0 auto}}
@@ -154,21 +198,18 @@ def handle_request():
                 </div>
                 <div style="margin-bottom:16px;">
                     <h4>Sidebar Logo</h4>
-                    <p>When enabled, the sidebar uses the configured logo paths instead of the product name.</p>
                     <label class="md-checkbox-container" style="margin-bottom:12px;">
                         <input type="checkbox" name="use_logo_in_sidebar" value="1"{checked}>
                         <span class="md-checkmark"></span>
                         <span class="md-checkbox-text">Use logo in sidebar</span>
                     </label>
-                    <div style="display:grid; gap:12px;">
-                        <div>
-                            <h4 style="font-size:1em;">Light Mode Sidebar Logo</h4>
-                            <input type="text" name="sidebar_logo_light" value="{h(data.get("sidebar_logo_light") or "/assets/OPENPAGINGSERVER-768x576-LIGHTMODE.png")}">
-                        </div>
-                        <div>
-                            <h4 style="font-size:1em;">Dark Mode Sidebar Logo</h4>
-                            <input type="text" name="sidebar_logo_dark" value="{h(data.get("sidebar_logo_dark") or "/assets/OPENPAGINGSERVER-768x576-DARKMODE.png")}">
-                        </div>
+                    <select id="logoMode" aria-label="Logo" name="logo_mode" onchange="document.getElementById('customLogos').hidden=this.value!=='custom'">
+                        <option value="default">Default logo</option>
+                        <option value="custom"{' selected' if primary else ''}>Custom logo</option>
+                    </select>
+                    <div id="customLogos"{'' if primary else ' hidden'}>
+                        {_logo_field("logoLight", "Logo", primary)}
+                        {_logo_field("logoDark", "Dark mode logo (optional)", secondary if secondary != primary else "")}
                     </div>
                 </div>
                 <div style="margin-bottom:16px;">
@@ -185,7 +226,7 @@ def handle_request():
                         </div>
                         <div class="message-icon-actions">
                             <button type="button" onclick="openLoginBackgroundPicker()">Select Image</button>
-                            <button type="button" class="message-icon-clear" id="loginBackgroundClear" onclick="clearLoginBackground()"{' disabled' if not selected_background else ''}>Clear</button>
+                            <button type="button" class="message-icon-clear" id="loginBackgroundClear" onclick="clearImage('loginBackground')"{' disabled' if not selected_background else ''}>Clear</button>
                         </div>
                     </div>
                     <div class="message-icon-picker-backdrop" id="loginBackgroundBackdrop" onclick="closeLoginBackgroundPicker()"></div>
@@ -207,7 +248,12 @@ def handle_request():
         </div>
     </div>"""
     script = r"""
-function openLoginBackgroundPicker(){
+let pickerField='loginBackground';
+function openLoginBackgroundPicker(field='loginBackground'){
+    pickerField=field;
+    const selected=document.getElementById(field+'Value').value;
+    document.getElementById('loginBackgroundTitle').textContent=field==='loginBackground'?'Select Login Background Image':'Select Logo';
+    document.querySelectorAll('.message-icon-asset-card').forEach(card=>card.classList.toggle('selected',card.dataset.name===selected));
     const modal = document.getElementById('loginBackgroundModal');
     modal.classList.add('open');
     document.getElementById('loginBackgroundBackdrop').classList.add('open');
@@ -218,21 +264,22 @@ function chooseLoginBackground(button){
     if(button.getAttribute('data-supported')!=='1')return;
     const name=button.getAttribute('data-name')||'';
     const url=button.getAttribute('data-url')||'';
-    document.getElementById('loginBackgroundValue').value=name;
-    document.getElementById('loginBackgroundName').textContent=name;
-    document.getElementById('loginBackgroundMeta').textContent=name.split('.').pop().toUpperCase()+' image';
-    document.getElementById('loginBackgroundPreview').innerHTML='<img src="'+url+'" alt="">';
-    document.getElementById('loginBackgroundClear').disabled=false;
-    document.querySelectorAll('.message-icon-asset-card').forEach(function(card){card.classList.toggle('selected',card===button);});
+    document.getElementById(pickerField+'Value').value=name;
+    document.getElementById(pickerField+'Name').textContent=name;
+    if(pickerField==='loginBackground')document.getElementById('loginBackgroundMeta').textContent=name.split('.').pop().toUpperCase()+' image';
+    const img=new Image();
+    img.src=url;
+    img.alt='';
+    document.getElementById(pickerField+'Preview').replaceChildren(img);
+    document.getElementById(pickerField+'Clear').disabled=false;
     closeLoginBackgroundPicker();
 }
-function clearLoginBackground(){
-    document.getElementById('loginBackgroundValue').value='';
-    document.getElementById('loginBackgroundName').textContent='No background selected';
-    document.getElementById('loginBackgroundMeta').textContent='';
-    document.getElementById('loginBackgroundPreview').innerHTML='<i class="fa-solid fa-image"></i>';
-    document.getElementById('loginBackgroundClear').disabled=true;
-    document.querySelectorAll('.message-icon-asset-card.selected').forEach(function(card){card.classList.remove('selected');});
+function clearImage(field){
+    document.getElementById(field+'Value').value='';
+    document.getElementById(field+'Name').textContent='No image selected';
+    if(field==='loginBackground')document.getElementById('loginBackgroundMeta').textContent='';
+    document.getElementById(field+'Preview').innerHTML='<i class="fa-solid fa-image"></i>';
+    document.getElementById(field+'Clear').disabled=true;
 }
 document.addEventListener('keydown',function(event){if(event.key==='Escape')closeLoginBackgroundPicker();});
 document.addEventListener('DOMContentLoaded',function(){postSettings('brandingSettingsForm','saveBrandingBtn','branding-save-status','Branding saved.',true);});

@@ -157,12 +157,12 @@ def handle_request():
 <section class="ops-response-editor" data-response-editor>
     <input type="hidden" name="response_form" value="{h(request.form.get('response_form') or '{}')}">
 </section>
-            <div class="form-actions">
-                <button type="submit" class="btn-primary">Create Message</button>
-                <a href="/messages/" style="color:#777; text-decoration:none;">Cancel</a>
+            <div class="form-actions message-send-actions">
+                <button type="submit" class="btn-send">Create Message</button>
+                <a href="/messages/" class="btn-cancel">Cancel</a>
             </div>
         </form>
     </div>
 {message_variable_guide_html(recipient_groups=recipient_groups(user))}"""
 
-    return legacy_page("New Message", ctx, "messages", MESSAGE_FORM_STYLE, content, MESSAGE_FORM_SCRIPT, MARKDOWN_ASSETS)
+    return legacy_page("New Message", ctx, "messages", MESSAGE_FORM_STYLE, content, MESSAGE_FORM_SCRIPT, MARKDOWN_ASSETS + '<link rel="stylesheet" href="/assets/message-send-actions.css">')

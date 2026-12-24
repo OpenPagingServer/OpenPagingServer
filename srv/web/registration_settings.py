@@ -119,7 +119,7 @@ def _questions(questions, valid_ids, plugin_keys):
             entry["type"] = kind
         if question.get("required") is True:
             entry["required"] = True
-        restricted_domains = registration.normalize_rules(question.get("restricted_domains", ""), domain_only=True)
+        restricted_domains = registration.normalize_rules(question.get("restricted_domains", ""), question_rule=True)
         if restricted_domains:
             entry["restricted_domains"] = restricted_domains
         cleaned.append(entry)
@@ -227,8 +227,6 @@ def panel(config, unavailable_permissions, plugin_packages):
                 </div>
                 <div class="settings-section-divider registration-questions-section">
                     <h4>Registration questions</h4>
-                    <p>Matching answers add permissions and recipient groups to the defaults. Restricted access lists are combined. New answers start with the Receiver role; a matching User role takes precedence.</p>
-                    <p>Text answers ignore capitalization and surrounding spaces.</p>
                     <div id="registrationQuestions" class="ldap-role-mapping-list"></div>
                     <button type="button" id="addRegistrationQuestion" aria-controls="registrationQuestions"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add question</button>
                 </div>
@@ -244,10 +242,9 @@ def panel(config, unavailable_permissions, plugin_packages):
                             <option value="text">Short text</option>
                         </select>
                     </label>
-                    <label class="info-label registration-field registration-question-domains">Restricted domains
-                        <textarea class="registration-question-restricted-domains" rows="2" placeholder="example.net"
+                    <label class="info-label registration-field registration-question-domains">Restricted email addresses
+                        <textarea class="registration-question-restricted-domains" rows="2" placeholder="name@example.net"
                             maxlength="{registration.MAX_EMAIL_RULES * (registration.MAX_EMAIL_RULE_LENGTH + 1)}" spellcheck="false"></textarea>
-                        <span class="info-description">Only show this question for matching email domains. Enter one domain, wildcard, or regex pattern per line. Leave blank for all domains.</span>
                     </label>
                 </div>
                 <label class="md-checkbox-container registration-question-required-row">

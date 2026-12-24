@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 import hmac
 import secrets
 
-from endpoints import sip_trunk_output_choices
+from endpoints import ensure_siptrunks_schema, wakeup_routes
 from sip import wakeup
 from srv.web.app import (
     abort, can_schedule_wakeup_calls, db, demo_mode_enabled, h, legacy_page,
@@ -56,7 +56,8 @@ def handle_request():
         abort(403)
     demo = demo_mode_enabled()
     wakeup.ensure_schema(db)
-    trunks = {str(row["id"]): row.get("name") or row["id"] for row in sip_trunk_output_choices()}
+    ensure_siptrunks_schema()
+    trunks = wakeup_routes()
     csrf = session.setdefault("wakeup_csrf", secrets.token_urlsafe(32))
     error = ""
     when_value = destination = trunk = ""
@@ -77,7 +78,7 @@ def handle_request():
         trunk = request.form.get("trunk", "")
         try:
             if trunk not in trunks:
-                raise ValueError("Choose a SIP trunk.")
+                raise ValueError("Choose a partition or direct trunk.")
             try:
                 local = datetime.strptime(when_value, "%Y-%m-%dT%H:%M")
             except ValueError:
@@ -129,7 +130,7 @@ def handle_request():
       <form class="wakeup-form" method="post">
         <input type="hidden" name="csrf" value="{h(csrf)}">
         <label>Date/Time (server time)<input type="datetime-local" name="when" value="{h(when_value)}" required></label>
-        <label>SIP trunk<select name="trunk" required><option value="">Choose a trunk</option>{options}</select></label>
+        <label>Callback route<select name="trunk" required><option value="">Choose a partition or direct trunk</option>{options}</select></label>
         <label>Destination<input type="tel" name="destination" maxlength="33" value="{h(destination)}" required></label>
         <div class="wakeup-dialog-actions">
           <button type="button" class="btn secondary" onclick="closeWakeupDialog()">Cancel</button>
@@ -137,7 +138,7 @@ def handle_request():
         </div>
       </form>""" if trunks and not demo else ""
     if not trunks:
-        form = "<p>Configure a SIP trunk to schedule wake-up calls.</p>"
+        form = "<p>Configure a partition or trunk to schedule wake-up calls.</p>"
     schedule_button = (
         '<button type="button" class="btn wakeup-schedule-button" '
         'onclick="openDemoModePopup(\'wake-up-calls\')">'

@@ -1078,11 +1078,14 @@ def main():
     integrity = IntegrityGuard(BASE_DIR)
     settings = read_web_settings()
     specs = build_servers(settings)
+    from srv.web.scheduled_broadcasts import start_worker
+    scheduler = start_worker()
     if not specs:
         print_developer_log("webd disabled because both web and API listeners are off", flush=True)
         ntp_thread = start_ntp_worker(db)
         if ntp_thread is not None:
             ntp_thread.join()
+        scheduler.join()
         return 0
 
     from clientd import ensure_clientd_ipc_started

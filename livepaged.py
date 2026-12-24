@@ -27,6 +27,7 @@ from active_broadcast_store import (
 )
 from broadcasts import insert_broadcast_history, query_setting, table_columns
 from endpoints import (
+    broadcast_identity_marker,
     ENDPOINT_PCM_CHANNELS,
     ENDPOINT_PCM_FRAME_BYTES,
     ENDPOINT_PCM_SAMPLE_RATE,
@@ -138,10 +139,12 @@ def ensure_history_column(cursor, column, definition):
                 raise
 
 
-def endpoint_stream_prepare_command(stream_id, group_id, targets, internal_codec, runtime_kind=None):
+def endpoint_stream_prepare_command(stream_id, group_id, targets, internal_codec, runtime_kind=None, name=None, sender=None):
     command = "PREPARELIVEPCM" if internal_streaming_uses_pcm(internal_codec) else "PREPARELIVE"
     kind = str(runtime_kind or "").strip().lower()
     marker = " __OPS_RUNTIME_KIND_MULTICAST_LINEIN__" if kind == "multicast_linein" else (" __OPS_RUNTIME_KIND_LINEIN__" if kind == "linein" else "")
+    if name or sender:
+        marker += " " + broadcast_identity_marker(name, sender)
     return f"{command} {stream_id} {group_id} {' '.join(targets)}{marker}\n"
 
 
@@ -974,9 +977,12 @@ class LivePageSession:
             )
         return True
 
+    def resolve_page_targets(self):
+        return resolve_targets(self.group_id)
+
     def preflight(self):
         page_debug(f"preflight_start stream={self.stream_id} group={self.group_id!r}")
-        self.resolved_group_id, self.targets = resolve_targets(self.group_id)
+        self.resolved_group_id, self.targets = self.resolve_page_targets()
         self.load_group_runtime_context()
         try:
             self.desktop_clients = connected_desktop_count(self.group_id)
@@ -1029,12 +1035,14 @@ class LivePageSession:
             self.register_livepage_record()
         if endpoint_targets:
             try:
-                self.control_sock = connect_endpoint_ipc(timeout=10)
+                self.control_sock = connect_endpoint_ipc(timeout=25)
                 command = endpoint_stream_prepare_command(
                     self.stream_id,
                     self.group_id,
                     endpoint_targets,
                     self.internal_streaming_codec,
+                    name=self.broadcast_name or "Live Page",
+                    sender=self.sender or self.broadcast_name or "Live Page",
                     runtime_kind="multicast_linein" if self.broadcast_type == "Multicast Line-in" else ("linein" if self.broadcast_type == "Line-in" else None),
                 )
                 page_debug(
