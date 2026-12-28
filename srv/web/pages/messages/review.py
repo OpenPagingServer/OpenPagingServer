@@ -15,7 +15,7 @@ from broadcasts import (
 )
 from clientd import GUEST_MEMBER_TOKEN, is_desktop_member_token
 from group_features import monitor_targets_for_rows, regular_group_targets
-from srv import developer_short_message
+from srv import developer_short_message, is_disk_full_error
 from srv.web import scheduled_broadcasts
 from srv.web.schedule_picker import PICKER_STYLE, PICKER_SCRIPT, schedule_dialog, scheduled_time
 from srv.web.app import (
@@ -376,7 +376,23 @@ def handle_request():
                 return render_review(user, token, review, groups, "Choose a valid future date and time."), 400
         elif action != "send":
             abort(400)
-        review = load_review(user, token, consume=True, schedule_at=when)
+        try:
+            review = load_review(user, token, consume=True, schedule_at=when)
+        except Exception as exc:
+            if not is_disk_full_error(exc):
+                raise
+            return render_review(
+                user,
+                token,
+                review,
+                groups,
+                (
+                    "Server storage is full. The schedule could not be confirmed. "
+                    "Check Broadcasts before retrying."
+                    if when
+                    else "Server storage is full. The message was not sent. Free up storage, then try again."
+                ),
+            ), 507
         if not review:
             abort(409)
         return_path = message_return_path(review.get("returnto", message_return_path()))
@@ -384,13 +400,14 @@ def handle_request():
             return redirect(message_url("/messages/send-status", return_path, scheduled=review["record"]["id"]), code=303)
         try:
             broadcast_id = send_reviewed_message(review, user)
-        except Exception:
+        except Exception as exc:
             fail_key = uuid.uuid4().hex
             try:
                 (RUNTIME_DIR / f"send-debug-{fail_key}.log").write_text(traceback.format_exc(), encoding="utf-8")
             except OSError:
                 pass
-            return redirect(message_url("/messages/send-status", return_path, fail=fail_key), code=303)
+            extra = "&storage=full" if is_disk_full_error(exc) else ""
+            return redirect(message_url("/messages/send-status", return_path, fail=fail_key) + extra, code=303)
         return redirect(message_url("/messages/send-status", return_path, bid=broadcast_id), code=303)
     media = request.args.get("media")
     if media:

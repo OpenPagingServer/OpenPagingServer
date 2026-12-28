@@ -113,6 +113,7 @@ def handle_request():
     return_path = message_return_path()
     bid = str(request.args.get("bid") or "").strip()
     fail_key = str(request.args.get("fail") or "").strip()
+    storage_full = bool(fail_key and not bid and request.args.get("storage") == "full")
     scheduled = request.args.get("scheduled", "")
     key = scheduled or bid or fail_key
     if not key or not SEND_STATUS_KEY_RE.fullmatch(key):
@@ -136,7 +137,13 @@ def handle_request():
         return Response(text, mimetype="text/plain")
     if request.args.get("poll") == "1":
         if fail_key and not bid:
-            return jsonify({"state": "failed", "debug": APP_DEBUG})
+            result = {"state": "failed", "debug": APP_DEBUG}
+            if storage_full:
+                result["detail"] = (
+                    "Server storage is full, so the broadcast could not be saved or sent. "
+                    "Free up storage, then try again."
+                )
+            return jsonify(result)
         state = send_status_state(bid)
         state["debug"] = APP_DEBUG
         return jsonify(state)
@@ -148,7 +155,7 @@ def handle_request():
     <div class="status-card">
         <div id="status-icon">{ICON_CLOCK if scheduled else ICON_SPINNER}</div>
         <p class="status-title" id="status-title">{"Broadcast Scheduled" if scheduled else "Sending broadcast..."}</p>
-        <p class="status-detail" id="status-detail">{h(scheduled_text)}</p>
+        <p class="status-detail" id="status-detail">{h("Server storage is full, so the broadcast could not be saved or sent. Free up storage, then try again." if storage_full else scheduled_text)}</p>
         <div class="status-actions message-send-actions" id="status-actions" style="display:none;">
             <a href="{h(return_path)}" class="btn-return" id="return-button">{ICON_RETURN} Return <span id="return-countdown">(15)</span></a>
             <a href="{debug_url}" target="_blank" class="btn-debug" id="debug-button" style="display:none;">Show Debug</a>
@@ -161,7 +168,7 @@ const ICONS = {{
     partial: {json.dumps(ICON_WARNING)},
     failed: {json.dumps(ICON_ERROR)},
 }};
-const POLL_URL = "/messages/send-status?{('bid=' + h(bid)) if bid else ('fail=' + h(fail_key))}&poll=1";
+const POLL_URL = "/messages/send-status?{('bid=' + h(bid)) if bid else ('fail=' + h(fail_key) + ('&storage=full' if storage_full else ''))}&poll=1";
 const INITIAL_FAILED = {initial_failed};
 let finished = false;
 let polls = 0;
@@ -184,7 +191,7 @@ function finish(state, showDebug, detailText) {{
     }} else {{
         icon.innerHTML = ICONS.failed;
         title.textContent = 'Failed to send broadcast';
-        detail.textContent = 'Contact your system administrator for help.';
+        detail.textContent = detailText || 'Contact your system administrator for help.';
     }}
     document.getElementById('status-actions').style.display = 'flex';
     if (showDebug && state !== 'sent') document.getElementById('debug-button').style.display = 'inline-flex';

@@ -6449,6 +6449,8 @@ class BuiltinSipTrunksWeb:
         }
 
     def render_message_vendor_specific(self, value="", field_name="", context=None):
+        if context and context.get("module") != "siptrunks":
+            return ""
         capabilities = sip_message_override_capabilities()
         if not capabilities["cid"] and not capabilities["cnam"]:
             return ""

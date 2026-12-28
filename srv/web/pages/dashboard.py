@@ -12,9 +12,15 @@ from urllib.parse import quote
 from broadcasts import render_message_markdown
 from srv.web.pages.messages.form_common import MARKDOWN_STYLESHEET
 from srv.web.font_support import CSS_GENERIC_FONTS, font_css_string, font_face_css, normalize_message_font, system_fonts
+from srv import is_disk_full_error
 
 LATEST_BROADCAST_COUNT = 3
 ICON_DATA_URI_CACHE = {}
+STORAGE_FULL_WARNING = (
+    '<div class="flash error" role="alert">Server storage is full. '
+    'Some dashboard data is unavailable, and broadcasts cannot be sent until storage is available. '
+    'Contact your system administrator.</div>'
+)
 
 
 def _icon_data_uri(icon_name):
@@ -654,7 +660,12 @@ def handle_request():
     cards, digest = broadcast_cards(user_id, limit=LATEST_BROADCAST_COUNT)
     if request.args.get("poll") == "1":
         return broadcast_cards_response(cards, digest)
-    edit_button, widgets = widgets_html(user)
+    try:
+        edit_button, widgets = widgets_html(user)
+    except Exception as exc:
+        if not is_disk_full_error(exc):
+            raise
+        edit_button, widgets = "", STORAGE_FULL_WARNING
     if guest:
         empty_title = "Welcome"
         empty_message = (
@@ -675,7 +686,12 @@ def handle_request():
 
 
 def broadcast_cards(user_id, limit=None, *, empty_html="", received=False):
-    records = _active_records_for(user_id, received=received)[:limit]
+    try:
+        records = _active_records_for(user_id, received=received)[:limit]
+    except Exception as exc:
+        if not is_disk_full_error(exc):
+            raise
+        return STORAGE_FULL_WARNING, hashlib.sha256(b"storage-full").hexdigest()
     cards = developer_mode_banner() + _cards_html(records, received=received) if records else empty_html
     return cards, _records_digest(records)
 

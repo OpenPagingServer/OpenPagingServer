@@ -154,8 +154,9 @@
       body: JSON.stringify({layout, seed}),
       keepalive: true,
     });
-    if (!response.ok) throw new Error('Dashboard sync failed');
-    return (await response.json()).layout;
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Dashboard sync failed');
+    return data.layout;
   }
 
   async function refreshLayout() {
@@ -182,8 +183,8 @@
         widgets.forEach(renderWidget);
       }
       showStatus('');
-    } catch (_error) {
-      showStatus('Could not refresh your dashboard from the server.');
+    } catch (error) {
+      showStatus(error.message || 'Could not refresh your dashboard from the server.');
     } finally {
       refreshing = false;
       edit.disabled = false;
@@ -200,8 +201,8 @@
         cacheLayout(saved);
         if (pendingWrites === 1) layoutChanged = false;
         showStatus('');
-      } catch (_error) {
-        showStatus('Dashboard changes could not be saved to the server.');
+      } catch (error) {
+        showStatus(error.message || 'Dashboard changes could not be saved to the server.');
       } finally {
         pendingWrites -= 1;
       }

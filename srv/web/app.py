@@ -100,8 +100,11 @@ from dotenv import load_dotenv
 from srv import (
     DASHBOARD_WARNING,
     PRODUCTION_WARNING,
+    cleanup_old_debug_logs_if_disk_full,
     developer_mode_enabled,
+    disk_usage_percentage,
     filter_developer_log,
+    is_disk_full_error,
 )
 from group_features import all_recipients_disabled, ensure_group_feature_schema, record_is_active_emergency, suspended_bell_groups
 from flask import (
@@ -4719,6 +4722,27 @@ def system_banner_records(ctx):
         refreshed_user = current_user()
         if isinstance(refreshed_user, dict):
             user = refreshed_user
+    if ctx.get("is_admin"):
+        try:
+            disk_percent = disk_usage_percentage(BASE_DIR)
+            if disk_percent >= 98:
+                cleanup_old_debug_logs_if_disk_full(BASE_DIR)
+                disk_percent = disk_usage_percentage(BASE_DIR)
+            if disk_percent >= 90:
+                banners.append(
+                    {
+                        "key": "disk-space-warning",
+                        "level": "danger",
+                        "icon": "fa-solid fa-circle-exclamation",
+                        "message": (
+                            f"Disk space on {socket.gethostname()} is {int(round(disk_percent))}% full. "
+                            "You should free up space as soon as possible to avoid errors and crashes."
+                        ),
+                        "no_dismiss": True,
+                    }
+                )
+        except OSError:
+            pass
     expires_at = user_account_expiration_at(user)
     if (
         expires_at
@@ -7161,7 +7185,15 @@ def dashboard_layout():
         sql = "UPDATE users SET dashboards=%s WHERE id=%s"
         if payload.get("seed") is True:
             sql += " AND dashboards IS NULL"
-        execute(sql, (stored, user["id"]))
+        try:
+            execute(sql, (stored, user["id"]))
+        except Exception as exc:
+            if not is_disk_full_error(exc):
+                raise
+            return jsonify(
+                error="Dashboard settings could not be saved because server storage is full. "
+                "Free up storage and try again."
+            ), 507
     row = query_one("SELECT dashboards FROM users WHERE id=%s", (user["id"],))
     layout = json.loads(row["dashboards"]) if row and row["dashboards"] is not None else None
     response = jsonify(layout=layout)
