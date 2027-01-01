@@ -531,6 +531,14 @@ class SipLivePageSession(livepaged.LivePageSession):
 
 
 def handle(arg, group=None, sender=None):
+    if arg == "valet":
+        from sip.valet import SipValetPageSession
+
+        class BoundSipValetPageSession(SipValetPageSession):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, group=group, sender=sender, **kwargs)
+
+        return {"session_class": BoundSipValetPageSession}
     page_group = group if group not in (None, "") else arg
     page_debug(f"handle arg={arg!r} group={group!r} resolved_group={page_group!r} sender={sender!r}")
 

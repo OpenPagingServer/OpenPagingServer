@@ -1,5 +1,4 @@
 """Signed plugin packages, consent, and the WebAssembly host ABI."""
-import gzip
 import hashlib
 import io
 import ipaddress
@@ -23,7 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from srv import developer_mode_enabled, plugin_audio, print_developer_log
 
-MAX_PACKAGE = 2 * 1024 * 1024
+MAX_PLUGIN_DATABASE_BYTES = 2 * 1024 * 1024
 MAX_JSON = 64 * 1024
 MAX_BROADCAST_AUDIO_BYTES = 24 * 1024
 MAX_BROADCAST_VENDOR_BYTES = 8192
@@ -89,6 +88,7 @@ class Package:
     patches: dict = field(default_factory=dict)
     widgets: dict = field(default_factory=dict)
     widget_access: dict = field(default_factory=dict)
+    minimum_ops_version: str = ""
 
 
 def manifest_roles(node, default):
@@ -101,28 +101,20 @@ def manifest_roles(node, default):
 def package_info(data, dev=False):
     from endpoints import load_pem_certs, validate_tar_member, verify_bundle_signature
 
-    if not 0 < len(data) <= MAX_PACKAGE:
-        raise ValueError("Plugin packages must be 2 MiB or smaller.")
+    if not data:
+        raise ValueError("The plugin package is empty.")
     files = {}
-    expanded = 0
     seen = set()
-    limit = 4 * MAX_PACKAGE + 65536
-    with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
-        tar_data = stream.read(limit + 1)
-    if len(tar_data) > limit:
-        raise ValueError("Expanded plugin package is too large.")
-    with tarfile.open(fileobj=io.BytesIO(tar_data), mode="r:") as archive:
-        for index, member in enumerate(archive):
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r|gz") as archive:
+        for member in archive:
             name = validate_tar_member(member)
-            if (index >= 32 or name in seen or not (member.isfile() or member.isdir())
+            if (name in seen or not (member.isfile() or member.isdir()) or member.issparse()
                     or not re.fullmatch(r"[a-zA-Z0-9_. -]+(?:/[a-zA-Z0-9_. -]+)*", name)):
                 raise ValueError("Invalid or duplicate plugin archive member.")
             seen.add(name)
             if member.isfile():
-                expanded += member.size
-                if expanded > 4 * MAX_PACKAGE:
-                    raise ValueError("Expanded plugin package is too large.")
-                files[name] = archive.extractfile(member).read()
+                with archive.extractfile(member) as stream:
+                    files[name] = stream.read()
 
     signer = "Developer mode"
     signer_key = b"developer"
@@ -233,6 +225,14 @@ def package_from_files(files, dev, signer, signer_key, digest):
     if root.tag != "plugin" or root.get("api") != "1" or not IDENTIFIER.fullmatch(plugin_id):
         raise ValueError("The manifest requires a plugin ID and API version 1.")
 
+    minimum = root.get("minimum-ops-version", "").strip()
+    if minimum:
+        from srv.web.package_upload import minimum_ops_version_message
+
+        message = minimum_ops_version_message(minimum)
+        if message:
+            raise ValueError(message)
+
     permissions = {}
     declared_permissions = set()
     for item in root.findall("./permissions/permission"):
@@ -313,7 +313,7 @@ def package_from_files(files, dev, signer, signer_key, digest):
         sidebar[slug] = (item.get("label", "")[:100] or pages[slug], roles, artwork)
 
     wasm = files.get("plugin.wasm", b"")
-    if not wasm.startswith(b"\0asm") or len(wasm) > MAX_PACKAGE or not (pages or widgets):
+    if not wasm.startswith(b"\0asm") or not (pages or widgets):
         raise ValueError("A plugin must include plugin.wasm and declare at least one page or widget.")
     icon_name = font_awesome_name(root)
     icon_color = root.get("icon-color", "")
@@ -340,19 +340,22 @@ def package_from_files(files, dev, signer, signer_key, digest):
                    icon_name=icon_name, icon_color=icon_color, scheduled=scheduled,
                    unlisted_pages=frozenset(unlisted_pages), audio=audio,
                    usb_devices=usb_devices, usb_all=usb_all, patches=patches,
-                   widgets=widgets, widget_access=widget_access)
+                   widgets=widgets, widget_access=widget_access, minimum_ops_version=minimum)
 
 
 @lru_cache(maxsize=1)
 def ensure_schema():
-    from srv.web.app import execute
+    from srv.web.app import execute, query_one
 
     execute("""CREATE TABLE IF NOT EXISTS ops_plugins (
         plugin_id VARCHAR(52) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
         digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-        bundle MEDIUMBLOB NULL,
+        bundle LONGBLOB NULL,
         grants TEXT NULL
     ) ENGINE=InnoDB""")
+    bundle = query_one("SHOW COLUMNS FROM ops_plugins LIKE 'bundle'")
+    if bundle and bundle["Type"].lower() == "mediumblob":
+        execute("ALTER TABLE ops_plugins MODIFY COLUMN bundle LONGBLOB NULL")
     execute("""CREATE TABLE IF NOT EXISTS ops_plugin_audio (
         digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
         owner_id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -384,42 +387,32 @@ def read_dev(path):
         folder = path
         files = {}
         digest = hashlib.sha256(b"OPS-DEV-PLUGIN-DIRECTORY-V1\0")
-        def read_file(name, limit):
+        def read_file(name, limit=None):
             path = folder / name
             if path.is_symlink() or any(parent.is_symlink() for parent in path.parents if parent != folder and folder in parent.parents) or not path.is_file():
                 raise ValueError(f"The developer plugin folder requires a regular {name} file.")
             with path.open("rb") as stream:
-                data = stream.read(limit + 1)
-            if len(data) > limit:
+                data = stream.read() if limit is None else stream.read(limit + 1)
+            if limit is not None and len(data) > limit:
                 raise ValueError(f"{name} exceeds the developer plugin size limit.")
             files[name] = data
             digest.update(hashlib.sha256(data).digest())
 
         read_file("manifest.xml", 16384)
-        read_file("plugin.wasm", MAX_PACKAGE)
+        read_file("plugin.wasm")
         root = parse_manifest(files["manifest.xml"])
         icons = {name for item in root.findall("./sidebar/item") if (name := sidebar_image_name(item))}
         card_icon = folder / "icon.png"
         if card_icon.exists() or card_icon.is_symlink():
             icons.add("icon.png")
-        if len(icons) > 30:
-            raise ValueError("A developer plugin can contain up to 30 image files.")
         for name in sorted(icons, key=lambda name: (name != "icon.png", name)):
             read_file(name, MAX_ICON)
-        audio_paths = sorted({path for path, _, _ in audio_declarations(root).values()})
-        audio_bytes = 0
-        for name in audio_paths:
+        for name in sorted({path for path, _, _ in audio_declarations(root).values()}):
             read_file(name, plugin_audio.MAX_CLIP_BYTES)
-            audio_bytes += len(files[name])
-            if audio_bytes > 4 * MAX_PACKAGE:
-                raise ValueError("Expanded plugin audio is too large.")
-        patch_bytes = 0
         for name in patch_declarations(root):
-            read_file(name, 4 * MAX_PACKAGE - patch_bytes)
-            patch_bytes += len(files[name])
+            read_file(name)
         return package_from_files(files, True, "Developer mode", b"developer", digest.hexdigest())
-    with path.open("rb") as stream:
-        return package_info(stream.read(MAX_PACKAGE + 1), dev=True)
+    return package_info(path.read_bytes(), dev=True)
 
 
 def discover_dev_packages(wanted=None):
@@ -504,16 +497,39 @@ def catalog(enabled_only=False):
     return packages, states, errors
 
 
-def upload(data):
+def upload(data, *, marketplace_id=None):
     from srv.web.app import execute
 
     package = package_info(data)
+    if marketplace_id is not None and package.key != marketplace_id:
+        raise ValueError("The plugin ID does not match the original Marketplace package.")
     validate_plugin(package)
     ensure_schema()
     execute("""INSERT INTO ops_plugins (plugin_id, digest, bundle)
         VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE
         grants=IF(digest=VALUES(digest), grants, NULL), digest=VALUES(digest), bundle=VALUES(bundle)""",
         (package.key, package.digest, data))
+    return package.key
+
+
+def uninstall(plugin_id, digest):
+    from srv.web.app import db
+
+    if not IDENTIFIER.fullmatch(plugin_id):
+        raise ValueError("Only installed plugin packages can be uninstalled.")
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Invalid plugin package version.")
+    ensure_schema()
+    with db() as conn:
+        with conn.cursor() as cursor:
+            deleted = cursor.execute(
+                "DELETE FROM ops_plugins WHERE plugin_id=%s AND digest=%s AND bundle IS NOT NULL",
+                (plugin_id, digest),
+            )
+            if not deleted:
+                raise ValueError("The plugin was removed or changed. Reload the page before continuing.")
+            cursor.execute("DELETE FROM ops_plugin_user_grants WHERE plugin_id=%s", (plugin_id,))
+        conn.commit()
 
 
 def required_permissions(package):
@@ -560,7 +576,7 @@ def user_grants(user, *, include_role=True):
         "SELECT plugin_id, digest, permission FROM ops_plugin_user_grants WHERE principal IN (%s,%s)",
         principals if include_role else (principals[1], principals[1]),
     )}
-    if include_role and user.get("auth_provider") == "ldap":
+    if include_role and user.get("auth_provider") in {"ldap", "oidc", "saml"}:
         keys = normalize_ldap_permission_keys(json.loads(user.get("ldap_plugin_permissions") or "[]"))
         grants.update(tuple(key.split("/")) for key in keys)
     return grants
@@ -603,9 +619,11 @@ def save_user_permission_changes(user_id, changes):
     principal = f"user:{user_id}"
     execute_many(
         ("""INSERT IGNORE INTO ops_plugin_user_grants
-            (plugin_id, digest, principal, permission) VALUES (%s,%s,%s,%s)""" if enabled else
+            (plugin_id, digest, principal, permission)
+            SELECT plugin_id, digest, %s, %s FROM ops_plugins
+            WHERE plugin_id=%s AND digest=%s AND grants IS NOT NULL""" if enabled else
          """DELETE FROM ops_plugin_user_grants WHERE plugin_id=%s AND digest=%s AND principal=%s AND permission=%s""",
-         (plugin_id, digest, principal, permission))
+         (principal, permission, plugin_id, digest) if enabled else (plugin_id, digest, principal, permission))
         for plugin_id, digest, permission, enabled in changes
     )
 
@@ -774,7 +792,7 @@ def private_query(package, command, read_only):
                 with closing(sqlite3.connect(file)) as local:
                     if not hasattr(local, "setlimit"):
                         raise ValueError("Private SQL storage requires Python 3.11 or later.")
-                    local.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_PACKAGE)
+                    local.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_PLUGIN_DATABASE_BYTES)
                     local.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 128)
                     local.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 64)
                     local.execute("PRAGMA temp_store=MEMORY")
@@ -803,7 +821,7 @@ def private_query(package, command, read_only):
                     result = sql_result(local.execute(command["sql"], command.get("params", [])))
                 if not read_only:
                     contents = file.read_bytes()
-                    if len(contents) > MAX_PACKAGE:
+                    if len(contents) > MAX_PLUGIN_DATABASE_BYTES:
                         raise ValueError("Private database size limit reached.")
                     cursor.execute("""UPDATE ops_plugin_databases SET contents=%s
                         WHERE storage_id=%s AND database_id=%s""", (contents, *key))
@@ -933,11 +951,10 @@ def call(package, grants, method, command):
                 or not all(isinstance(group, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", group)
                            for group in groups)):
             raise ValueError("Select valid recipient group IDs.")
-        placeholders = ",".join(["%s"] * len(groups))
-        valid = {row["id"] for row in query_all(
-            f"SELECT id FROM `groups` WHERE id IN ({placeholders})", groups)}
-        if not set(groups) <= valid:
+        if not broadcast_groups_exist(groups):
             raise ValueError("Select valid recipient group IDs.")
+        if (when := broadcast_schedule_time(command)) is not None:
+            return schedule_template_broadcast(package, command["template"], groups, when)
         return create_broadcast(command["template"], ".".join(groups), f"Plugin {package.name}"[:100])
     if operation == "sql.query":
         require(grants, "sql")
@@ -1062,18 +1079,93 @@ def broadcast_media(command, *, package=None, clips=None):
         media[kind] = file
     return media
 
+def broadcast_groups_exist(groups):
+    from srv.web.app import query_all
+
+    placeholders = ",".join(["%s"] * len(groups))
+    valid = {str(row["id"]) for row in query_all(
+        f"SELECT id FROM `groups` WHERE id IN ({placeholders})", groups)}
+    return set(groups) <= valid
+
+
+def broadcast_schedule_time(command):
+    if "send_at" not in command:
+        return None
+
+    from werkzeug.exceptions import Forbidden
+    from srv.web.app import settings
+    from srv.web.schedule_picker import scheduled_time
+
+    if settings().get("enable_scheduled_broadcasts", "1") != "1":
+        raise Forbidden()
+    value = command["send_at"]
+    try:
+        send_date, send_time = value.split("T") if isinstance(value, str) else ("", "")
+        return scheduled_time({"send_date": send_date, "send_time": send_time})
+    except (ValueError, OverflowError, OSError) as exc:
+        raise ValueError("Choose a valid future date and time.") from exc
+
+
+def schedule_template_broadcast(package, template_id, groups, when):
+    from broadcasts import create_broadcast_record, fetch_template, template_broadcast_values
+    from srv.web.app import db, ensure_message_vendor_schema
+    from srv.web.scheduled_broadcasts import enqueue_plugin, ensure_schema
+
+    ensure_message_vendor_schema()
+    ensure_schema()
+    with closing(db()) as connection:
+        with connection.cursor() as cursor:
+            template = fetch_template(cursor, template_id)
+            if not template:
+                raise RuntimeError("Message not found")
+            record = create_broadcast_record(template_broadcast_values(template), groups=".".join(groups),
+                                             sender=f"Plugin {package.name}"[:100])
+            enqueue_plugin(cursor, package, record, when)
+        connection.commit()
+    return record["id"]
+
+
+def dispatch_scheduled_broadcast(cursor, payload):
+    from broadcasts import (
+        create_broadcast_record, expand_broadcast_record_variables, expire_broadcasts_triggered_by_template,
+        expire_message_rule_broadcasts, fetch_template, insert_prepared_broadcast,
+    )
+    from srv.web.app import ensure_message_vendor_schema
+
+    plugin_id, digest = payload["_plugin"]
+    package, state = load(plugin_id)
+    if not package or package.digest != digest or "broadcast_manage" not in (active_grants(package, state) or ()):
+        return False
+    if not broadcast_groups_exist(payload["groups"].split(".")):
+        return False
+
+    ensure_message_vendor_schema()
+    template_id = payload.get("template_id")
+    if template_id and not fetch_template(cursor, template_id):
+        return False
+    record = create_broadcast_record(payload)
+    if template_id:
+        expand_broadcast_record_variables(cursor, record, source_values=payload)
+    broadcast_id, expires_rule = insert_prepared_broadcast(cursor, record)
+    if template_id and str(record.get("priority") or "").strip().lower() != "emergency":
+        groups = record["groups"]
+        expire_message_rule_broadcasts(cursor, expires_rule, [broadcast_id], trigger_groups=groups)
+        expire_broadcasts_triggered_by_template(cursor, template_id, [broadcast_id], trigger_groups=groups)
+    return True
+
+
 def custom_broadcast(package, command, *, require_key):
     from broadcasts import create_broadcast_record, insert_prepared_broadcast, parse_vendor_specific, serialize_vendor_specific
-    from srv.web.app import db, ensure_message_vendor_schema, query_all
+    from srv.web.app import db, ensure_message_vendor_schema
+    from srv.web.scheduled_broadcasts import enqueue_plugin, ensure_schema
 
+    when = broadcast_schedule_time(command)
     groups = command.get("groups")
     if (not isinstance(groups, list) or not 1 <= len(groups) <= 20
             or not all(isinstance(group, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", group) for group in groups)):
         raise ValueError("Select valid recipient group IDs.")
     groups = list(dict.fromkeys(groups))
-    placeholders = ",".join(["%s"] * len(groups))
-    valid = {str(row["id"]) for row in query_all(f"SELECT id FROM `groups` WHERE id IN ({placeholders})", groups)}
-    if not set(groups) <= valid:
+    if not broadcast_groups_exist(groups):
         raise ValueError("Select valid recipient group IDs.")
     title = command.get("title")
     short = command.get("shortmessage", title)
@@ -1115,6 +1207,8 @@ def custom_broadcast(package, command, *, require_key):
         values["id"] = hashlib.sha256(f"{package.storage_id}:{key}".encode()).hexdigest()[:32]
     record = create_broadcast_record(values, groups=".".join(groups), sender=f"Plugin {package.name}"[:100])
     ensure_message_vendor_schema()
+    if when is not None:
+        ensure_schema()
     with closing(db()) as connection:
         if clips:
             plugin_audio.store_clips(connection, package.storage_id, clips)
@@ -1123,7 +1217,11 @@ def custom_broadcast(package, command, *, require_key):
                 cursor.execute("INSERT IGNORE INTO ops_plugin_broadcast_receipts (broadcast_id) VALUES (%s)", (record["id"],))
                 if not cursor.rowcount:
                     return {"id": record["id"], "already_sent": True}
-            broadcast_id, _ = insert_prepared_broadcast(cursor, record)
+            if when is not None:
+                enqueue_plugin(cursor, package, record, when)
+                broadcast_id = record["id"]
+            else:
+                broadcast_id, _ = insert_prepared_broadcast(cursor, record)
         connection.commit()
     return {"id": broadcast_id, "already_sent": False}
 

@@ -1,4 +1,5 @@
 from srv.web.app import *
+from srv.web.endpoint_frames import endpoint_frame_response
 import html
 import io
 import json
@@ -27,41 +28,7 @@ def frame_safe_name(value):
     return re.fullmatch(r"[A-Za-z0-9_-]+", str(value or "")) is not None
 
 
-def frame_response(title, body, active="endpoints", user=None, status=200):
-    return Response(
-        f"""<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{h(title)}</title><link rel="stylesheet" href="/assets/theme.css"><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"></head>
-<body>{body}<script>
-(function() {{
-  function sendHeight() {{
-    var html = document.documentElement;
-    if (html && html.style.overflow === 'hidden') return;
-    var body = document.body;
-    var height = body ? Math.max(body.scrollHeight, body.offsetHeight) : (html ? html.offsetHeight : 0);
-    if (window.parent && window.parent !== window) {{
-      window.parent.postMessage({{ type: 'ops-frame-height', height: height }}, window.location.origin);
-    }}
-  }}
-  window.addEventListener('load', sendHeight);
-  window.addEventListener('resize', sendHeight);
-  if (window.ResizeObserver) {{
-    const observer = new ResizeObserver(sendHeight);
-    observer.observe(document.documentElement);
-    if (document.body) observer.observe(document.body);
-  }} else {{
-    setInterval(sendHeight, 300);
-  }}
-  setTimeout(sendHeight, 0);
-}})();
-</script></body>
-</html>""",
-        status=status,
-        mimetype="text/html",
-    )
-
-
-def chooser_response(module, forms, *, upload_error=""):
+def chooser_response(module, forms, user, *, upload_error=""):
     style = "body{font-family:var(--ops-ui-font, Tahoma,sans-serif);margin:0;padding:18px;color:#202124;background:#fff}.title{font-size:1.25em;font-weight:500;margin:0 0 14px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}.card{display:flex;flex-direction:column;gap:8px;min-height:112px;padding:16px;border:1px solid #ddd;border-radius:8px;text-decoration:none;color:inherit;background:#fff;box-shadow:0 2px 4px rgba(0,0,0,.08)}.card:hover,.card:focus{border-color:var(--ops-accent);box-shadow:0 0 0 2px rgba(200,101,76,.15);outline:none}.name{font-weight:500}.desc{color:#555;line-height:1.4;font-size:.95em}@media(prefers-color-scheme:dark){body{background:#1e1e1e;color:#e0e0e0}.card{background:#171717;border-color:#333}.card:hover,.card:focus{border-color:var(--ops-accent);box-shadow:0 0 0 2px rgba(200,101,76,.18)}.desc{color:#bbb}}"
     style += """
 .chooser-header:has(button){display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:40px;margin-bottom:8px}
@@ -109,7 +76,7 @@ def chooser_response(module, forms, *, upload_error=""):
             ".xml", endpoints.HTTP_REQUEST_TEMPLATE_UPLOAD_LIMIT, "template_xml",
             error=upload_error, max_bytes=endpoints.HTTP_REQUEST_TEMPLATE_MAX_XML_BYTES,
         )
-        upload_style = PACKAGE_UPLOAD_STYLE + '<link rel="stylesheet" href="/assets/fontawesome/css/all.min.css">'
+        upload_style = PACKAGE_UPLOAD_STYLE
         upload_script = PACKAGE_UPLOAD_SCRIPT
     body = f'<div class="chooser-header"><h2 class="title">Endpoint type</h2>{advanced_options}{upload_button}</div>'
     body += '<div class="grid">' + "".join(
@@ -119,34 +86,20 @@ def chooser_response(module, forms, *, upload_error=""):
         </a>"""
         for key, form in forms.items()
     ) + "</div>" + upload_dialog
-    return Response(
-        f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{style}</style><link rel="stylesheet" href="/assets/theme.css">{upload_style}</head><body>{body}<script>
+    body += f"""<script>
 (function() {{
-  function sendHeight() {{
-    const body = document.body;
-    const html = document.documentElement;
-    const height = body ? Math.max(body.scrollHeight, body.offsetHeight) : (html ? html.offsetHeight : 0);
-    if (window.parent && window.parent !== window) {{
-      window.parent.postMessage({{ type: 'ops-frame-height', height: height }}, window.location.origin);
-    }}
-  }}
-  window.addEventListener('load', sendHeight);
-  window.addEventListener('resize', sendHeight);
   const advancedToggle = document.getElementById('show-advanced-options');
   if (advancedToggle) {{
     const advancedCards = document.querySelectorAll('[data-advanced]');
     advancedToggle.addEventListener('change', function() {{
       advancedCards.forEach(card => {{ card.hidden = !advancedToggle.checked; }});
       document.getElementById('advanced-options-menu').hidePopover();
-      sendHeight();
     }});
   }}
-  setTimeout(sendHeight, 0);
 }})();
 {upload_script}
-</script></body></html>""",
-        mimetype="text/html",
-    )
+</script>"""
+    return endpoint_frame_response("Endpoint type", body, user=user, head=f"<style>{style}</style>{upload_style}")
 
 
 def endpoint_frame_success_redirect(message):
@@ -216,10 +169,10 @@ def call_handle_request(namespace, user, form_type):
     if not callable(namespace.get("handle_request")):
         return None
     try:
-        return namespace["handle_request"](request, db, frame_response, user)
+        return namespace["handle_request"](request, db, endpoint_frame_response, user)
     except TypeError as first_error:
         try:
-            return namespace["handle_request"](form_type, request, db, frame_response, user)
+            return namespace["handle_request"](form_type, request, db, endpoint_frame_response, user)
         except TypeError:
             try:
                 return namespace["handle_request"]()
@@ -271,7 +224,7 @@ def handle_request():
                 upload_error = str(exc)
             else:
                 return redirect("/admin/endpoint-form-frame?" + urlencode({"module": module}), code=303)
-        return chooser_response(module, forms_func(), upload_error=upload_error)
+        return chooser_response(module, forms_func(), user, upload_error=upload_error)
 
     forms = forms_func()
     if not isinstance(forms, dict):
@@ -280,10 +233,10 @@ def handle_request():
     if not form_type:
         if module.casefold() == "polycom" and isinstance(forms.get("ptt"), dict):
             forms = {**forms, "ptt": {**forms["ptt"], "advanced": True}}
-        if module not in {"sipspeakers","sipatas"} and len(forms) == 1 and not next(iter(forms.values())).get("advanced"):
+        if module not in {"sipspeakers", "sipatas", endpoints.night_ringer.MODULE} and len(forms) == 1 and not next(iter(forms.values())).get("advanced"):
             form_type = next(iter(forms))
         else:
-            return chooser_response(module, forms)
+            return chooser_response(module, forms, user)
 
     endpoint_form = forms.get(form_type)
     if not isinstance(endpoint_form, dict):
@@ -292,4 +245,4 @@ def handle_request():
     renderer = getattr(mod, "render_form", None)
     if not callable(renderer):
         return Response("Endpoint form returned no response", status=500, mimetype="text/plain")
-    return renderer(form_type, request, db, frame_response, user)
+    return renderer(form_type, request, db, endpoint_frame_response, user)

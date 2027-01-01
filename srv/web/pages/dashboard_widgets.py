@@ -3,7 +3,10 @@ from urllib.parse import urlencode
 
 from flask import current_app, session
 
-from srv.web.app import asset_filename, can_send_messages, filter_message_rows_for_user, h, normalize_color, query_all
+from srv.web.app import (
+    DASHBOARD_SYSTEM_STATUS_WIDGET, asset_filename, can_send_messages, filter_message_rows_for_user,
+    h, is_admin_user, normalize_color, query_all,
+)
 from srv.web.pages.messages.recipients import recipient_groups
 from srv.web.pages.settings_controls import SETTINGS_CONTROL_STYLE, SETTINGS_DIALOG_STYLE
 
@@ -56,6 +59,31 @@ WIDGET_STYLE = SETTINGS_CONTROL_STYLE + SETTINGS_DIALOG_STYLE + """
 .dash-empty h1,.dash-empty p{margin:4px 0}
 #content:has(#dash-messages:not(:empty),.dash-widget,.dash-widgets[data-editing=true]) > .dash-empty{display:none}
 .dash-widget-title{display:flex;align-items:center;gap:4px;min-width:0}
+@property --dash-ring-progress{syntax:"<percentage>";inherits:true;initial-value:0%}
+@property --dash-ring-color{syntax:"<color>";inherits:true;initial-value:#2da66a}
+.dash-system-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:0}
+.dash-system-metric{display:flex;flex-direction:column;align-items:center;gap:5px;min-width:0;
+  padding:12px 6px;border:1px solid #8884;border-radius:10px;background:#8881;text-align:center}
+.dash-system-metric dt{font-size:.84rem;font-weight:600;line-height:1.2}
+.dash-system-metric dd{margin:0;font-variant-numeric:tabular-nums}
+.dash-system-metric .dash-system-detail{font-size:.72rem;line-height:1.25;opacity:.82;overflow-wrap:anywhere}
+.dash-system-metric .dash-system-ring{order:-1;isolation:isolate;position:relative;display:grid;place-items:center;
+  width:min(100%,78px);aspect-ratio:1;margin-bottom:4px;font-size:1rem;font-weight:650;line-height:1}
+.dash-system-ring::before{content:"";position:absolute;inset:0;border-radius:50%;z-index:-1;
+  background:conic-gradient(var(--dash-ring-color,#2da66a) var(--dash-ring-progress,0%),#8884 0);
+  mask:radial-gradient(farthest-side,transparent calc(100% - 6px),#000 calc(100% - 5px))}
+.dash-system-ring[data-level=green]{--dash-ring-color:#2da66a}
+.dash-system-ring[data-level=yellow]{--dash-ring-color:#c99a12}
+.dash-system-ring[data-level=orange]{--dash-ring-color:#ed782e}
+.dash-system-ring[data-level=red]{--dash-ring-color:#df484d}
+.dash-system-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:8px 0 0}
+.dash-system-summary>div{padding:8px 10px;border:1px solid #8884;border-radius:10px}
+.dash-system-summary dt{font-size:.78rem;line-height:1.2}
+.dash-system-summary dd{margin:3px 0 0;font-weight:650;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+@media(prefers-reduced-motion:no-preference){
+  .dash-system-ring{transition:--dash-ring-progress 600ms ease-out,--dash-ring-color 450ms ease}
+}
+@media(forced-colors:active){.dash-system-ring{border:2px solid CanvasText;border-radius:50%}}
 .dash-feed{display:grid;gap:10px;min-width:0;font-size:.93rem}
 .dash-feed [hidden]{display:none}
 .dash-feed form:not([hidden]){display:flex;flex-wrap:wrap;align-items:end;gap:8px}
@@ -156,10 +184,34 @@ WIDGET_STYLE = SETTINGS_CONTROL_STYLE + SETTINGS_DIALOG_STYLE + """
 .dash-toolbar[hidden],.dash-toolbar [hidden],.dash-widgets [hidden],#dash-messages:empty{display:none}
 @media(max-width:767px){
   .dash-widget{grid-column:1 / -1}
+  .dash-system-metrics{grid-template-columns:repeat(auto-fit,minmax(min(100%,82px),1fr))}
   .dash-widget-resize{cursor:ns-resize}
   .dash-widget[data-compact-clock=true] .dash-widget-resize{display:none}
 }
 """
+
+
+SYSTEM_STATUS_TEMPLATE = f"""<template data-widget-type="{DASHBOARD_SYSTEM_STATUS_WIDGET}" data-widget-title="System Status">
+    <div data-system-readings hidden>
+        <dl class="dash-system-metrics">
+            <div class="dash-system-metric">
+                <dt>CPU</dt><dd class="dash-system-ring" data-system-ring="cpu"></dd>
+            </div>
+            <div class="dash-system-metric">
+                <dt>Memory</dt><dd class="dash-system-ring" data-system-ring="memory"></dd>
+                <dd class="dash-system-detail" data-system-detail="memory"></dd>
+            </div>
+            <div class="dash-system-metric">
+                <dt>Storage</dt><dd class="dash-system-ring" data-system-ring="storage"></dd>
+                <dd class="dash-system-detail" data-system-detail="storage"></dd>
+            </div>
+        </dl>
+        <dl class="dash-system-summary">
+            <div><dt>Active broadcasts</dt><dd data-system-broadcasts></dd></div>
+            <div><dt>Uptime</dt><dd data-system-uptime></dd></div>
+        </dl>
+    </div>
+</template>"""
 
 
 def widgets_html(user):
@@ -349,5 +401,6 @@ def widgets_html(user):
         </form>
     </dialog>
 </template>
+{SYSTEM_STATUS_TEMPLATE if is_admin_user(user) else ''}
 {plugin_templates}
-<script defer src="/assets/dashboard-widgets.js?v=15"></script>"""
+<script defer src="/assets/dashboard-widgets.js?v=20"></script>"""

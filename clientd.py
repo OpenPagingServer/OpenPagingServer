@@ -15,12 +15,14 @@ import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from selectors import DefaultSelector, EVENT_READ
 from urllib.parse import parse_qs, urlparse
 
 import pymysql
 from dotenv import load_dotenv
 
-from active_broadcast_store import fetch_active_broadcast, list_active_broadcasts
+from active_broadcast_store import broadcast_waiting_for_delivery, fetch_active_broadcast, list_active_broadcasts
+from srv import is_admin_user
 from srv.broadcast_engagement import broadcast_form, is_audio_only
 from srv.email_verification import email_sign_in_allowed
 from srv.notification_preferences import broadcast_allowed
@@ -450,6 +452,8 @@ def broadcast_seen_by_user(user_id, broadcast):
 
 
 def user_in_broadcast(user_id, broadcast):
+    if str((broadcast or {}).get("runtime_kind") or "").strip().lower() == "night_ringer":
+        return False
     explicit = broadcast_explicit_targets(broadcast)
     if explicit:
         return member_token_for_user(user_id) in explicit
@@ -1210,6 +1214,8 @@ def broadcast_watcher_loop():
             with connections_lock:
                 current_connections = list(connections)
             for broadcast in snapshots:
+                if broadcast.get("delivery_partitioned") or broadcast_waiting_for_delivery(broadcast):
+                    continue
                 _remember_broadcast(broadcast)
                 broadcast_id = str(broadcast.get("id") or "")
                 if not broadcast_id:
@@ -1369,6 +1375,32 @@ class DesktopConnection:
             self.abort()
 
 
+def stream_system_status(conn, token, user):
+    from srv.system_status import SYSTEM_STATUS_INTERVAL, latest_system_status
+
+    conn.settimeout(SYSTEM_STATUS_INTERVAL)
+    pending = getattr(conn, "pending", lambda: 0)
+    with DefaultSelector() as selector:
+        selector.register(conn, EVENT_READ)
+        while True:
+            if not is_admin_user(user):
+                send_ws_frame(conn, 0x8, struct.pack("!H", 1008))
+                return
+            send_ws_json(conn, {"type": "system_status", "metrics": latest_system_status()})
+            deadline = time.monotonic() + SYSTEM_STATUS_INTERVAL
+            while (remaining := deadline - time.monotonic()) > 0:
+                if not pending() and not selector.select(remaining):
+                    break
+                opcode, payload = read_ws_frame(conn)
+                if opcode is None or opcode == 0x8:
+                    if opcode == 0x8:
+                        send_ws_frame(conn, 0x8, payload)
+                    return
+                if opcode == 0x9:
+                    send_ws_frame(conn, 0xA, payload)
+            user = verify_desktop_token(token)
+
+
 def handle_desktop_websocket_client(conn, addr, request=None):
     desktop_conn = None
     try:
@@ -1386,6 +1418,10 @@ def handle_desktop_websocket_client(conn, addr, request=None):
         if not key or not user:
             conn.sendall(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n")
             return
+        system_status = query.get("channel") == ["system-status"]
+        if system_status and not is_admin_user(user):
+            conn.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            return
         response = (
             "HTTP/1.1 101 Switching Protocols\r\n"
             "Upgrade: websocket\r\n"
@@ -1393,6 +1429,9 @@ def handle_desktop_websocket_client(conn, addr, request=None):
             f"Sec-WebSocket-Accept: {websocket_accept_key(key)}\r\n\r\n"
         )
         conn.sendall(response.encode("ascii"))
+        if system_status:
+            stream_system_status(conn, token, user)
+            return
         ensure_watcher_started()
         ensure_clientd_ipc_started()
         supports_pcm = PCM_CODEC in (query.get("audio_codec") or [])

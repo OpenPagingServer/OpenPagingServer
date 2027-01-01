@@ -1,4 +1,5 @@
 from srv.web.app import *
+from srv.web.endpoint_frames import ENDPOINT_FRAME_SCRIPT, endpoint_frame_response
 
 MODULE_CONFIGURE_STYLE = r"""
 body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; }
@@ -23,7 +24,7 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 .back-link { color:var(--ops-accent); text-decoration:none; display:inline-flex; align-items:center; gap:8px; margin-top:8px; }
 .muted { color:#666; margin-top:0; }
 .frame-shell { background:#FFF; border:1px solid #EEE; border-radius:10px; box-shadow:0 2px 4px rgba(0,0,0,0.08); padding:12px; box-sizing:border-box; }
-.settings-frame { width:100%; min-height:760px; border:0; border-radius:8px; background:#FFF; box-sizing:border-box; display:block; }
+.settings-frame { width:100%; min-height:360px; border:0; border-radius:8px; background:#FFF; box-sizing:border-box; display:block; }
 @media(min-width:768px){ #mobile-header{ display:none; } }
 @media(prefers-color-scheme:dark){
 body,html{ background-color:#121212; color:#E0E0E0; }
@@ -41,63 +42,8 @@ body,html{ background-color:#121212; color:#E0E0E0; }
 """
 
 
-MODULE_CONFIGURE_FRAME_SCRIPT = r"""
-(function() {
-  var frame = document.getElementById('moduleSettingsFrame');
-  function applyHeight(height) {
-    if (!frame) return;
-    var numeric = Number(height);
-    if (!Number.isFinite(numeric) || numeric <= 0) return;
-    frame.style.height = Math.max(360, Math.ceil(numeric) + 8) + 'px';
-  }
-  window.addEventListener('message', function(event) {
-    if (event.origin !== window.location.origin) return;
-    if (!event.data || event.data.type !== 'ops-frame-height') return;
-    applyHeight(event.data.height);
-  });
-  if (frame) {
-    frame.addEventListener('load', function() {
-      try {
-        applyHeight(frame.contentWindow.document.body.scrollHeight);
-      } catch (_error) {
-      }
-    });
-  }
-})();
-"""
-
-
 def module_safe_name(value):
     return re.fullmatch(r"[A-Za-z0-9_-]+", str(value or "")) is not None
-
-
-def module_settings_frame_response(title, body, active="endpoints", user=None, status=200):
-    return Response(
-        f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{h(title)}</title><link rel="stylesheet" href="/assets/theme.css"></head><body>{body}<script>
-(function() {{
-  function sendHeight() {{
-    var body = document.body;
-    var html = document.documentElement;
-    var height = body ? Math.max(body.scrollHeight, body.offsetHeight) : (html ? html.offsetHeight : 0);
-    if (window.parent && window.parent !== window) {{
-      window.parent.postMessage({{ type: 'ops-frame-height', height: height }}, window.location.origin);
-    }}
-  }}
-  window.addEventListener('load', sendHeight);
-  window.addEventListener('resize', sendHeight);
-  if (window.ResizeObserver) {{
-    var observer = new ResizeObserver(sendHeight);
-    observer.observe(document.documentElement);
-    if (document.body) observer.observe(document.body);
-  }} else {{
-    setInterval(sendHeight, 300);
-  }}
-  setTimeout(sendHeight, 0);
-}})();
-</script></body></html>""",
-        status=status,
-        mimetype="text/html",
-    )
 
 
 def handle_request():
@@ -116,7 +62,7 @@ def handle_request():
     if getattr(mod, "render_settings", None) is None:
         abort(404)
     if request.args.get("frame") == "1":
-        return mod.render_settings(request, db, module_settings_frame_response, user)
+        return mod.render_settings(request, db, endpoint_frame_response, user)
     description = f'<p class="muted">{h(info.get("description") or "")}</p>' if info.get("description") else ""
     frame_src = "/admin/endpoint-module-settings-configure?" + urlencode({"module": module, "frame": "1"})
     content = f"""    <div class="header-actions">
@@ -127,6 +73,6 @@ def handle_request():
         <a class="back-link" href="/admin/endpoint-module-settings"><i class="fa-solid fa-arrow-left"></i> Manage Endpoint Modules</a>
     </div>
     <div class="frame-shell">
-        <iframe id="moduleSettingsFrame" class="settings-frame" sandbox="allow-forms allow-modals allow-same-origin allow-scripts allow-top-navigation" src="{h(frame_src)}" title="{h(info.get("name") or module)} settings"></iframe>
+        <iframe data-ops-endpoint-frame id="moduleSettingsFrame" class="settings-frame" sandbox="allow-forms allow-modals allow-same-origin allow-scripts allow-top-navigation" src="{h(frame_src)}" title="{h(info.get("name") or module)} settings"></iframe>
     </div>"""
-    return legacy_page(f"{info.get('name') or module} Settings", legacy_user_context(user), "endpoints", MODULE_CONFIGURE_STYLE, content, MODULE_CONFIGURE_FRAME_SCRIPT)
+    return legacy_page(f"{info.get('name') or module} Settings", legacy_user_context(user), "endpoints", MODULE_CONFIGURE_STYLE, content, extra_after=ENDPOINT_FRAME_SCRIPT)

@@ -63,6 +63,12 @@ def handle_request():
         if info.get("has_forms") and info.get("can_load", True)
     ]
     if modules:
+        descriptions = {
+            "sipatas": "Register an analog telephone adapter to use legacy telephony-based paging and intercom equipment",
+            "sipconsoles": "Register an IP phone or ATA to use as a paging console with advanced functionality",
+            "sipspeakers": "Register SIP compatible speakers and intercoms for Unicast audio and 2-way calls",
+            "siptrunks": f'Interconnect {ctx["product_name"]} with a VoIP-based PBX or ITSP to send and receive broadcasts',
+        }
         cards = []
         for module in modules:
             meta_parts = []
@@ -73,7 +79,8 @@ def handle_request():
                 if module.get("version"):
                     meta_parts.append(h(module["version"]))
             meta = f'<div class="module-meta">{" &bull; ".join(meta_parts)}</div>' if meta_parts else ""
-            desc = f'<div class="module-description">{h(module.get("description") or "")}</div>'
+            description = descriptions.get(module["module"], module.get("description") or "")
+            desc = f'<div class="module-description">{h(description)}</div>'
             state_badge = '<span class="module-badge disabled">Disabled</span>' if not module.get("enabled") else ""
             cards.append(
                 f"""<a class="module-card" href="/admin/new-endpoint-configure?module={h(module["module"])}">

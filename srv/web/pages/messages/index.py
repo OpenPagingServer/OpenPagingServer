@@ -41,18 +41,35 @@ body,html{ background-color:#121212; color:#E0E0E0; }
 .info-row { border-bottom:1px solid #333; }
 }
 .header-actions { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 10px; }
-.btn-primary { background:var(--ops-accent); color:#FFF; border:none; padding:10px 16px; border-radius:6px; font-size:14px; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; white-space: nowrap; }
-.btn-primary:hover { background:var(--ops-accent-hover); }
+.message-header-actions { display:grid; grid-auto-flow:column; grid-auto-columns:1fr; gap:10px; }
+.message-header-actions .btn-primary { display:flex; align-items:center; justify-content:center; gap:8px; box-sizing:border-box; width:100%; min-height:40px; padding:10px 16px; border:0; border-radius:999px; background:var(--ops-accent); color:#FFF; font-family:inherit; font-size:14px; font-weight:500; line-height:20px; cursor:pointer; text-decoration:none; white-space:nowrap; }
+.message-header-actions .btn-primary:hover { background:var(--ops-accent-hover); }
+.message-header-actions .btn-custom-send { background:#4CAF50; color:#000; }
+.message-header-actions .btn-custom-send:hover { background:#43A047; }
+.message-header-actions .system-messages summary { --system-messages-blue:#1565C0; background:transparent; color:var(--system-messages-blue); box-shadow:inset 0 0 0 1px currentColor; list-style:none; }
+.message-header-actions .system-messages summary:is(:hover, :focus-visible),
+.message-header-actions .system-messages[open] summary { background:color-mix(in srgb, currentColor 8%, transparent); }
+.message-header-actions .system-messages summary:focus-visible { outline:2px solid currentColor; outline-offset:2px; }
+@media(max-width:880px){ .message-header-actions { grid-auto-flow:row; } }
 .dropbtn:hover,.dropbtn:focus { background:transparent; color:#555; }
-@media(max-width:767px){ .header-actions { flex-direction: column; align-items: stretch; } .header-actions > div { display: flex; flex-direction: column; gap: 8px; } .btn-primary, .btn-custom-send { justify-content: center; font-size: 14px; padding: 10px 14px; } }
-@media(prefers-color-scheme:dark){ .btn-primary { background:var(--ops-accent); color:#FFF; } .btn-primary:hover { background:var(--ops-accent-hover); } }
+@media(max-width:767px){ .header-actions { flex-direction:column; align-items:stretch; } .message-header-actions { gap:8px; } .message-header-actions .btn-primary { padding-inline:14px; } }
 .msg-type { font-size: 0.8em; color: #777; font-weight: 400; display: block; }
 .dropdown { position: relative; display: inline-block; }
 .dropbtn { background: none; border: none; font-size: 1.2em; cursor: pointer; color: #777; padding: 5px 10px; }
 .dropdown-content { display: none; position: absolute; right: 0; background-color: #f9f9f9; min-width: 120px; box-shadow: 0px 8px 166px 0px rgba(0,0,0,0.2); z-index: 1; border-radius: 4px; }
 .dropdown-content a { color: black; padding: 12px 16px; text-decoration: none; display: block; font-size: 14px; }
 .dropdown-content a:hover { background-color: #f1f1f1; }
+.system-messages summary::-webkit-details-marker { display: none; }
+.system-messages-menu { position:absolute; inset:calc(100% + 4px) 0 auto; z-index:2; padding:4px; border-radius:12px; background:#F3F6FC; color:#191C20; box-shadow:0 2px 6px rgb(0 0 0 / 16%), 0 6px 16px rgb(0 0 0 / 12%); }
+.system-messages-menu a { display:flex; align-items:center; gap:12px; box-sizing:border-box; min-height:48px; padding:0 12px; border-radius:8px; color:inherit; font-size:14px; text-decoration:none; }
+.system-messages-menu a:is(:hover, :focus-visible) { background:color-mix(in srgb, currentColor 8%, transparent); }
+.system-messages-menu a:focus-visible { outline:2px solid #1565C0; outline-offset:-2px; }
 @media(prefers-color-scheme:dark){
+    .message-header-actions .btn-custom-send { background:#81C784; }
+    .message-header-actions .btn-custom-send:hover { background:#66BB6A; }
+    .message-header-actions .system-messages summary { --system-messages-blue:#90CAF9; }
+    .system-messages-menu { background:#252A34; color:#E6EAF4; box-shadow:0 2px 6px rgb(0 0 0 / 35%), 0 6px 16px rgb(0 0 0 / 30%); }
+    .system-messages-menu a:focus-visible { outline-color:#90CAF9; }
     .msg-type { color: #AAA; }
     .dropbtn { color: #BBB; }
     .dropbtn:hover,.dropbtn:focus { background: transparent; color: #E5E7EB; }
@@ -71,11 +88,19 @@ function toggleDropdown(btn) {
     if (menu) menu.classList.toggle('open');
 }
 document.addEventListener('click', function(event) {
+    const systemMessages = document.querySelector('.system-messages[open]');
+    if (systemMessages && !systemMessages.contains(event.target)) systemMessages.open = false;
     document.querySelectorAll('.dropdown-content.open').forEach(function(el) {
         if (!el.contains(event.target) && !el.previousElementSibling.contains(event.target)) {
             el.classList.remove('open');
         }
     });
+});
+document.querySelector('.system-messages')?.addEventListener('keydown', function(event) {
+    if (event.key !== 'Escape' || !this.open) return;
+    this.open = false;
+    this.querySelector('summary').focus();
+    event.stopPropagation();
 });
 """
 
@@ -101,11 +126,24 @@ def handle_request():
     can_create = can_create_messages(user)
     can_edit = can_edit_messages(user)
     can_delete = can_delete_messages(user)
-    admin_new = ('<a href="javascript:openDemoModePopup(\'messages\')" class="btn-primary"><i class="fa-solid fa-plus" style="margin-right:8px;"></i> New Message</a>' if demo else '<a href="/messages/new" class="btn-primary"><i class="fa-solid fa-plus" style="margin-right:8px;"></i> New Message</a>') if can_create else ""
+    admin_new = ""
+    if can_create:
+        new_href = "javascript:openDemoModePopup('messages')" if demo else "/messages/new"
+        admin_new = f'<a href="{new_href}" class="btn-primary"><i class="fa-solid fa-plus" aria-hidden="true"></i> New Message</a>'
     custom_send_button = ""
     if can_send:
         custom_href = "javascript:openDemoModePopup('messages')" if demo else "/messages/custom"
-        custom_send_button = f'<a href="{custom_href}" class="btn-custom-send message-send-entry"><i class="fa-solid fa-paper-plane" aria-hidden="true"></i> Send Custom Message</a>'
+        custom_send_button = f'<a href="{custom_href}" class="btn-primary btn-custom-send"><i class="fa-solid fa-paper-plane" aria-hidden="true"></i> Send Custom Message</a>'
+    system_messages = ""
+    if is_admin_user(user) and can_edit:
+        panic_href = "javascript:openDemoModePopup('messages')" if demo else "/messages/edit?system=panic"
+        system_messages = f"""
+        <details class="dropdown system-messages">
+            <summary class="btn-primary">Edit System Messages <i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
+            <div class="system-messages-menu">
+                <a href="{panic_href}"><i class="fa-solid fa-pen-to-square" aria-hidden="true"></i> Edit Panic Button</a>
+            </div>
+        </details>"""
     if rows:
         rendered = []
         for row in rows:
@@ -170,7 +208,8 @@ def handle_request():
         message_items = '<p style="text-align:center; color:#777; padding: 20px;">No messages</p>'
     content = f"""    <div class="header-actions">
         <h1>Messages</h1>
-        <div style="display:flex; gap:10px; align-items:center;">
+        <div class="message-header-actions">
+        {system_messages}
         {custom_send_button}
         {admin_new}
         </div>

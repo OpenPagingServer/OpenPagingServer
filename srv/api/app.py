@@ -22,6 +22,7 @@ from broadcasts import (
     safe_module_key,
     serialize_vendor_specific,
 )
+from srv import cap, cap_inbound
 from srv.web.app import (
     create_broadcast,
     db,
@@ -892,6 +893,50 @@ def send_custom_message():
     if not token_can_target_groups(token, group_id):
         return jsonify(error="Forbidden: one or more recipient groups are not accessible to this user"), 403
     return send_custom_message_payload(payload, token, module_id, sender, group_id)
+
+
+@app.route("/cap/<endpoint_id>", methods=["POST"])
+def receive_cap(endpoint_id):
+    token = require_token()
+    if not isinstance(token, dict):
+        return token
+    if not can_send_messages(token):
+        return jsonify(error="Forbidden"), 403
+    rate_response = enforce_api_send_rate_limits(token)
+    if rate_response is not None:
+        return rate_response
+    match = cap_inbound.INPUT_ID.fullmatch(endpoint_id)
+    if not match:
+        return jsonify(error="CAP inbound endpoint not found"), 404
+    cap_inbound.ensure_schema(execute)
+    row = cap_inbound.endpoint(query_all, match[1])
+    if not row or row["mode"] != "push" or not row["enabled"]:
+        return jsonify(error="CAP inbound endpoint not found"), 404
+    if request.args.getlist("group_id"):
+        return jsonify(error="Recipient groups are set by the CAP inbound endpoint"), 400
+    try:
+        groups = cap_inbound.configured_groups(query_all, row["group_ids"])
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 409
+    if not token_can_target_groups(token, groups):
+        return jsonify(error="Forbidden: one or more recipient groups are not accessible to this user"), 403
+    if request.mimetype not in {cap.CONTENT_TYPE, "application/cap+xml", "application/xml", "text/xml"}:
+        return jsonify(error="Expected CAP XML"), 415
+    request.max_content_length = cap.MAX_BODY
+    try:
+        kind, identifier, broadcast_id, created = cap_inbound.ingest(
+            request.get_data(cache=False), row, groups, db, ensure_message_vendor_schema, endpoints.log, user=token,
+        )
+    except cap.FilteredAlert as exc:
+        return jsonify(status="ignored", reason=str(exc)), 200
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    status = "duplicate"
+    if created:
+        status = "queued" if broadcast_id else ("cancelled" if kind == "Cancel" else "expired")
+    return jsonify(status=status, broadcast_id=broadcast_id or None, identifier=identifier), (
+        202 if created and broadcast_id else 200
+    )
 
 
 if __name__ == "__main__":

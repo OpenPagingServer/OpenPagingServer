@@ -1,6 +1,7 @@
 import base64
 import contextlib
 import hashlib
+import hmac
 import html
 import http.client
 import importlib.util
@@ -32,7 +33,7 @@ import xml.etree.ElementTree as ET
 import ast
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta as _timedelta
 from pathlib import Path, PurePosixPath
 
@@ -47,6 +48,7 @@ except Exception:
     def load_dotenv(*_args, **_kwargs):
         return False
 from active_broadcast_store import (
+    QUEUED_DELIVERY_PREFIX,
     RUNTIME_DIR,
     active_broadcast_stop_requested,
     clear_active_broadcast_stop_request,
@@ -58,19 +60,22 @@ from active_broadcast_store import (
     mark_active_broadcast_delivery,
     put_active_broadcast,
     request_active_broadcast_stop,
+    save_active_broadcast_recording,
+    stage_broadcast_delivery_groups,
 )
 from group_features import (
     all_recipients_disabled,
     apply_all_recipients_policy,
     fetch_group_rows,
+    recipient_group_ids,
     record_is_bell,
     record_is_immediate,
     regular_group_targets,
 )
 from srv import developer_log_message, developer_mode_enabled, developer_short_message
-from srv import web_widget
+from srv import cap, cap_endpoint, cap_inbound, save_to_file, web_widget
 from srv.bell_feature import read_bells_enabled
-from sip import wakeup, provisioning
+from sip import night_ringer, night_ringer_schedule, wakeup, provisioning
 from broadcasts import filter_message_markdown, public_message_values
 from tts import available_tts_voices, decode_tts_token, encode_tts_token, iter_tts_ffmpeg_chunks, silence_duration, split_audio_entries
 from multicastgatewayd import encode_local_source_packet
@@ -209,6 +214,7 @@ module_status_cache = {}
 module_status_tasks = {}
 module_sync_task_lock = threading.Lock()
 module_sync_thread = None
+module_sync_pending = False
 endpoint_package_cache_lock = threading.Lock()
 endpoint_package_info_cache = {}
 endpoint_package_list_cache = {}
@@ -228,6 +234,7 @@ multicast_rtp_runtime = None
 http_request_runtime = None
 service_monitor_runtime = None
 sound_card_runtime = None
+cap_feed_poller = None
 sound_card_input_frame_lock = threading.Lock()
 sound_card_input_frames = {}
 sound_card_capture_lock = threading.Lock()
@@ -268,7 +275,7 @@ class RateLimitExceeded(RuntimeError):
 
 
 def init(core_obj):
-    global core
+    global core, cap_feed_poller
     core = core_obj
     install_multicast_gateway_sendto_patch()
     try:
@@ -292,6 +299,10 @@ def init(core_obj):
     except Exception as exc:
         log(f"sound card schema init error: {exc}")
     ensure_builtin_modules_loaded()
+    if cap_feed_poller is None:
+        cap_feed_poller = cap_inbound.Poller(sip_query_all, sip_execute, get_dict_db_connection,
+                                            ensure_message_vendor_schema, log)
+        cap_feed_poller.start()
     schedule_module_sync()
     threading.Thread(target=start_ipc_server, daemon=True).start()
     threading.Thread(target=broadcast_watcher_loop, daemon=True).start()
@@ -911,6 +922,13 @@ def endpoint_package_info(bundle_path, extract_if_trusted=False):
     return dict(info)
 
 
+def endpoint_package_files():
+    if MODULE_STORE_DIR.is_dir():
+        for path in sorted(MODULE_STORE_DIR.iterdir()):
+            if path.suffix.lower() == ".opsepm" and path.is_file():
+                yield path
+
+
 def discover_endpoint_packages(extract_if_trusted=False):
     directory_signature = endpoint_package_directory_signature()
     cache_key = (extract_if_trusted, directory_signature)
@@ -919,11 +937,7 @@ def discover_endpoint_packages(extract_if_trusted=False):
         if cached is not None:
             return {name: dict(info) for name, info in cached.items()}
     modules = {}
-    if not MODULE_STORE_DIR.is_dir():
-        return modules
-    for path in sorted(MODULE_STORE_DIR.iterdir()):
-        if not path.is_file() or path.suffix.lower() != ".opsepm":
-            continue
+    for path in endpoint_package_files():
         try:
             info = endpoint_package_info(path, extract_if_trusted=extract_if_trusted)
         except Exception as exc:
@@ -959,7 +973,7 @@ def discover_endpoint_modules(extract_if_trusted=False):
     if not developer_mode_enabled() or not DEVELOPER_MODULE_DIR.is_dir():
         return modules
 
-    reserved = {"siptrunks", "sipspeakers", "sipatas", "sipconsoles", "dialplan", MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE, web_widget.MODULE}
+    reserved = {"siptrunks", "sipspeakers", "sipatas", "sipconsoles", "dialplan", MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE, cap.MODULE, save_to_file.MODULE, web_widget.MODULE, night_ringer.MODULE}
     reserved.update(name.casefold() for name, info in modules.items() if info.get("trusted"))
     for folder in sorted(DEVELOPER_MODULE_DIR.iterdir()):
         name = folder.name
@@ -1019,6 +1033,18 @@ SIP_TRUNK_TYPE_INBOUND_AUTH = "INBOUND_AUTH"
 SIP_TRUNK_TYPE_OUTBOUND_AUTH = "OUTBOUND_AUTH"
 SIP_OUTPUT_MODE_PAGE = "page"
 SIP_OUTPUT_MODE_TELEPHONE = "telephone"
+SIP_OUTPUT_MODE_SIMPLE = "simple"
+SIP_SIMPLE_LABEL = "Outbound SIMPLE Instant Message"
+SIP_SIMPLE_FIELDS = {
+    "shortmessage": "Short Message",
+    "longmessage": "Long Message",
+    "name": "Broadcast Name",
+    "image": "Image",
+    "icon": "Icon",
+    "color": "Color",
+    "font": "Font",
+    "priority": "Priority",
+}
 SIP_ANNOUNCEMENT_TIERS = (
     ("announcement_prompt", "Low / Normal", "preann.wav"),
     ("announcement_prompt_high", "High", "preann-high.wav"),
@@ -2994,6 +3020,22 @@ def http_request_row(row_id):
     return rows[0] if rows else None
 
 
+def http_request_template_transaction(template_id, statements):
+    conn = get_dict_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT id FROM `{HTTP_REQUEST_TEMPLATE_TABLE}` WHERE id=%s FOR UPDATE", (template_id,)
+            )
+            if not cur.fetchone():
+                raise ValueError("HTTP template not found.")
+            for sql, params in statements:
+                cur.execute(sql, params)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def http_request_rows_for_targets(targets):
     tokens = {str(target or "").strip() for target in targets or [] if str(target or "").strip()}
     rows = http_request_rows()
@@ -4431,6 +4473,9 @@ def ensure_siptrunks_schema():
                 "`allow_cid_override` TINYINT(1) NOT NULL DEFAULT 0, "
                 "`allow_cnam_override` TINYINT(1) NOT NULL DEFAULT 0, "
                 "`mode` VARCHAR(16) NOT NULL DEFAULT 'page', "
+                "`simple_template` TEXT DEFAULT NULL, "
+                "`simple_markdown` TINYINT(1) NOT NULL DEFAULT 0, "
+                "`simple_multiline` TINYINT(1) NOT NULL DEFAULT 0, "
                 "`amd_enabled` TINYINT(1) NOT NULL DEFAULT 0, "
                 "`amd_action` VARCHAR(16) NOT NULL DEFAULT 'hangup', "
                 "`amd_retry_limit` INT NOT NULL DEFAULT 0, "
@@ -4469,6 +4514,8 @@ def ensure_siptrunks_schema():
                 "prov_token": "prov_token CHAR(32) NULL UNIQUE",
                 "prov_mac": "prov_mac CHAR(12) NULL UNIQUE",
                 "prov_config": "prov_config TEXT NULL",
+                "prov_parent": "prov_parent INT NULL",
+                "prov_port": "prov_port TINYINT UNSIGNED NULL",
                 "prov_key_codes": "prov_key_codes TEXT NULL",
                 "direct_media": "direct_media TINYINT(1) NOT NULL DEFAULT 0",
                 "partition_ids": "partition_ids TEXT NULL",
@@ -4494,6 +4541,9 @@ def ensure_siptrunks_schema():
             for column, sql in trunk_additions.items():
                 if column not in trunk_columns:
                     cur.execute(f"ALTER TABLE `{SIP_TRUNK_TABLE}` ADD COLUMN {sql}")
+            cur.execute(f"SHOW INDEX FROM `{SIP_TRUNK_TABLE}` WHERE Key_name='prov_parent_port'")
+            if not cur.fetchone():
+                cur.execute(f"ALTER TABLE `{SIP_TRUNK_TABLE}` ADD UNIQUE KEY prov_parent_port (prov_parent,prov_port)")
             cur.execute("UPDATE `sip-trunks` SET prov_rotate_after=UNIX_TIMESTAMP()+86400 "
                         "WHERE prov_token IS NOT NULL AND password IS NOT NULL AND prov_rotate_after IS NULL")
             if "prov_template" not in trunk_columns:
@@ -4554,6 +4604,9 @@ def ensure_siptrunks_schema():
                 )
             output_columns = sip_table_columns(cur, SIP_OUTPUT_TABLE)
             output_additions = {
+                "simple_template": "`simple_template` TEXT DEFAULT NULL",
+                "simple_markdown": "`simple_markdown` TINYINT(1) NOT NULL DEFAULT 0",
+                "simple_multiline": "`simple_multiline` TINYINT(1) NOT NULL DEFAULT 0",
                 "name": "`name` VARCHAR(255) NOT NULL DEFAULT ''",
                 "trunk_id": "`trunk_id` INT NOT NULL DEFAULT 0",
                 "number": "`number` VARCHAR(255) NOT NULL DEFAULT ''",
@@ -4897,25 +4950,26 @@ def get_siptrunks_endpoint_status():
             }
         )
     for row in output_rows:
+        simple = row.get("mode") == SIP_OUTPUT_MODE_SIMPLE
         trunk_name = str(row.get("trunk_name") or f"Trunk {row.get('trunk_id')}")
         trunk_status = str(row.get("trunk_status") or "").strip()
         connected_server = str(row.get("connected_server") or "").strip()
         meta = trunk_name
-        if connected_server:
+        if connected_server and not simple:
             meta = f"{meta} - {connected_server}"
         endpoints.append(
             {
-                "id": f"number-{row.get('id')}",
-                "name": sip_output_row_name(row),
+                "id": f"{'simple' if simple else 'number'}-{row.get('id')}",
+                "name": (row["name"] or row["number"]) if simple else sip_output_row_name(row),
                 "address": str(row.get("number") or ""),
                 "model": meta,
                 "status": trunk_status if str(row.get("mode") or "").strip().lower() == SIP_OUTPUT_MODE_TELEPHONE else "",
-                "type": sip_output_row_type(row),
+                "type": SIP_SIMPLE_LABEL if simple else sip_output_row_type(row),
                 "direction": "Output",
                 "output_capable": True,
-                "bell_capable": True,
+                "bell_capable": not simple,
                 "available": True,
-                "capabilities": ["management", "sip", "output", "bells"],
+                "capabilities": ["management", "sip", "output"] + ([] if simple else ["bells"]),
             }
         )
     return {
@@ -5041,7 +5095,9 @@ def sip_play_stream_trigger(source_kind, source_value):
 
 
 def sip_dialplan_trigger(trigger_type, message_id, wakeup_trunk_id="", disa_frequency="",
-                         play_stream_kind="", play_stream_source=""):
+                         play_stream_kind="", play_stream_source="", *, disa_outbound=False, paging_mode="live"):
+    if trigger_type == "page" and paging_mode == "valet":
+        return "page:valet"
     if trigger_type in {"intercom","manualbell"}:
         return trigger_type + ":" + message_id
     if trigger_type == "message":
@@ -5050,9 +5106,14 @@ def sip_dialplan_trigger(trigger_type, message_id, wakeup_trunk_id="", disa_freq
         return "wakeup:" + (wakeup_trunk_id or wakeup.ORIGIN_TRUNK)
     if trigger_type == "playstream":
         return sip_play_stream_trigger(play_stream_kind, play_stream_source)
-    if trigger_type == "disa" and disa_frequency in {"2600", "2400"}:
-        return "disa:" + disa_frequency
-    if trigger_type in {"page", "panic", "#testtone", "#echotest", "disa"}:
+    if trigger_type == "disa":
+        trigger = "disa"
+        if disa_frequency in {"2600", "2400"}:
+            trigger += ":" + disa_frequency
+        if disa_outbound:
+            trigger += ":outbound"
+        return trigger
+    if trigger_type in {"page", "panic", "#testtone", "#echotest"}:
         return trigger_type
     return "page"
 
@@ -5069,16 +5130,20 @@ def sip_split_dialplan_trigger(value):
         return "playstream", value.split(":", 1)[1]
     if value == "wakeup" or value.startswith("wakeup:"):
         return "wakeup", value.partition(":")[2] or wakeup.ORIGIN_TRUNK
-    if value in {"disa:2600", "disa:2400"}:
-        return "disa", value.partition(":")[2]
-    if value in {"page", "panic", "#testtone", "#echotest", "disa"}:
+    if value == "disa" or value.startswith("disa:"):
+        frequency, _ = sip_routes.disa_options(value.partition(":")[2])
+        return "disa", frequency
+    if value in {"page", "panic", "#testtone", "#echotest"}:
         return value, ""
     return "page", ""
 
 
 def sip_form_frame(body):
     return (
-        "<style>body{font-family:var(--ops-ui-font, Tahoma,sans-serif);margin:0;padding:20px;color:#202124;background:#fff}"
+        "<style>.input-group-picker summary{display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer}"
+        ".input-group-picker summary::after{content:\"\";width:.45em;height:.45em;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg)}"
+        ".input-group-picker[open] summary::after{transform:rotate(225deg)}"
+        "body{font-family:var(--ops-ui-font, Tahoma,sans-serif);margin:0;padding:20px;color:#202124;background:#fff}"
         ".control:focus-visible,button:focus-visible,.md-checkbox-container input:focus-visible + .md-checkmark{outline:2px solid var(--ops-accent);outline-offset:2px}"
         ".sip-partitions .dropdown-panel{position:static;margin-top:6px}.sip-partitions summary{overflow-wrap:anywhere;display:flex;justify-content:space-between;align-items:center;gap:12px}.row,#answerOptions{min-width:0}"
         ".sip-partitions summary:after{content:'';width:7px;height:7px;flex:none;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg);margin-right:4px}"
@@ -5135,8 +5200,19 @@ def sip_dialplan_fields(values):
     return f"""<div class="row"><label>Name</label><input class="control" name="name" value="{h(values["name"])}" required></div>
 <div class="row"><label>Extension</label><input class="control short-control" name="extension" id="extension" value="{h(values["extension"])}" required pattern="[0-9*#]*" inputmode="tel"></div>
 <div class="row"><label>Trigger</label><select class="control" name="trigger_type" id="triggerType">{trigger_options}</select></div>
+<div class="row trigger-extra" id="pagingModeRow">
+  <label for="pagingMode">Paging Mode</label>
+  <select class="control" name="paging_mode" id="pagingMode">
+    <option value="live">Live</option>
+    <option value="valet"{" selected" if values.get("paging_mode") == "valet" else ""}>Valet</option>
+  </select>
+</div>
 {routing_fields(values)}
 {values.get("bell_fields","")}
+<label class="switch-row" id="disaOutboundRow" style="display:none">
+  <input type="checkbox" name="disa_outbound" value="1" id="disaOutbound" style="width:auto"{" checked" if values.get("disa_outbound") else ""}>
+  <span>Allow outbound routes in the caller's accessible partitions</span>
+</label>
 <label class="switch-row" id="disaSupervisionRow" style="display:none">
   <input type="checkbox" name="disa_supervision" value="1" id="disaSupervision" style="width:auto"{" checked" if values.get("disa_supervision") else ""}>
   <span>Enable inband answer supervision</span>
@@ -5185,6 +5261,7 @@ const groupChecks = Array.from(document.querySelectorAll('.group-check'));
 const groupSummary = document.getElementById('groupSummary');
 function syncTrigger() {{
   const value = triggerType.value;
+  document.getElementById('pagingModeRow').style.display = value === 'page' ? 'grid' : 'none';
   document.getElementById('intercomOptions').hidden = value !== 'intercom';
   document.getElementById('bellOptions').hidden = value !== 'manualbell';
   document.querySelector('[name=bell_schedule]').required = value === 'manualbell';
@@ -5214,6 +5291,8 @@ function syncPlayStreamSource() {{
 function syncDisaSupervision() {{
   const isDisa = triggerType.value === 'disa';
   const enabled = isDisa && disaSupervision.checked;
+  document.getElementById('disaOutboundRow').style.display = isDisa ? 'flex' : 'none';
+  document.getElementById('disaOutbound').disabled = !isDisa;
   document.getElementById('disaSupervisionRow').style.display = isDisa ? 'flex' : 'none';
   document.getElementById('disaFrequencyRow').style.display = enabled ? 'grid' : 'none';
   disaSupervision.disabled = !isDisa;
@@ -5916,7 +5995,7 @@ def partitions():
 
 
 def speakers():
-    return sip_query_all(f"SELECT t.id,t.name,t.username,t.auth,t.status,t.device_kind,t.prov_template,t.prov_audio,t.speaker_delay,t.answer_method,t.mute_mic,d.extension,d.intercom_only "
+    return sip_query_all(f"SELECT t.id,t.name,t.username,t.auth,t.status,t.device_kind,t.prov_template,t.prov_audio,t.prov_parent,t.prov_port,t.speaker_delay,t.answer_method,t.mute_mic,d.extension,d.intercom_only "
                          f"FROM `sip-trunks` t LEFT JOIN `{SIP_DIALPLAN_TABLE}` d ON d.speaker_id=t.id "
                          "WHERE t.speaker_delay IS NOT NULL ORDER BY t.name")
 
@@ -5965,7 +6044,7 @@ def route_values(form, prefix=""):
 
 def route_exists(number, selected, priority, exclude=0):
     return sip_query_all(f"SELECT id FROM `{SIP_DIALPLAN_TABLE}` WHERE extension=%s AND FIND_IN_SET(partition_id,%s) "
-                         "AND priority=%s AND id<>%s AND COALESCE(parent_id,0)<>%s",
+                         "AND (priority=%s OR `trigger` LIKE 'nightringer:%%') AND id<>%s AND COALESCE(parent_id,0)<>%s",
                          (number, ",".join(selected), priority, exclude, exclude or -1))
 
 
@@ -6069,7 +6148,7 @@ def remove_speaker_route(cur, key):
 
 def intercom_value(form):
     ids = set(form.getlist("recipient"))
-    if not ids or not ids <= {str(r["id"]) for r in speakers()}:
+    if not ids or not ids <= {str(r["id"]) for r in speakers() if r["prov_port"] != 0}:
         raise ValueError("Select at least one SIP speaker.")
     result = ("private:" if form.get("isolate") else "open:") + ",".join(sorted(ids))
     if len(result) > 2038:
@@ -6126,7 +6205,7 @@ def routing_fields(row):
     if "recipient" in row:
         ids = row["recipient"]
         mode = "private" if row.get("isolate") else "open"
-    checks = "".join(choice("recipient", r["id"], f'{r["name"]} ({r["username"]})', str(r["id"]) in ids.split(",")) for r in speakers())
+    checks = "".join(choice("recipient", r["id"], f'{r["name"]} ({r["username"]})', str(r["id"]) in ids.split(",")) for r in speakers() if r["prov_port"] != 0)
     isolate = choice("isolate", 1, "Do not allow recipients to hear each other", mode == "private")
     return route_fields(row) + f'<section id="intercomOptions" hidden><div class="row"><label>Recipients</label><div class="sip-choices">{checks or "Add a SIP speaker first."}</div>{isolate}</div></section>'
 
@@ -6147,6 +6226,71 @@ def remove_speaker_from_broadcast_groups(cur, key, module):
                 cur.execute(f"UPDATE `groups` SET `{column}`=%s WHERE id=%s", (remaining, group["id"]))
 
 
+def remove_sip_device_routes(cur, key, module=None):
+    cur.execute(f"SELECT id FROM `{SIP_DIALPLAN_TABLE}` WHERE `trigger` LIKE 'intercom:%%' "
+                "AND FIND_IN_SET(%s,SUBSTRING_INDEX(`trigger`,':',-1)) AND speaker_id IS NULL AND parent_id IS NULL", (key,))
+    if cur.fetchone():
+        raise ValueError("Remove this endpoint from intercom extensions first.")
+    remove_speaker_route(cur, key)
+    if module:
+        remove_speaker_from_broadcast_groups(cur, key, module)
+
+
+def delete_sip_device(cur, key, module=None):
+    remove_sip_device_routes(cur, key, module)
+    cur.execute("DELETE FROM `sip-trunks` WHERE id=%s", (key,))
+
+
+def save_ata_ports(cur, key, fields, extensions, partitions, priority, intercom_only, reset_credentials):
+    name, username, _, delay, direct, access, method, mute, kind = fields
+    cur.execute("SELECT id,prov_port FROM `sip-trunks` WHERE prov_parent=%s ORDER BY prov_port FOR UPDATE", (key,))
+    existing = {port["prov_port"]: port["id"] for port in cur.fetchall()}
+    assigned = {port: extension for port, extension in enumerate(extensions, 1) if extension}
+    for port in existing.keys() - assigned.keys():
+        delete_sip_device(cur, existing[port], DEVICE_MODULE[kind])
+    ids = {port: existing[port] for port in existing.keys() & assigned.keys()}
+    if 1 in assigned:
+        ids[1] = key
+        cur.execute("UPDATE `sip-trunks` SET prov_port=1 WHERE id=%s", (key,))
+    else:
+        remove_sip_device_routes(cur, key, DEVICE_MODULE[kind])
+        cur.execute("UPDATE `sip-trunks` SET prov_port=0,password=NULL,prov_rotate_after=NULL,"
+                    "prov_grace=NULL,prov_grace_until=NULL WHERE id=%s", (key,))
+    routes = {}
+    for port, trunk_id in ids.items():
+        cur.execute(f"SELECT id,extension,passcode FROM `{SIP_DIALPLAN_TABLE}` WHERE speaker_id=%s", (trunk_id,))
+        route = cur.fetchone() or {}
+        routes[port] = route
+        if route and route["extension"] != assigned[port]:
+            cur.execute(f"UPDATE `{SIP_DIALPLAN_TABLE}` SET extension=%s WHERE id=%s OR parent_id=%s",
+                        (f'~{route["id"]}', route["id"], route["id"]))
+    for port, extension in assigned.items():
+        port_name = name if port == 1 else f"{name} (FXS port {port})"
+        trunk_id = ids.get(port)
+        if port > 1 and trunk_id:
+            cur.execute("UPDATE `sip-trunks` SET name=%s,speaker_delay=%s,direct_media=%s,partition_ids=%s WHERE id=%s",
+                        (port_name, delay, direct, access, trunk_id))
+            if reset_credentials:
+                cur.execute("UPDATE `sip-trunks` SET password=NULL,prov_rotate_after=NULL,prov_grace=NULL,prov_grace_until=NULL "
+                            "WHERE id=%s", (trunk_id,))
+        elif port > 1:
+            port_user = f"{username}-{port}"
+            cur.execute("SELECT id FROM `sip-trunks` WHERE username=%s", (port_user,))
+            if cur.fetchone():
+                raise ValueError(f"The SIP username for FXS port {port} is already in use.")
+            cur.execute("INSERT INTO `sip-trunks` (name,username,speaker_delay,direct_media,partition_ids,"
+                        "answer_method,mute_mic,device_kind,auth,trunk_type,ipaddr,prov_parent,prov_port) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'USERPASS','INBOUND_AUTH','0.0.0.0',%s,%s)",
+                        (port_name, port_user, delay, direct, access, method, mute, kind, key, port))
+            trunk_id = cur.lastrowid
+        route = routes.get(port, {})
+        save_route(cur, partitions, priority, port_name, extension, None, f"intercom:open:{trunk_id}",
+                   route.get("passcode"), trunk_id, route.get("id"))
+        cur.execute(f"UPDATE `{SIP_DIALPLAN_TABLE}` SET intercom_only=%s WHERE speaker_id=%s", (intercom_only, trunk_id))
+        if intercom_only:
+            remove_speaker_from_broadcast_groups(cur, trunk_id, DEVICE_MODULE[kind])
+
+
 def save_speaker(form, row, username, name, kind="speaker", template_id=None, root_url=None):
     console = kind in {"phone", "consoleata"}
     if console and (not form.get("auto") or username != form.get("extension","").strip()
@@ -6155,12 +6299,15 @@ def save_speaker(form, row, username, name, kind="speaker", template_id=None, ro
     delay = 0 if console else int(form.get("delay") or 0)
     password = form.get("password") or row.get("password")
     token = None
+    port_extensions = None
     if template_id:
         import secrets
         template = provisioning.templates().get(template_id)
         if not template or template["kind"] != kind:
             raise ValueError("Provisioning module unavailable.")
         mac, config = template["parse"](form)
+        if kind == "ata" and template.get("port_extensions"):
+            port_extensions = json.loads(config)["extensions"]
         token = row.get("prov_token")
         password = None
         if not token or mac != row.get("prov_mac"):
@@ -6177,9 +6324,10 @@ def save_speaker(form, row, username, name, kind="speaker", template_id=None, ro
     mute = int(kind == "speaker" and bool(form.get("mute_mic")))
     access = sip_access(form)
     direct = int(bool(form.get("direct_media")))
-    if form.get("auto"):
-        number = form.get("extension", "").strip()
+    if port_extensions is not None or form.get("auto"):
         partition, priority = route_values(form)
+    if port_extensions is None and form.get("auto"):
+        number = form.get("extension", "").strip()
         if not re.fullmatch(r"[0-9*#]{1,100}", number):
             raise ValueError("Enter an extension using digits, * or #.")
     with dialplan_write() as cur:
@@ -6187,24 +6335,19 @@ def save_speaker(form, row, username, name, kind="speaker", template_id=None, ro
         if cur.fetchone():
             raise ValueError("This username is already assigned to another device or trunk.")
         if token and row:
-            cur.execute("SELECT prov_token,password,name,answer_method,prov_template,prov_config,prov_root,prov_key_codes "
-                        "FROM `sip-trunks` WHERE id=%s FOR UPDATE", (row["id"],))
+            cur.execute("SELECT prov_token,password,name,answer_method,prov_template,prov_config,prov_root,prov_key_codes,"
+                        "prov_sip_target FROM `sip-trunks` WHERE id=%s FOR UPDATE", (row["id"],))
             current = cur.fetchone()
             if not current or current["prov_token"] != row.get("prov_token"):
-                raise ValueError("The provisioning details changed. Reopen the console.")
+                raise ValueError("The provisioning details changed. Reopen the device.")
             if template.get("lock_model") and json.loads(current["prov_config"])["model"] != json.loads(config)["model"]:
                 raise ValueError("The model cannot be changed after provisioning.")
             if token == current["prov_token"]:
                 password = current["password"]
-                previous = (current["name"], current["answer_method"], current["prov_template"],
-                            current["prov_config"], current["prov_root"])
-                if password and template.get("check_sync") and previous != (name, method, template_id, config, root_url):
-                    cur.execute("UPDATE `sip-trunks` SET prov_sync_due=0,prov_sync_user=COALESCE(prov_sync_user,username) "
-                                "WHERE id=%s", (row["id"],))
         if token:
             cur.execute("SELECT id FROM `sip-trunks` WHERE prov_mac=%s AND id<>%s", (mac, row.get("id",0)))
             if cur.fetchone():
-                raise ValueError("This MAC address is already assigned to another console.")
+                raise ValueError("This MAC address is already assigned to another device.")
         fields = (name, username, password, delay, direct, access, method, mute, kind)
         if row:
             key = row["id"]
@@ -6218,11 +6361,20 @@ def save_speaker(form, row, username, name, kind="speaker", template_id=None, ro
         if token:
             if token != row.get("prov_token"):
                 cur.execute("UPDATE `sip-trunks` SET prov_sip_target=NULL,prov_peer=NULL,prov_rotate_after=NULL,prov_grace=NULL,prov_grace_until=NULL,prov_push=NULL,prov_audio=NULL,prov_sync_user=NULL,prov_sync_due=NULL WHERE id=%s", (key,))
-            from sip import phone_keys
-            codes = phone_keys.key_codes(form, config, current["prov_key_codes"] if row else None) if console else None
+            codes = provisioning.phone_key_codes(form, config, current["prov_key_codes"] if row else None) if console else None
+            if (row and token == current["prov_token"] and template.get("check_sync")
+                    and (password or (port_extensions and current["prov_sip_target"]))):
+                previous = (current["name"], current["answer_method"], current["prov_template"],
+                            current["prov_config"], current["prov_root"], current["prov_key_codes"])
+                if previous != (name, method, template_id, config, root_url, codes):
+                    cur.execute("UPDATE `sip-trunks` SET prov_sync_due=0,prov_sync_user=COALESCE(prov_sync_user,username) "
+                                "WHERE id=%s", (key,))
             cur.execute("UPDATE `sip-trunks` SET prov_mac=%s,prov_token=%s,prov_config=%s,prov_template=%s,prov_root=%s,prov_key_codes=%s WHERE id=%s",
                         (mac, token, config, template_id, root_url, codes, key))
-        if form.get("auto"):
+        if port_extensions is not None:
+            save_ata_ports(cur, key, fields, port_extensions, partition, priority,
+                           int(bool(form.get("intercom_only"))), token != row.get("prov_token"))
+        elif form.get("auto"):
             cur.execute(f"SELECT id,passcode FROM `{SIP_DIALPLAN_TABLE}` WHERE speaker_id=%s", (key,))
             route = cur.fetchone() or {}
             primary_id = save_route(cur, partition, priority, name, number, None, f"intercom:open:{key}",
@@ -6277,8 +6429,17 @@ def manage_sip_device(kind, key, action, request, page, user, template_id=None):
         if not rows or (not partition and (rows[0]["speaker_delay"] is None or rows[0]["device_kind"] != kind)):
             return page(title, "Endpoint not found.", "endpoints", user, status=404)
         row = rows[0]
+        if row.get("prov_parent"):
+            if action == "delete":
+                return page(title, "To remove this port, edit the ATA and clear its extension.", "endpoints", user, status=400)
+            key = str(row["prov_parent"])
+            parents = sip_query_all("SELECT * FROM `sip-trunks` WHERE id=%s AND device_kind='ata'", (key,))
+            if not parents:
+                return page(title, "ATA not found.", "endpoints", user, status=404)
+            row = parents[0]
         template_id = row.get("prov_template")
     template = provisioning.templates().get(template_id) if template_id else None
+    per_port = kind == "ata" and template and template.get("port_extensions")
     if template_id and action != "delete":
         if not template or template["kind"] != kind:
             return page(title, "Enable the endpoint provisioning module to edit this device.", "endpoints", user, status=409)
@@ -6306,7 +6467,7 @@ def manage_sip_device(kind, key, action, request, page, user, template_id=None):
         try:
             if form.get("reprovision") and key and action == "edit" and template and template.get("check_sync"):
                 provisioning.request_sync(key)
-                notice = "Reprovision request sent to the phone."
+                notice = "Reprovision request sent to the ATA." if per_port else "Reprovision request sent to the phone."
             elif action == "delete":
                 if partition:
                     if key == "1" or sip_query_all("SELECT id FROM sip_outbound_routes WHERE FIND_IN_SET(%s,partition_ids)", (key,)) or sip_query_all(f"SELECT id FROM `{SIP_DIALPLAN_TABLE}` WHERE partition_id=%s UNION SELECT id FROM `sip-trunks` WHERE FIND_IN_SET(%s,partition_ids)", (key,key)):
@@ -6314,11 +6475,11 @@ def manage_sip_device(kind, key, action, request, page, user, template_id=None):
                     sip_execute("DELETE FROM sip_partitions WHERE id=%s", (key,))
                 else:
                     with dialplan_write() as cur:
-                        cur.execute(f"SELECT id FROM `{SIP_DIALPLAN_TABLE}` WHERE `trigger` LIKE 'intercom:%%' AND FIND_IN_SET(%s,SUBSTRING_INDEX(`trigger`,':',-1)) AND speaker_id IS NULL AND parent_id IS NULL", (key,))
-                        if cur.fetchone():
-                            raise ValueError("Remove this speaker from intercom extensions first.")
-                        remove_speaker_route(cur, key)
-                        cur.execute("DELETE FROM `sip-trunks` WHERE id=%s", (key,))
+                        cur.execute("SELECT id FROM `sip-trunks` WHERE id=%s FOR UPDATE", (key,))
+                        cur.execute("SELECT id FROM `sip-trunks` WHERE prov_parent=%s ORDER BY prov_port FOR UPDATE", (key,))
+                        for port in cur.fetchall():
+                            delete_sip_device(cur, port["id"], DEVICE_MODULE[kind])
+                        delete_sip_device(cur, key, DEVICE_MODULE[kind] if kind == "ata" and template_id else None)
             elif not name or len(name) > 100:
                 raise ValueError("Enter a name of up to 100 characters.")
             elif partition:
@@ -6332,7 +6493,8 @@ def manage_sip_device(kind, key, action, request, page, user, template_id=None):
                 token = save_speaker(form, row, username, name, kind, template_id, request.url_root)
                 if token and token != row.get("prov_token"):
                     session.pop(session_key, None)
-                    body = f"""<div class="grid surface"><strong>{h(name)} · {h(username)}</strong>
+                    heading = h(name) if per_port else f"{h(name)} · {h(username)}"
+                    body = f"""<div class="grid surface"><strong>{heading}</strong>
 {provisioning.urls(request, template)}
 <button onclick="parent.postMessage({{type:'ops-endpoint-saved'}},location.origin)">Done</button></div>"""
                     response = page(title, sip_form_frame(body), "endpoints", user)
@@ -6353,11 +6515,17 @@ def manage_sip_device(kind, key, action, request, page, user, template_id=None):
     if error:
         body += f'<div class="error" role="alert">{h(error)}</div>'
     if action == "delete":
-        body += f'<p>Delete {h(name)}?</p><button class="danger">Delete</button>'
+        detail = "<p>This also removes the ATA's port extensions.</p>" if kind == "ata" and template_id else ""
+        body += f'<p>Delete {h(name)}?</p>{detail}<button class="danger">Delete</button>'
     else:
         body += f'<div class="row"><label>Name</label><input class="control" name="name" value="{h(name)}" maxlength="100" required></div>'
         if not partition:
-            routes = sip_query_all(f"SELECT * FROM `{SIP_DIALPLAN_TABLE}` WHERE speaker_id=%s", (key,)) if key else []
+            if key and per_port:
+                routes = sip_query_all(
+                    f"SELECT d.* FROM `{SIP_DIALPLAN_TABLE}` d JOIN `sip-trunks` t ON t.id=d.speaker_id "
+                    "WHERE t.id=%s OR t.prov_parent=%s ORDER BY t.prov_port,t.id", (key, key))
+            else:
+                routes = sip_query_all(f"SELECT * FROM `{SIP_DIALPLAN_TABLE}` WHERE speaker_id=%s", (key,)) if key else []
             route = form or (routes[0] if routes else {})
             auto = form.get("auto") if form else not key or routes
             auto_control = '<input type="hidden" name="auto" value="1">' if console else choice("auto",1,"Add Intercom Extension",auto)
@@ -6374,6 +6542,9 @@ def manage_sip_device(kind, key, action, request, page, user, template_id=None):
                 body += extension_control
                 extension_control = ""
                 delay_control = ""
+            elif per_port:
+                body += f'<input type="hidden" name="username" value="{h(username or "")}">'
+                extension_control = auto_control = ""
             else:
                 body += f'<div class="row"><label>Username</label><input class="control" name="username" value="{h(username or "")}" readonly></div>'
             from srv.web import password_field
@@ -6417,17 +6588,107 @@ box.onchange=()=>fields.hidden=fields.disabled=!box.checked;box.onchange()}})()<
             if kind == "consoleata":
                 body += """<script>const ext=document.querySelector("[name=extension]");
 ext.oninput=()=>document.querySelector("[name=username]").value=ext.value;ext.oninput()</script>"""
-            elif not console:
+            elif not console and not per_port:
                 body += """<script>const box=document.querySelector('[name=auto]'), fields=document.querySelector('fieldset');
 box.onchange=()=>fields.hidden=fields.disabled=!box.checked;box.onchange()</script>"""
         body += "<button>Save</button>" if key else "<button>Add</button>"
         if key and template and template.get("check_sync"):
-            body += '<button type="submit" name="reprovision" value="1" formnovalidate>Reprovision phone</button>'
+            device = "ATA" if per_port else "phone"
+            body += f'<button type="submit" name="reprovision" value="1" formnovalidate>Reprovision {device}</button>'
     response = page(title, sip_form_frame(body + "</form>"), "endpoints", user)
     if not partition and hasattr(response, "headers"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
+
+
+def sip_simple_form(request, page, user, row=None, action=""):
+    from srv.web.pages.messages.form_common import (
+        MESSAGE_FORM_SCRIPT, MESSAGE_FORM_STYLE, message_variable_field_html, message_variable_guide_html,
+    )
+    from srv.web.pages.messages.recipients import recipient_groups
+
+    if action == "delete":
+        if request.method == "POST":
+            sip_execute(f"DELETE FROM `{SIP_OUTPUT_TABLE}` WHERE id=%s AND mode=%s", (row["id"], SIP_OUTPUT_MODE_SIMPLE))
+            return sip_endpoint_saved(request, page, user)
+        body = f'<form method="post" class="grid surface"><p class="meta">Delete {h(row["name"] or row["number"])}?</p><button class="danger" type="submit">Delete Endpoint</button></form>'
+        return page(SIP_SIMPLE_LABEL, sip_form_frame(body), "endpoints", user)
+
+    trunks = {str(item["id"]): item for item in sip_trunk_output_choices()}
+    destination = str(row["number"] if row else "")
+    trunk_id = str(row["trunk_id"] if row else "")
+    template = row["simple_template"] if row and row["simple_template"] is not None else "{longmessage}"
+    markdown = bool(row and row.get("simple_markdown"))
+    multiline = bool(row and row.get("simple_multiline"))
+    audience = (row or {}).get("message_audience") or "internal"
+    error = ""
+    if request.method == "POST":
+        destination = request.form.get("destination", "").strip()
+        trunk_id = request.form.get("trunk_id", "")
+        template = request.form.get("simple_template", "{longmessage}")
+        markdown = request.form.get("simple_markdown") == "1"
+        multiline = request.form.get("simple_multiline") == "1"
+        audience = "public" if request.form.get("message_audience") == "public" else "internal"
+        values = (destination, trunk_id, template, int(markdown), int(multiline), audience)
+        if not destination or len(destination) > 255 or re.search(r"[\s<>\x00-\x1f\x7f]", destination):
+            error = "Enter a valid destination."
+        elif trunk_id not in trunks:
+            error = "Choose a valid SIP trunk."
+        elif row:
+            sip_execute(
+                f"UPDATE `{SIP_OUTPUT_TABLE}` SET number=%s, trunk_id=%s, simple_template=%s, "
+                "simple_markdown=%s, simple_multiline=%s, message_audience=%s WHERE id=%s AND mode=%s",
+                (*values, row["id"], SIP_OUTPUT_MODE_SIMPLE),
+            )
+            return sip_endpoint_saved(request, page, user)
+        else:
+            sip_execute(
+                f"INSERT INTO `{SIP_OUTPUT_TABLE}` "
+                "(number, trunk_id, simple_template, simple_markdown, simple_multiline, message_audience, mode) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (*values, SIP_OUTPUT_MODE_SIMPLE),
+            )
+            return sip_endpoint_saved(request, page, user)
+    trunk_options = '<option value="">Choose a SIP trunk</option>' + "".join(
+        f'<option value="{h(key)}"{" selected" if key == trunk_id else ""}>{h(siptrunks_row_name(item))}</option>'
+        for key, item in trunks.items()
+    )
+    template_field = message_variable_field_html(
+        "simple_template", "Template",
+        f'<textarea class="control" id="simple_template" name="simple_template" rows="5">{h(template)}</textarea>',
+    )
+    choices = "".join(
+        f'<button type="button" class="message-variable-choice" onclick="insertVariableSnippet(\'{{{key}}}\')">{label}</button>'
+        for key, label in SIP_SIMPLE_FIELDS.items()
+    )
+    body = f"""
+<style>{MESSAGE_FORM_STYLE}</style>
+{f'<div class="error">{h(error)}</div>' if error else ''}
+<form method="post" class="grid surface">
+<div class="row"><label for="destination">Destination</label><input class="control" id="destination" name="destination" value="{h(destination)}" maxlength="255" required></div>
+<div class="row"><label for="trunk_id">SIP Trunk</label><select class="control" id="trunk_id" name="trunk_id" required>{trunk_options}</select></div>
+{template_field}
+<div class="row"><label for="simple_markdown">Markdown mode</label>
+<select class="control" id="simple_markdown" name="simple_markdown">
+<option value="0">Strip markdown (text/plain)</option>
+<option value="1"{" selected" if markdown else ""}>Send markdown data (text/markdown)</option>
+</select></div>
+<div class="row"><label for="simple_multiline">Line breaks</label>
+<select class="control" id="simple_multiline" name="simple_multiline">
+<option value="0">Consolidate into one line</option>
+<option value="1"{" selected" if multiline else ""}>Send as multiple lines</option>
+</select></div>
+<div class="row"><label for="simple_message_audience">Message Audience</label>
+<select class="control" id="simple_message_audience" name="message_audience">
+<option value="internal">Internal (Main)</option>
+<option value="public"{" selected" if audience == "public" else ""}>Public</option>
+</select></div>
+<button type="submit">{'Save' if row else 'Add'}</button>
+</form>
+{message_variable_guide_html(choices, recipient_groups=recipient_groups(user))}
+<script>{MESSAGE_FORM_SCRIPT}</script>"""
+    return page(SIP_SIMPLE_LABEL, sip_form_frame(body), "endpoints", user)
 
 
 class BuiltinSipTrunksWeb:
@@ -6446,6 +6707,7 @@ class BuiltinSipTrunksWeb:
                 "description": "Trunk Open Paging Server into a VoIP server or ITSP. Does not require SIP/RTP to be open to the internet on this server.",
             },
             "number": {"label": "Outbound Dial", "description": "Send broadcasts to any phone number or extension over a SIP trunk. Such as cellphones, POTS telephones, zone controllers, page groups, and more. Use outbound dial endpoints in any group."},
+            "simple": {"label": SIP_SIMPLE_LABEL, "description": "Send outbound instant messages to supported devices for visual broadcasts"},
         }
 
     def render_message_vendor_specific(self, value="", field_name="", context=None):
@@ -6482,6 +6744,8 @@ class BuiltinSipTrunksWeb:
         ensure_siptrunks_schema()
         if form_type not in self.forms():
             return page("Endpoint Form", "Unknown endpoint type.", "endpoints", user, status=404)
+        if form_type == "simple":
+            return sip_simple_form(request, page, user)
         if form_type == "route":
             return outbound_route_form("", "", request, page, user)
         if form_type.startswith("prov_"):
@@ -6500,6 +6764,7 @@ class BuiltinSipTrunksWeb:
             "auth": {"name": "", "username": "", "password": "", "ipaddr": "0.0.0.0"},
             "outbound": sip_outbound_trunk_form_values(),
             "dialplan": {"name": "", "extension": "", "group": "", "trigger_type": "page", "message_id": "", "wakeup_trunk_id": "",
+                         "paging_mode": "live",
                          "play_stream_kind": "network", "play_stream_source": "",
                          "require_passcode": "", "passcode": "", "disa_supervision": "", "disa_frequency": "2600"},
             "number": sip_number_form_values(),
@@ -6667,6 +6932,7 @@ class BuiltinSipTrunksWeb:
                 values["group"] = sip_clean_groups(values["group"] or request.form.getlist("group_item"))
                 values["passcode"] = values["passcode"].upper() if values["require_passcode"] == "1" else ""
                 values["disa_supervision"] = bool(request.form.get("disa_supervision"))
+                values["disa_outbound"] = request.form.get("disa_outbound") == "1"
                 values["play_stream_source"] = request.form.get(
                     "play_stream_linein" if values["play_stream_kind"] == "linein" else "play_stream_source", ""
                 ).strip()
@@ -6680,6 +6946,8 @@ class BuiltinSipTrunksWeb:
                     trigger = sip_dialplan_trigger(
                         values["trigger_type"], values["message_id"], values["wakeup_trunk_id"], disa_frequency,
                         values["play_stream_kind"], values["play_stream_source"],
+                        disa_outbound=values["disa_outbound"],
+                        paging_mode=values["paging_mode"],
                     )
                 except ValueError as exc:
                     trigger = ""
@@ -6769,20 +7037,32 @@ class BuiltinSipTrunksWeb:
         if kind == "transparent" and row_id.isdigit() and action in {"edit", "delete"}:
             from srv.web.pages.sip_transparent import render_profile
             return render_profile(request, page, user, row_id, action)
-        if action not in {"edit", "delete"} or kind not in {"trunk", "dialplan", "number"} or not row_id.isdigit():
+        if action not in {"edit", "delete"} or kind not in {"trunk", "dialplan", "number", "simple"} or not row_id.isdigit():
             return page("Endpoint Action", "<h1>Invalid endpoint action</h1>", "endpoints", user, status=400)
         table = SIP_TRUNK_TABLE if kind == "trunk" else SIP_DIALPLAN_TABLE if kind == "dialplan" else SIP_OUTPUT_TABLE
         rows = sip_query_all(f"SELECT * FROM `{table}` WHERE id=%s LIMIT 1", (row_id,))
         if not rows:
             return page("Endpoint Action", "<h1>Endpoint not found</h1>", "endpoints", user, status=404)
         row = rows[0]
+        if kind == "dialplan" and str(row.get("trigger") or "").startswith("nightringer:"):
+            return page("Endpoint Action", "Endpoint not found.", "endpoints", user, status=404)
+        if table == SIP_OUTPUT_TABLE and (row.get("mode") == SIP_OUTPUT_MODE_SIMPLE) != (kind == "simple"):
+            return page("Endpoint Action", "<h1>Endpoint not found</h1>", "endpoints", user, status=404)
+        if kind == "simple":
+            return sip_simple_form(request, page, user, row, action)
         if kind == "dialplan" and row.get("parent_id") and sip_query_all(
                 f"SELECT id FROM `{SIP_DIALPLAN_TABLE}` WHERE id=%s AND speaker_id IS NOT NULL AND extension<>%s",
                 (row["parent_id"], row["extension"])):
             return page("Alternate Extension", "Manage this alternate extension under SIP Consoles.", "endpoints", user, status=400)
-        if kind == "dialplan" and row.get("speaker_id") and sip_query_all(
-                "SELECT id FROM `sip-trunks` WHERE id=%s AND device_kind IN ('phone','consoleata')", (row["speaker_id"],)):
-            return page("Console Extension", "Manage this extension under SIP Consoles.", "endpoints", user, status=400)
+        if kind == "dialplan" and row.get("speaker_id"):
+            devices = sip_query_all("SELECT device_kind,prov_template,prov_parent FROM `sip-trunks` WHERE id=%s",
+                                    (row["speaker_id"],))
+            if devices:
+                device = devices[0]
+                if device["device_kind"] in {"phone", "consoleata"}:
+                    return page("Console Extension", "Manage this extension under SIP Consoles.", "endpoints", user, status=400)
+                if device["device_kind"] == "ata" and (device["prov_template"] or device["prov_parent"]):
+                    return page("ATA Extension", "Manage this extension under SIP ATAs.", "endpoints", user, status=400)
         if row.get("parent_id") or (kind == "trunk" and row.get("speaker_delay") is not None):
             return page("Endpoint", "Invalid trunk.", "endpoints", user, status=404)
         error = ""
@@ -6809,7 +7089,7 @@ class BuiltinSipTrunksWeb:
                     elif sip_query_all("SELECT id FROM sip_outbound_routes WHERE trunk_id=%s", (row_id,)):
                         error = "Remove this trunk from outbound routes first."
                     elif sip_query_all(f"SELECT id FROM `{SIP_OUTPUT_TABLE}` WHERE trunk_id=%s LIMIT 1", (row_id,)):
-                        error = "Delete SIP number endpoints that use this trunk first."
+                        error = "Delete SIP output endpoints that use this trunk first."
                     else:
                         sip_execute(f"DELETE FROM `{table}` WHERE id=%s", (row_id,))
                         return sip_endpoint_saved(request, page, user)
@@ -6987,11 +7267,13 @@ class BuiltinSipTrunksWeb:
                 name = request.form.get("name", "").strip()
                 extension = request.form.get("extension", "").strip()
                 trigger_type = request.form.get("trigger_type", "page").strip()
+                paging_mode = request.form.get("paging_mode", "live").strip()
                 message_id = request.form.get("message_id", "").strip()
                 group = sip_clean_groups(request.form.get("group", "") or request.form.getlist("group_item"))
                 passcode = request.form.get("passcode", "").strip().upper() if request.form.get("require_passcode") else ""
                 wakeup_trunk_id = request.form.get("wakeup_trunk_id", "").strip()
                 disa_supervision = bool(request.form.get("disa_supervision"))
+                disa_outbound = request.form.get("disa_outbound") == "1"
                 disa_frequency = request.form.get("disa_frequency", "2600").strip() if disa_supervision else ""
                 play_stream_kind = request.form.get("play_stream_kind", "network").strip()
                 play_stream_source = request.form.get(
@@ -7006,6 +7288,8 @@ class BuiltinSipTrunksWeb:
                     trigger = sip_dialplan_trigger(
                         trigger_type, message_id, wakeup_trunk_id, disa_frequency,
                         play_stream_kind, play_stream_source,
+                        disa_outbound=disa_outbound,
+                        paging_mode=paging_mode,
                     )
                 except ValueError as exc:
                     trigger = ""
@@ -7044,8 +7328,10 @@ class BuiltinSipTrunksWeb:
                     return sip_endpoint_saved(request, page, user)
                 row.update({"name": name, "extension": extension, "group": group, "trigger": trigger,
                             "trigger_type": trigger_type, "message_id": message_id, "passcode": passcode,
+                            "paging_mode": paging_mode,
                             "play_stream_kind": play_stream_kind, "play_stream_source": play_stream_source,
-                            "disa_supervision": disa_supervision, "disa_frequency": disa_frequency})
+                            "disa_supervision": disa_supervision, "disa_frequency": disa_frequency,
+                            "disa_outbound": disa_outbound})
         if action == "delete":
             body = f'<form method="post" class="grid surface"><p class="meta">Delete {h(row.get("name") or endpoint_id)}?</p><button class="danger" type="submit">Delete Endpoint</button></form>'
             if error:
@@ -7087,6 +7373,7 @@ class BuiltinSipTrunksWeb:
         else:
             trigger_type, message_id = sip_split_dialplan_trigger(row.get("trigger"))
             trigger_type = row.get("trigger_type") or trigger_type
+            _, disa_outbound = sip_routes.disa_options(str(row.get("trigger") or "").partition(":")[2])
             play_stream_kind, play_stream_source = ("network", "")
             if trigger_type == "playstream":
                 play_stream_kind, _, play_stream_source = message_id.partition(":")
@@ -7099,12 +7386,14 @@ class BuiltinSipTrunksWeb:
                 "extension": str(row.get("extension") or ""),
                 "group": str(row.get("group") or ""),
                 "trigger_type": trigger_type,
+                "paging_mode": row.get("paging_mode", "valet" if row.get("trigger") == "page:valet" else "live"),
                 "message_id": message_id if trigger_type == "message" else "",
                 "wakeup_trunk_id": message_id if trigger_type == "wakeup" else "",
                 "play_stream_kind": play_stream_kind,
                 "play_stream_source": play_stream_source,
                 "disa_supervision": row.get("disa_supervision", trigger_type == "disa" and bool(message_id)),
                 "disa_frequency": row.get("disa_frequency", message_id if trigger_type == "disa" else "2600"),
+                "disa_outbound": row.get("disa_outbound", disa_outbound),
                 "require_passcode": "1" if row.get("passcode") else "",
                 "passcode": str(row.get("passcode") or ""),
             }
@@ -7997,7 +8286,7 @@ def outbound_route_form(key, action, request, page, user):
     fields = f"""<div role="alert">{h(error)}</div>
 <div class="row"><label>Name</label><input class="control" name="name" value="{h(name)}" maxlength="100" required></div>
 <div class="row"><label>Dial patterns</label><textarea class="control" name="patterns" rows="4" required>{h(numbers)}</textarea>
-<span class="hint">One per line. X matches one digit. A final period matches one or more digits. For example, 8XXX or 9. Numbers are sent unchanged. Trunk callers cannot use these routes.</span></div>
+<span class="hint">One per line. X matches one digit. A final period matches one or more digits. For example, 8XXX or 9. Numbers are sent unchanged. Trunk callers can use these routes through a DISA extension with outbound access enabled.</span></div>
 <div class="row"><label>Trunk</label><select class="control" name="trunk_id" required><option value="">Choose a trunk</option>{options}</select></div>
 {choice("override_cid",1,"Override caller ID",override)}
 <div id="routeCaller"><label>Caller ID number</label><input class="control" name="caller_id" maxlength="100" required value="{h(cid)}"></div>
@@ -8012,7 +8301,7 @@ box.onchange=()=>field.hidden=field.querySelector('input').disabled=!box.checked
 class DialplanWeb(BuiltinSipTrunksWeb):
     def forms(self):
         return {"dialplan": {"label": "Extensions", "description": "Route a number to a SIP trigger."},
-                "route": {"label":"Outbound Routes","description":"Route device calls through a SIP trunk by number, partition and priority."},
+                "route": {"label":"Outbound Routes","description":"Route device calls and enabled DISA calls through a SIP trunk by number, partition and priority."},
                 "transparent": {"label": transparent.LABEL, "description": "Route calls between SIP trunks."},
                 "partition": {"label": "Partitions", "description": "Control which extensions callers can reach."}}
 
@@ -8023,6 +8312,10 @@ DEVICE_LABEL = {"speaker":"Generic (User-managed)", "ata":"Generic ATA (User-man
 DEVICE_MODULES = set(DEVICE_MODULE.values())
 SIP_MODULES = {"dialplan":"Dialplan", "sipspeakers":"SIP Speakers and Intercoms", "sipconsoles":"SIP Consoles",
                "sipatas":"SIP ATAs"}
+BUILTIN_ENDPOINT_MODULES = {
+    *SIP_MODULES, "siptrunks", MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE,
+    SOUND_CARD_MODULE, cap.MODULE, save_to_file.MODULE, web_widget.MODULE, night_ringer.MODULE,
+}
 
 
 class SpeakerWeb(BuiltinSipTrunksWeb):
@@ -8041,7 +8334,7 @@ class SpeakerWeb(BuiltinSipTrunksWeb):
 
 
 def broadcast_device(row):
-    return row.get("device_kind") != "consoleata" and not row.get("intercom_only")
+    return row.get("device_kind") != "consoleata" and row.get("prov_port") != 0 and not row.get("intercom_only")
 
 
 class DialplanRuntime:
@@ -8049,6 +8342,417 @@ class DialplanRuntime:
 
     def get_endpoint_status(self):
         return sip_directory_status(self.module)
+
+
+class NightRingerEndpoint:
+    def forms(self):
+        return {
+            night_ringer.TRUNK_BLF: {"label": "Trunk BLF", "description": "Trigger night ringer using a BLF through a trunk"},
+            night_ringer.TRUNK_EXTENSION: {
+                "label": "Trunk Extension",
+                "description": 'Trigger night ringer using a trunk extension trigged using a hunt/ring group, "follow-me" rule, etc on your phone system',
+            },
+        }
+
+    def get_endpoint_status(self):
+        from sip.index import sip_server
+
+        items = []
+        now = datetime.now()
+        with sip_server.lock:
+            ringing_extensions = {call["row"]["id"] for call in sip_server.night_ringers.extension_calls.values()
+                                  if call["playback"].stop is not None}
+        for row in night_ringer.rows():
+            entry = sip_server.night_ringers.monitors.get((str(row["trunk_id"]), row["number"]), {})
+            extension = bool(row.get("extension_route_id"))
+            if row.get("disabled"):
+                status, status_state = "Disabled", "disabled"
+            elif not night_ringer_schedule.allows(night_ringer_schedule.load(row.get("active_schedule")), now):
+                status, status_state = "Inactive per schedule", "unchecked"
+            elif extension:
+                status, status_state = ("Ringing", "offline") if row["id"] in ringing_extensions else ("Idle", "online")
+            elif row["id"] in entry.get("ringing", ()):
+                status, status_state = "Ringing", "offline"
+            elif entry.get("status") in {"Idle", "In Use", "Ringing"}:
+                status, status_state = "Idle", "online"
+            else:
+                status, status_state = entry.get("status", "Checking BLF…"), "unchecked"
+            items.append(dict(id=str(row["id"]), name=row["name"], address=row["number"],
+                              type="Trunk Extension" if extension else "Trunk BLF",
+                              direction="Input", output_capable=False, bell_capable=False,
+                              status=status, status_state=status_state))
+        return dict(module=night_ringer.MODULE, name=night_ringer.NAME, display_name=night_ringer.NAME,
+                    description=night_ringer.DESCRIPTION, input_type="Input", system_builtin=True, enabled=True,
+                    loaded=True, trusted=True, can_load=True, input_capable=True, output_capable=False, endpoints=items)
+
+    def render_form(self, form_type, request, conn_factory, page, user):
+        return self.form(request, page, user, extension=form_type == night_ringer.TRUNK_EXTENSION)
+
+    def render_action(self, action, endpoint_id, request, conn_factory, page, user):
+        if request.method == "GET" and request.args.get("sip_saved") == "1":
+            return sip_endpoint_saved(request, page, user)
+        night_ringer.ensure_schema()
+        rows = sip_query_all(
+            f"SELECT n.*,d.partition_id,d.priority FROM night_ringers n "
+            f"LEFT JOIN `{SIP_DIALPLAN_TABLE}` d ON d.id=n.extension_route_id WHERE n.id=%s",
+            (endpoint_id,),
+        ) if endpoint_id.isdecimal() else []
+        if not rows:
+            return page(night_ringer.NAME, "Night Ringer not found.", "endpoints", user, status=404)
+        row = rows[0]
+        if action == "edit":
+            return self.form(request, page, user, row, extension=bool(row.get("extension_route_id")))
+        if request.method == "POST":
+            if row.get("extension_route_id"):
+                with sip_endpoint_write_lock() as acquired:
+                    if not acquired:
+                        return page(night_ringer.NAME, "Another SIP endpoint is being saved.", "endpoints", user, status=503)
+                    with dialplan_write() as cur:
+                        cur.execute(f"DELETE FROM `{SIP_DIALPLAN_TABLE}` WHERE id=%s AND `trigger`=%s",
+                                    (row["extension_route_id"], f"nightringer:{row['id']}"))
+                        cur.execute("DELETE FROM night_ringers WHERE id=%s", (row["id"],))
+            else:
+                sip_execute("DELETE FROM night_ringers WHERE id=%s", (row["id"],))
+            return sip_endpoint_saved(request, page, user)
+        return page(night_ringer.NAME, sip_form_frame(
+            f'<form method="post"><p>Delete {h(row["name"])}?</p><button class="danger">Delete</button></form>'
+        ), "endpoints", user)
+
+    def save_extension(self, request, row, params):
+        partition, priority = route_values(request.form)
+        if len(partition) != 1:
+            raise ValueError("Choose a partition.")
+        name, _, number, *_ = params
+        with sip_endpoint_write_lock() as acquired:
+            if not acquired:
+                raise ValueError("Another SIP endpoint is being saved.")
+            with dialplan_write() as cur:
+                route_id = row.get("extension_route_id") if row else None
+                cur.execute(
+                    f"SELECT id FROM `{SIP_DIALPLAN_TABLE}` WHERE partition_id=%s AND extension IN (%s,%s) AND id<>%s",
+                    (partition[0], number, number.replace("#", "%23"), route_id or 0),
+                )
+                if cur.fetchone():
+                    raise ValueError("That extension is already in use in this partition.")
+                if row:
+                    cur.execute("SELECT id FROM night_ringers WHERE id=%s FOR UPDATE", (row["id"],))
+                    if not cur.fetchone():
+                        raise ValueError("Night Ringer not found.")
+                    endpoint_id = row["id"]
+                    cur.execute("UPDATE night_ringers SET name=%s,trunk_id=%s,number=%s,destination=%s,ringtone=%s,active_schedule=%s,disabled=%s,ring_time_limit=%s WHERE id=%s",
+                                (*params, endpoint_id))
+                else:
+                    cur.execute("INSERT INTO night_ringers (name,trunk_id,number,destination,ringtone,active_schedule,disabled,ring_time_limit) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", params)
+                    endpoint_id = cur.lastrowid
+                trigger = f"nightringer:{endpoint_id}"
+                if route_id:
+                    cur.execute(f"SELECT id FROM `{SIP_DIALPLAN_TABLE}` WHERE id=%s AND `trigger`=%s", (route_id, trigger))
+                    if not cur.fetchone():
+                        route_id = None
+                route_id = save_route(cur, partition, priority, name, number, None, trigger, None, key=route_id)
+                cur.execute("UPDATE night_ringers SET extension_route_id=%s WHERE id=%s", (route_id, endpoint_id))
+
+    def form(self, request, page, user, row=None, *, extension=False):
+        from flask import jsonify
+        from srv import plugin_sip
+        from srv.web.night_ringer_schedule import schedule_editor
+        from srv.web.pages.messages.form_common import _audio_picker_options
+
+        if request.method in {"GET", "HEAD"} and "preview_ringtone" in request.args:
+            return self.preview_ringtone(request.args["preview_ringtone"], user, extension=extension)
+
+        if request.is_json and not extension:
+            values = request.get_json(silent=True)
+            if not isinstance(values, dict):
+                return jsonify(ok=False, error="Invalid BLF check.")
+            trunk = str(values.get("trunk_id") or "").strip()
+            number = str(values.get("number") or "").strip()
+            if not re.fullmatch(r"[0-9]{1,10}", trunk) or not night_ringer.NUMBER.fullmatch(number):
+                return jsonify(ok=False, error="Choose a trunk and enter a valid BLF number.")
+            token = os.environ.get(plugin_sip.TOKEN_ENV, "")
+            if token:
+                try:
+                    with connect_endpoint_ipc(timeout=18) as connection:
+                        connection.sendall(f"NIGHT_RINGER_BLF {token} {trunk} {number}\n".encode("ascii"))
+                        return jsonify(json.loads(recv_line(connection)))
+                except (OSError, ValueError):
+                    pass
+            return jsonify(ok=False, error="Error getting BLF status.")
+
+        if request.args.get("sip_saved") == "1":
+            return sip_endpoint_saved(request, page, user)
+        trunks = {} if extension else {str(item["id"]): item["name"] for item in sip_trunk_output_choices()}
+        partition_choices = {}
+        if extension:
+            ensure_siptrunks_schema()
+            partition_choices = {str(item["id"]): item["name"] for item in partitions()}
+        groups = sip_fetch_groups()
+        group_ids = {str(item["id"]) for item in groups}
+        ringtones = {key: f"Ringtone {key}" for key in night_ringer.TONES}
+        ringtones.update({
+            f'asset/{item["name"]}': f'Asset - {item["name"]}'
+            for item in _audio_picker_options() if item.get("supported")
+        })
+        fields = ("name", "trunk_id", "number", "destination", "ringtone")
+        saved = row or {"ringtone": "1"}
+        disabled = request.form.get("disabled") == "1" if request.method == "POST" else bool(saved.get("disabled"))
+        schedule = night_ringer_schedule.load(saved.get("active_schedule"))
+        source = request.form if request.method == "POST" else saved
+        values = {key: str(source.get(key, "")).strip() for key in fields}
+        values["partition_id"] = str(source.get("partition_id") or 1)
+        values["priority"] = str(source.get("priority") or 0)
+        ring_limit = str(source.get("ring_time_limit") or "").strip()
+        if extension:
+            values["trunk_id"] = "0"
+        destinations = (
+            request.form.getlist("destination") if request.method == "POST"
+            else recipient_group_ids(saved.get("destination"))
+        )
+        error = ""
+        if request.method == "POST" and "night_ringer_schedule" in request.form:
+            schedule["enabled"] = request.form.get("schedule_enabled") == "1"
+            if schedule["enabled"]:
+                try:
+                    schedule = night_ringer_schedule.clean_schedule(request.form["night_ringer_schedule"], True)
+                except ValueError as exc:
+                    error = str(exc)
+        if request.method == "POST" and not error:
+            if not values["name"] or len(values["name"]) > 100:
+                error = "Enter a name."
+            elif extension and not re.fullmatch(r"[0-9*#]{1,100}", values["number"]):
+                error = "Extension can only contain 0-9, *, and #."
+            elif not extension and values["trunk_id"] not in trunks:
+                error = "Choose a trunk."
+            elif not night_ringer.NUMBER.fullmatch(values["number"]):
+                error = "Enter a valid BLF number."
+            elif not destinations or any(group not in group_ids for group in destinations):
+                error = "Choose recipient groups."
+            elif values["ringtone"] not in ringtones:
+                error = "Choose a ringtone."
+            elif ring_limit and (not re.fullmatch(r"[0-9]{1,10}", ring_limit) or int(ring_limit) > 4294967295):
+                error = "Enter a valid ring time limit."
+            else:
+                night_ringer.ensure_schema()
+                values["destination"] = "0" if "0" in destinations else sip_clean_groups(destinations)
+                params = (*(values[key] for key in fields), json.dumps(schedule), int(disabled), int(ring_limit or 0) or None)
+                if extension:
+                    try:
+                        self.save_extension(request, row, params)
+                    except ValueError as exc:
+                        error = str(exc)
+                    except pymysql.err.IntegrityError as exc:
+                        if exc.args[0] != 1062:
+                            raise
+                        error = "That extension is already in use in this partition."
+                elif row:
+                    sip_execute("UPDATE night_ringers SET name=%s,trunk_id=%s,number=%s,destination=%s,ringtone=%s,active_schedule=%s,disabled=%s,ring_time_limit=%s WHERE id=%s",
+                                (*params, row["id"]))
+                else:
+                    sip_execute("INSERT INTO night_ringers (name,trunk_id,number,destination,ringtone,active_schedule,disabled,ring_time_limit) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", params)
+                if not error:
+                    return sip_endpoint_saved(request, page, user)
+
+        def options(field, choices):
+            return "".join(
+                f'<option value="{h(key)}"{" selected" if key == values[field] else ""}>{h(label)}</option>'
+                for key, label in choices.items()
+            )
+
+        warning = f'<div class="error" role="alert">{h(error)}</div>' if error else ""
+        if extension:
+            trigger_fields = f"""
+<label class="row">Extension<input class="control short-control" name="number" maxlength="100" pattern="[0-9*#]+" inputmode="tel" value="{h(values['number'])}" required></label>
+<label class="row">Partition<select class="control" name="partition_id" required>{options("partition_id", partition_choices)}</select></label>
+<label class="row">Priority<input class="control" name="priority" type="number" min="-2147483648" max="2147483647" value="{h(values['priority'])}" required></label>"""
+        else:
+            trigger_fields = f"""
+<label class="row">Trunk<select class="control" name="trunk_id" required><option value="">Choose a trunk</option>{options("trunk_id", trunks)}</select></label>
+<label class="row">BLF Number<input class="control short-control" name="number" maxlength="100" value="{h(values['number'])}" aria-describedby="blfStatus" required></label>
+<div id="blfStatus" role="status" aria-live="polite" hidden></div>"""
+        body = f"""<style>
+.ringer-preview{{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center}}
+#nightRingerForm .ringer-preview button{{display:grid;place-items:center;width:40px;height:40px;padding:0;background:transparent;color:inherit}}
+#nightRingerForm .ringer-preview button:hover:not(:disabled){{background:rgba(127,127,127,.12)}}
+#nightRingerForm .ringer-preview button:focus-visible{{outline-color:currentColor}}
+#nightRingerForm .ringer-preview button:disabled{{opacity:.5}}
+#nightRingerForm .input-group-picker summary span{{flex:1;min-width:0;line-height:1.25;overflow-wrap:anywhere}}
+#nightRingerForm .input-group-picker summary::after{{flex:none}}
+</style>
+<form method="post" class="grid form-surface" id="nightRingerForm">
+{warning}
+<label class="row">Name<input class="control" name="name" maxlength="100" value="{h(values['name'])}" required></label>
+{trigger_fields}
+<div class="row">
+<label>Recipients</label>
+{sound_input_group_dropdown(groups, "destination", destinations)}
+</div>
+<div class="row">
+<label for="nightRingerTone">Ringtone</label>
+<div class="ringer-preview">
+<select class="control" name="ringtone" id="nightRingerTone" required><option value="" disabled{" selected" if values["ringtone"] not in ringtones else ""}>Choose a ringtone</option>{options("ringtone", ringtones)}</select>
+<button type="button" id="playNightRinger" aria-label="Play ringtone" title="Play ringtone"><i class="fa-solid fa-play fa-fw" aria-hidden="true"></i></button>
+</div>
+<div id="ringtonePreviewStatus" class="notice" role="status" hidden></div>
+</div>
+<label class="row">Ring time limit (seconds)<input class="control short-control" name="ring_time_limit" type="number" min="0" max="4294967295" placeholder="No limit" value="{h(ring_limit)}"></label>
+{schedule_editor(schedule)}
+{choice("disabled", 1, "Disabled", disabled)}
+<button class="button" type="submit">Save</button>
+</form>"""
+        script = r"""<script>
+(() => {
+  const form = document.getElementById('nightRingerForm');
+  const number = form.elements.number;
+  const trunk = form.elements.trunk_id;
+  const status = document.getElementById('blfStatus');
+  const groups = form.querySelector('.input-group-picker');
+  if (groups) {
+    const summary = groups.querySelector('summary');
+    const groupNames = document.createElement('span');
+    summary.replaceChildren(groupNames);
+    const all = groups.querySelector('input[value="0"]');
+    function updateGroupSummary() {
+      const names = Array.from(groups.querySelectorAll('input:checked'), input =>
+        input.closest('label').querySelector('.md-checkbox-text').textContent
+      );
+      groupNames.textContent = names.length ? names.join(', ') : 'Select recipient groups';
+      const lineHeight = parseFloat(getComputedStyle(groupNames).lineHeight);
+      if (groupNames.scrollHeight > lineHeight * 2 + 1) {
+        groupNames.textContent = names.length + (names.length === 1 ? ' group selected' : ' groups selected');
+      }
+    }
+    function updateGroups() {
+      groups.querySelectorAll('input').forEach(input => {
+        input.disabled = Boolean(all?.checked && input !== all);
+        if (input.disabled) input.checked = false;
+      });
+      updateGroupSummary();
+    }
+    groups.addEventListener('change', updateGroups);
+    window.addEventListener('resize', updateGroupSummary);
+    document.fonts.ready.then(updateGroupSummary);
+    document.addEventListener('click', event => {
+      if (!groups.contains(event.target)) groups.open = false;
+    });
+    groups.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && groups.open) {
+        event.preventDefault();
+        groups.open = false;
+        summary.focus();
+      }
+    });
+    updateGroups();
+  }
+  const ringtone = form.elements.ringtone;
+  const play = document.getElementById('playNightRinger');
+  const icon = play.querySelector('i');
+  const previewStatus = document.getElementById('ringtonePreviewStatus');
+  let preview;
+  function updatePreviewButton(playing) {
+    icon.classList.toggle('fa-play', !playing);
+    icon.classList.toggle('fa-stop', playing);
+    const label = playing ? 'Stop ringtone' : 'Play ringtone';
+    play.setAttribute('aria-label', label);
+    play.title = label;
+  }
+  function stopPreview() {
+    const audio = preview;
+    preview = null;
+    audio?.pause();
+    updatePreviewButton(false);
+    play.disabled = !ringtone.value;
+    previewStatus.hidden = true;
+  }
+  play.addEventListener('click', () => {
+    if (preview) {
+      stopPreview();
+      return;
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.set('preview_ringtone', ringtone.value);
+    const audio = new Audio(url.href);
+    audio.loop = true;
+    preview = audio;
+    updatePreviewButton(true);
+    previewStatus.hidden = true;
+    function failed() {
+      if (preview !== audio) return;
+      stopPreview();
+      previewStatus.textContent = 'Could not play the ringtone.';
+      previewStatus.hidden = false;
+    }
+    audio.addEventListener('error', failed);
+    audio.play().catch(failed);
+  });
+  ringtone.addEventListener('change', stopPreview);
+  stopPreview();
+  if (!trunk) return;
+  let timer, check;
+  function show(text, warning = false) {
+    status.textContent = text;
+    status.className = warning ? 'notice' : '';
+    status.hidden = !text;
+  }
+  function update() {
+    clearTimeout(timer);
+    check?.abort();
+    const value = number.value.trim();
+    if (!value || !trunk.value) {
+      show('');
+      return;
+    }
+    const controller = new AbortController();
+    check = controller;
+    show('Checking BLF…');
+    timer = setTimeout(async () => {
+      try {
+        const response = await fetch(window.location.href, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({trunk_id: trunk.value, number: value}),
+          signal: controller.signal
+        });
+        const result = await response.json();
+        if (!controller.signal.aborted) show(result.ok ? result.status : result.error, !result.ok);
+      } catch (error) {
+        if (error.name !== 'AbortError') show('Error getting BLF status.', true);
+      }
+    }, 450);
+  }
+  number.addEventListener('input', update);
+  trunk.addEventListener('change', update);
+  update();
+})();
+</script>"""
+        return page(night_ringer.NAME, sip_form_frame(body + script), "endpoints", user)
+
+    def preview_ringtone(self, ringtone, user, *, extension=False):
+        from flask import abort, send_file
+        from srv.web.app import user_can_access_asset
+        from srv.web.pages.assets.index import asset_kind, asset_mime, read_sample
+
+        if ringtone in night_ringer.TONES:
+            audio = io.BytesIO()
+            with wave.open(audio, "wb") as wav:
+                wav.setparams((ENDPOINT_PCM_CHANNELS, 2, ENDPOINT_PCM_SAMPLE_RATE, 0, "NONE", "not compressed"))
+                cadence = night_ringer.US_CADENCE if extension else None
+                wav.writeframes(b"".join(night_ringer.tone_frames(ringtone, cadence)))
+            audio.seek(0)
+            return send_file(audio, mimetype="audio/wav")
+
+        if not ringtone.startswith("asset/"):
+            abort(404)
+        try:
+            path = night_ringer.ringtone_asset_path(ringtone)
+            if not user_can_access_asset(user, path.name):
+                abort(404)
+            if asset_kind(path, path.name) == "audio":
+                return send_file(path, mimetype=asset_mime("audio", path.name))
+            if path.suffix.lower() == ".ogg" and read_sample(path, 4) == b"OggS":
+                return send_file(path, mimetype="audio/ogg")
+        except (OSError, ValueError):
+            abort(404)
+        abort(415)
 
 
 def registered_speaker_names():
@@ -8073,15 +8777,19 @@ def sip_directory_status(module):
         rows = speakers()
         templates = provisioning.templates() if any(row.get("prov_template") for row in rows) else {}
         registered = registered_speaker_names()
+        parent_templates = {device["id"]: device.get("prov_template") for device in rows}
+        registered_parents = {row["prov_parent"] for row in rows if row["prov_parent"] and row["username"] in registered}
         for row in rows:
             if DEVICE_MODULE[row["device_kind"]] != module:
                 continue
-            available = row["username"] in registered
+            available = row["id"] in registered_parents if row["prov_port"] == 0 else row["username"] in registered
             status = siptrunks_status_label(row) if available else "Offline"
             if available and not status.lower().startswith("online"):
                 status = "Online"
-            add(row, "speaker", templates.get(row.get("prov_template"), {}).get("label", DEVICE_LABEL[row["device_kind"]]), row.get("extension") or "",
-                available=available, status=status, status_state="online" if available else "offline")
+            provider = row.get("prov_template") or parent_templates.get(row.get("prov_parent"))
+            add(row, "speaker", templates.get(provider, {}).get("label", DEVICE_LABEL[row["device_kind"]]), row.get("extension") or "",
+                available=available, status=status, status_state="online" if available else "offline",
+                managed_by=f"speaker-{row['prov_parent']}" if row.get("prov_parent") else None)
     else:
         for row in sip_query_all(f"SELECT id,name FROM `{transparent.PROFILE_TABLE}` ORDER BY name"):
             add(row, "transparent", transparent.LABEL, "")
@@ -8096,7 +8804,7 @@ def sip_directory_status(module):
             f"SELECT d.*, (SELECT GROUP_CONCAT(p.name ORDER BY p.name SEPARATOR ', ') "
             f"FROM `{SIP_DIALPLAN_TABLE}` a JOIN sip_partitions p ON p.id=a.partition_id "
             "WHERE a.id=d.id OR (a.parent_id=d.id AND a.extension=d.extension)) AS partition_name "
-            f"FROM `{SIP_DIALPLAN_TABLE}` d WHERE d.parent_id IS NULL ORDER BY extension,priority DESC"
+            f"FROM `{SIP_DIALPLAN_TABLE}` d WHERE d.parent_id IS NULL AND d.`trigger` NOT LIKE 'nightringer:%%' ORDER BY extension,priority DESC"
         ):
             add(row, "dialplan", "Extension", f"{row['extension']} - {row['partition_name']} - Priority {row['priority']}")
         for row in sip_query_all(
@@ -8170,6 +8878,36 @@ class ProvisionedAudioSession:
             self.state.session_done(self)
 
 
+def dispatch_sip_simple(row, metadata):
+    from broadcasts import expand_broadcast_record_variables
+    from sip.index import sip_server
+
+    try:
+        template = row["simple_template"] if row["simple_template"] is not None else "{longmessage}"
+        fields = "|".join(SIP_SIMPLE_FIELDS)
+        template = re.sub(rf"(?<!\$)\{{({fields})\}}", r"$\g<0>", template, flags=re.IGNORECASE)
+        record = {key: metadata.get(key) for key in ("sender", "issued", "groups")}
+        record["longmessage"] = template
+        conn = get_dict_db_connection()
+        try:
+            with conn.cursor() as cur:
+                expand_broadcast_record_variables(
+                    cur, record, extra_vars={key: metadata.get(key) for key in SIP_SIMPLE_FIELDS},
+                )
+        finally:
+            conn.close()
+        message = record["longmessage"]
+        markdown = bool(row.get("simple_markdown"))
+        multiline = bool(row.get("simple_multiline"))
+        if not markdown:
+            message = filter_message_markdown(message, list_style="bullet" if multiline else "comma")
+        if not multiline:
+            message = " ".join(line.strip() for line in message.splitlines() if line.strip())
+        sip_server.send_outbound_message(row["trunk_id"], row["number"], message, markdown=markdown)
+    except Exception as exc:
+        log(f"SIP SIMPLE delivery failed for endpoint {row['id']}: {exc}")
+
+
 class BuiltinSipTrunksRuntime:
     module = "siptrunks"
 
@@ -8188,7 +8926,8 @@ class BuiltinSipTrunksRuntime:
         matched = []
         for row in rows:
             row_id = str(row.get("id") or "").strip()
-            if f"number-{row_id}" not in wanted and row_id not in wanted:
+            kind = "simple" if row.get("mode") == SIP_OUTPUT_MODE_SIMPLE else "number"
+            if f"{kind}-{row_id}" not in wanted and row_id not in wanted:
                 continue
             canonical = sip_fetch_output_row(row_id) if row_id.isdigit() else None
             matched.append(canonical or row)
@@ -8198,12 +8937,28 @@ class BuiltinSipTrunksRuntime:
         if action not in {"prepare_audio", "prepare_livepage", "sendmsg"}:
             mark_ready(self.module, stream_id)
             return
+        rows = self.resolve_output_rows(sub_targets)
+        simple_rows = [row for row in rows if row.get("mode") == SIP_OUTPUT_MODE_SIMPLE]
+        rows = [row for row in rows if row.get("mode") != SIP_OUTPUT_MODE_SIMPLE]
+        if simple_rows and action in {"sendmsg", "prepare_audio"}:
+            payload = metadata or {}
+            if msg_id and "type" not in payload:
+                payload = {**(fetch_broadcast(msg_id) or {}), **payload}
+            public = public_message_values(payload.get("public_message")) or {}
+            public_payload = {**payload, **{key: value for key, value in public.items() if value.strip()}}
+            sending_simple = False
+            for row in simple_rows:
+                message_payload = public_payload if row.get("message_audience") == "public" else payload
+                if any(str(message_payload.get(key) or "").strip() for key in ("shortmessage", "longmessage", "image")):
+                    threading.Thread(target=dispatch_sip_simple, args=(row, message_payload), daemon=True).start()
+                    sending_simple = True
+            if sending_simple and not rows and action == "prepare_audio":
+                mark_ready(self.module, stream_id)
+                return
         if action == "sendmsg":
             public = public_message_values((metadata or {}).get("public_message")) or {}
             if not public.get("audio"):
                 return
-        rows = self.resolve_output_rows(sub_targets)
-        if action == "sendmsg":
             rows = [row for row in rows if row.get("message_audience") == "public"]
         groups = {}
         if self.module in DEVICE_MODULES and any(row.get("prov_audio") for row in rows):
@@ -10682,7 +11437,7 @@ def http_request_status_field(selected):
     )
 
 
-def http_request_template_form_html(template, name, status_check, values, error, submit_label):
+def http_request_template_form_html(template, template_id, name, status_check, values, error, submit_label):
     fields = []
     for key, field in template["fields"].items():
         control_id = f"template_{key}"
@@ -10707,6 +11462,7 @@ def http_request_template_form_html(template, name, status_check, values, error,
     description = f'<p class="meta">{h(template["description"])}</p>' if template["description"] else ""
     status_field = "" if "status_check" in template["request"] else http_request_status_field(status_check)
     return f"""{error_html}<form method="post" class="grid form-surface">
+<input type="hidden" name="template_id" value="{h(template_id)}">
 <h2>{h(template["title"])}</h2>{description}
 <div class="row"><label for="httpTemplateName">Name</label><input class="control" id="httpTemplateName" name="name" maxlength="255" value="{h(name)}" required></div>
 {"".join(fields)}
@@ -11190,14 +11946,17 @@ def http_request_expand_variables(text, metadata, space_format="%20"):
 
 
 class BuiltinHttpRequestWeb:
-    def forms(self):
+    def templates(self):
         ensure_httprequest_schema()
+        return sip_query_all(
+            f"SELECT id, title, description FROM `{HTTP_REQUEST_TEMPLATE_TABLE}` ORDER BY title, id"
+        )
+
+    def forms(self):
         forms = {
             "request": {"label": HTTP_REQUEST_NAME, "description": HTTP_REQUEST_DESCRIPTION},
         }
-        for row in sip_query_all(
-            f"SELECT id, title, description FROM `{HTTP_REQUEST_TEMPLATE_TABLE}` ORDER BY title, id"
-        ):
+        for row in self.templates():
             forms[f"template-{row['id']}"] = {"label": row["title"], "description": row["description"]}
         return forms
 
@@ -11205,6 +11964,9 @@ class BuiltinHttpRequestWeb:
         if not upload or not upload.filename.lower().endswith(".xml"):
             raise ValueError("Choose an XML template with the .xml extension.")
         raw = upload.stream.read(HTTP_REQUEST_TEMPLATE_MAX_XML_BYTES + 1)
+        return self.save_template(raw)
+
+    def save_template(self, raw):
         template = http_request_parse_template(raw)
         if template["request"].get("status_check", "disabled") not in HTTP_REQUEST_STATUS_MODES:
             raise ValueError("The template status_check must be disabled, ping, or options.")
@@ -11215,6 +11977,16 @@ class BuiltinHttpRequestWeb:
             "ON DUPLICATE KEY UPDATE id=id",
             (template_id, template["title"], template["description"], json.dumps(template, ensure_ascii=False)),
         )
+        return template["title"]
+
+    def delete_template(self, template_id):
+        if not re.fullmatch(r"[a-f0-9]{64}", template_id):
+            raise ValueError("Invalid HTTP template.")
+        ensure_httprequest_schema()
+        http_request_template_transaction(template_id, (
+            (f"UPDATE `{HTTP_REQUEST_TABLE}` SET template_id=NULL, template_values=NULL WHERE template_id=%s", (template_id,)),
+            (f"DELETE FROM `{HTTP_REQUEST_TEMPLATE_TABLE}` WHERE id=%s", (template_id,)),
+        ))
 
     def render_message_vendor_specific(self, value="", field_name="", context=None):
         try:
@@ -11290,6 +12062,10 @@ class BuiltinHttpRequestWeb:
     def render_editor(self, request, page, user, *, row=None, template_id=None):
         row = row or {}
         form = request.form if request.method == "POST" else None
+        error = ""
+        if row and not template_id and form is not None and form.get("template_id"):
+            form = None
+            error = "The HTTP template was deleted. Review the request before saving."
         values = http_request_form_values(form, row)
         template = None
         field_values = {}
@@ -11310,7 +12086,6 @@ class BuiltinHttpRequestWeb:
                 for key, field in template["fields"].items()
             }
 
-        error = ""
         if form is not None:
             try:
                 request_values = values
@@ -11330,13 +12105,15 @@ class BuiltinHttpRequestWeb:
                 params = tuple(clean[key] for key in HTTP_REQUEST_COLUMNS)
                 if row:
                     assignments = ", ".join(f"`{key}`=%s" for key in HTTP_REQUEST_COLUMNS)
-                    sip_execute(f"UPDATE `{HTTP_REQUEST_TABLE}` SET {assignments} WHERE id=%s", (*params, row["id"]))
+                    sql = f"UPDATE `{HTTP_REQUEST_TABLE}` SET {assignments} WHERE id=%s"
+                    params = (*params, row["id"])
                 else:
                     placeholders = ", ".join(["%s"] * len(params))
-                    sip_execute(
-                        f"INSERT INTO `{HTTP_REQUEST_TABLE}` ({HTTP_REQUEST_COLUMN_LIST}) VALUES ({placeholders})",
-                        params,
-                    )
+                    sql = f"INSERT INTO `{HTTP_REQUEST_TABLE}` ({HTTP_REQUEST_COLUMN_LIST}) VALUES ({placeholders})"
+                if template_id:
+                    http_request_template_transaction(template_id, ((sql, params),))
+                else:
+                    sip_execute(sql, params)
                 return self.saved_page(page, user)
             except ValueError as exc:
                 error = str(exc)
@@ -11344,7 +12121,7 @@ class BuiltinHttpRequestWeb:
         submit_label = "Save HTTP Request" if row else "Add HTTP Request"
         if template:
             body = http_request_template_form_html(
-                template, values["name"], values["status_check"], field_values, error, submit_label,
+                template, template_id, values["name"], values["status_check"], field_values, error, submit_label,
             )
         else:
             body = http_request_form_html(values, error, submit_label)
@@ -12163,7 +12940,7 @@ html.sm-modal-active .sm-editor-frame.sm-active{visibility:visible !important;}
   });
   window.addEventListener('message', function(ev){
     var d = ev.data;
-    if (!d) return;
+    if (ev.origin !== window.location.origin || !d) return;
     if (d.type === 'sm-modal-overlay'){
       var frames2 = document.querySelectorAll('.sm-editor-frame');
       for (var j=0;j<frames2.length;j++){
@@ -12187,18 +12964,18 @@ html.sm-modal-active .sm-editor-frame.sm-active{visibility:visible !important;}
             f.classList.remove('sm-active');
             document.documentElement.classList.remove('sm-modal-active');
           }
+          window.parent.postMessage({type:'sm-modal-overlay', open: d.open}, window.location.origin);
           break;
         }
       }
-      try { window.parent.postMessage({type:'sm-modal-overlay', open: d.open}, '*'); } catch(e){}
       return;
     }
-    if (d.type !== 'ops-frame-height') return;
+    if (d.type !== 'ops-frame-height' || !Number.isFinite(d.height) || d.height <= 0) return;
     var frames = document.querySelectorAll('.sm-editor-frame');
     for (var i=0;i<frames.length;i++){
       if (frames[i].contentWindow === ev.source){
         if (frames[i].classList.contains('sm-active')) break;
-        frames[i].style.height = (Number(d.height) + 4) + 'px';
+        frames[i].style.height = Math.ceil(d.height) + 'px';
         break;
       }
     }
@@ -12462,7 +13239,7 @@ toggleRecipients();
     if (open === lastOpen) return;
     lastOpen = open;
     try {{ document.documentElement.classList.toggle('sm-modal-active', open); }} catch(e){{}}
-    try {{ window.parent.postMessage({{type:'sm-modal-overlay', open: open}}, '*'); }} catch(e){{}}
+    window.parent.postMessage({{type:'sm-modal-overlay', open: open}}, window.location.origin);
   }}
   var obs = new MutationObserver(check);
   obs.observe(document.documentElement, {{attributes:true, subtree:true, attributeFilter:['class']}});
@@ -13100,10 +13877,6 @@ def sound_card_input_form_html(row=None, error="", theme="system", accent_color=
 #soundInputForm .md-checkmark:after {{left:5px;top:1px;border-color:var(--ops-on-accent)}}
 #soundInputForm .md-checkbox-container input:focus-visible ~ .md-checkmark {{outline:2px solid var(--ops-accent);outline-offset:2px}}
 #soundInputForm .input-checks {{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%, 150px),1fr));gap:4px 12px;max-height:13rem;overflow:auto}}
-#soundInputForm .input-group-picker {{position:relative}}
-#soundInputForm .input-group-picker summary {{display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer}}
-#soundInputForm .input-group-picker summary::after {{content:"";width:.45em;height:.45em;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg)}}
-#soundInputForm .input-group-picker[open] summary::after {{transform:rotate(225deg)}}
 #soundInputForm button[type=button] {{background:ButtonFace;color:ButtonText;border:1px solid color-mix(in srgb, ButtonText 30%, ButtonFace)}}
 #soundInputForm button[type=button]:hover {{background:color-mix(in srgb, ButtonFace 88%, ButtonText)}}
 #soundInputForm button[type=submit],#soundInputForm button#toneEditorSave {{background:var(--ops-accent);color:var(--ops-on-accent);border:1px solid transparent}}
@@ -15081,6 +15854,7 @@ def ensure_builtin_modules_loaded():
     with loaded_modules_lock:
         loaded_modules["siptrunks"] = siptrunks_runtime
         loaded_modules.setdefault("dialplan", DialplanRuntime())
+        loaded_modules.setdefault(night_ringer.MODULE, NightRingerEndpoint())
         for module in DEVICE_MODULES:
             loaded_modules.setdefault(module, SpeakerRuntime(module))
         module_load_errors.pop("siptrunks", None)
@@ -15109,9 +15883,19 @@ def ensure_builtin_modules_loaded():
                 get_db_connection, get_dict_db_connection, fetch_broadcast, mark_ready, mark_failed,
             )
         module_load_errors.pop(web_widget.MODULE, None)
+        if cap.MODULE not in loaded_modules:
+            loaded_modules[cap.MODULE] = cap_endpoint.Output(sip_query_all, sip_execute, fetch_broadcast, mark_ready, log)
+        module_load_errors.pop(cap.MODULE, None)
+        if save_to_file.MODULE not in loaded_modules:
+            loaded_modules[save_to_file.MODULE] = save_to_file.Output(
+                sip_query_all, sip_execute, fetch_broadcast, mark_ready, mark_failed, log, ULAW_TO_PCM16LE_TABLE,
+            )
+        module_load_errors.pop(save_to_file.MODULE, None)
 
 
 def load_endpoint_web_module(module, missing_ok=False):
+    if module == night_ringer.MODULE:
+        return NightRingerEndpoint()
     if module == "dialplan":
         return DialplanWeb()
     if module in DEVICE_MODULES:
@@ -15128,6 +15912,10 @@ def load_endpoint_web_module(module, missing_ok=False):
         return BuiltinSoundCardWeb()
     if module == web_widget.MODULE:
         return web_widget.WebWidgetEditor(get_db_connection, sip_query_all, sip_execute, sip_form_frame)
+    if module == cap.MODULE:
+        return cap_endpoint.Editor(sip_query_all, sip_execute, sip_form_frame)
+    if module == save_to_file.MODULE:
+        return save_to_file.Editor(sip_query_all, sip_execute, sip_form_frame)
     if not safe_module_name(module):
         if missing_ok:
             return None
@@ -15156,7 +15944,7 @@ def load_endpoint_web_module(module, missing_ok=False):
 def endpoint_module_web_root(module):
     if module == "siptrunks":
         return None
-    if module in {HTTP_REQUEST_MODULE, web_widget.MODULE}:
+    if module in {HTTP_REQUEST_MODULE, cap.MODULE, save_to_file.MODULE, web_widget.MODULE}:
         return None
     package = discover_endpoint_modules(extract_if_trusted=True).get(module)
     if not endpoint_module_can_load(package):
@@ -15191,6 +15979,9 @@ def is_8k_ulaw(file_path):
 
 def resolve_audio_file(audio_file):
     from srv.plugin_audio import is_reference, resolve_clip
+    if str(audio_file or "").startswith("cap-audio/"):
+        clip = cap_inbound.resolve_audio(audio_file)
+        return str(clip) if clip else None
 
     if is_reference(audio_file):
         clip = resolve_clip(audio_file)
@@ -15541,7 +16332,7 @@ def hydrate_active_record_from_history(record):
 
 
 def fetch_pending_broadcast_ids(limit=20):
-    return list_pending_active_broadcast_ids(limit=limit, exclude_sender="sendmsgd")
+    return list_pending_active_broadcast_ids(limit=limit, exclude_sender="")
 
 
 def claim_broadcast_delivery(broadcast_id, stream_id):
@@ -15618,13 +16409,13 @@ def resolve_module_name(module_name, discovered=None):
 
 
 def module_info_type(module_name):
-    if module_name == "dialplan":
+    if module_name in {"dialplan", night_ringer.MODULE}:
         return "Input"
     if module_name in {"siptrunks", *DEVICE_MODULES}:
         return "Input+Output"
-    if module_name == MULTICAST_RTP_MODULE:
+    if module_name in {MULTICAST_RTP_MODULE, cap.MODULE}:
         return "Input+Output"
-    if module_name in {HTTP_REQUEST_MODULE, web_widget.MODULE}:
+    if module_name in {HTTP_REQUEST_MODULE, save_to_file.MODULE, web_widget.MODULE}:
         return "Output"
     if module_name == SERVICE_MONITOR_MODULE:
         return "Input"
@@ -15688,12 +16479,12 @@ def output_module_names():
             continue
         if module_name == SOUND_CARD_MODULE and sound_card_endpoint_count() <= 0:
             continue
-        if module_name == web_widget.MODULE:
+        if module_name in {cap.MODULE, save_to_file.MODULE, web_widget.MODULE}:
             try:
                 if mod.count() <= 0:
                     continue
             except Exception as exc:
-                log(f"web widget endpoint count error: {exc}")
+                log(f"{module_name} endpoint count error: {exc}")
                 continue
         if module_is_output_capable(module_name, mod):
             names.append(module_name)
@@ -16364,7 +17155,7 @@ def sync_modules():
     with loaded_modules_lock:
         loaded_names = list(loaded_modules.keys())
     for module_dir in loaded_names:
-        if module_dir in {"siptrunks", "sipspeakers", "sipatas", "sipconsoles", "dialplan", MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE, SOUND_CARD_MODULE, web_widget.MODULE}:
+        if module_dir in BUILTIN_ENDPOINT_MODULES:
             continue
         if module_dir not in enabled:
             try:
@@ -16373,18 +17164,26 @@ def sync_modules():
                 log(f"unload_module error {module_dir}: {exc}")
 
 
-def schedule_module_sync():
-    """Start one slow third-party module synchronization without blocking IPC."""
-    global module_sync_thread
+def schedule_module_sync(*, package_changed=False):
+    """Synchronize third-party modules without blocking IPC."""
+    global module_sync_thread, module_sync_pending
     with module_sync_task_lock:
-        if module_sync_thread is not None and module_sync_thread.is_alive():
+        if module_sync_thread is not None:
+            module_sync_pending |= package_changed
             return module_sync_thread
 
         def worker():
-            try:
-                sync_modules()
-            except Exception as exc:
-                log(f"background sync_modules error: {exc}")
+            global module_sync_thread, module_sync_pending
+            while True:
+                try:
+                    sync_modules()
+                except Exception as exc:
+                    log(f"background sync_modules error: {exc}")
+                with module_sync_task_lock:
+                    if not module_sync_pending:
+                        module_sync_thread = None
+                        return
+                    module_sync_pending = False
 
         module_sync_thread = threading.Thread(target=worker, name="endpoint-module-sync", daemon=True)
         module_sync_thread.start()
@@ -16392,8 +17191,11 @@ def schedule_module_sync():
 
 
 def shutdown_all():
-    global server_socket
+    global server_socket, cap_feed_poller
     broadcast_watcher_stop.set()
+    if cap_feed_poller is not None:
+        cap_feed_poller.shutdown()
+        cap_feed_poller = None
     close_multicast_gateway_source()
     for module_dir in list(loaded_modules.keys()):
         unload_module(module_dir)
@@ -16481,6 +17283,8 @@ def dispatch_to_module(module_name, action, stream_id, msg_id, sub_targets, meta
 
 def dispatch(action, stream_id, msg_id, targets, metadata=None, *, public_message=None):
     target_map = normalize_targets(targets)
+    if (metadata or {}).get("runtime_kind") == night_ringer.RUNTIME_KIND:
+        target_map.pop(web_widget.MODULE, None)
     if not target_map:
         log(f"dispatch no_targets action={action} stream={stream_id} msg={msg_id}")
         page_debug(f"dispatch_no_targets action={action} stream={stream_id} msg={msg_id} targets={targets}")
@@ -16489,7 +17293,7 @@ def dispatch(action, stream_id, msg_id, targets, metadata=None, *, public_messag
     page_debug(f"dispatch_start action={action} stream={stream_id} msg={msg_id} target_map={target_map}")
     for module_name, sub_targets in target_map.items():
         module_metadata = metadata
-        if module_name in {web_widget.MODULE, "siptrunks", *DEVICE_MODULES} and public_message:
+        if module_name in {cap.MODULE, save_to_file.MODULE, web_widget.MODULE, "siptrunks", *DEVICE_MODULES} and public_message:
             module_metadata = {**(metadata or {}), "public_message": public_message}
         threading.Thread(
             target=dispatch_to_module,
@@ -16786,7 +17590,10 @@ def handle_stream_prepare(
     identity = stream_identity(targets)
     multicast_linein_broadcast = "__OPS_RUNTIME_KIND_MULTICAST_LINEIN__" in targets
     linein_broadcast = multicast_linein_broadcast or "__OPS_RUNTIME_KIND_LINEIN__" in targets
-    targets = [target for target in targets if target not in {"__OPS_RUNTIME_KIND_LINEIN__", "__OPS_RUNTIME_KIND_MULTICAST_LINEIN__"}]
+    night_ringer_broadcast = "__OPS_RUNTIME_KIND_NIGHT_RINGER__" in targets
+    targets = [target for target in targets if target not in {
+        "__OPS_RUNTIME_KIND_LINEIN__", "__OPS_RUNTIME_KIND_MULTICAST_LINEIN__", "__OPS_RUNTIME_KIND_NIGHT_RINGER__",
+    }]
     if internal_codec is None:
         internal_codec = (
             INTERNAL_STREAMING_CODEC_PCM
@@ -16801,6 +17608,8 @@ def handle_stream_prepare(
         log(f"handle_stream_prepare sync_modules error stream={stream_id}: {exc}")
         page_debug(f"handle_stream_prepare_sync_error stream={stream_id} error={exc.__class__.__name__}: {exc}")
     target_map = normalize_targets(targets)
+    if night_ringer_broadcast:
+        target_map.pop(web_widget.MODULE, None)
     if not target_map:
         log(f"handle_stream_prepare no_target_modules action={action_name} stream={stream_id} msg={msg_id} targets={targets}")
         page_debug(f"handle_stream_prepare_no_target_modules action={action_name} stream={stream_id} msg={msg_id} targets={targets}")
@@ -16811,6 +17620,8 @@ def handle_stream_prepare(
     audio_metadata.update(identity)
     if linein_broadcast:
         audio_metadata["runtime_kind"] = "multicast_linein" if multicast_linein_broadcast else "linein"
+    elif night_ringer_broadcast:
+        audio_metadata["runtime_kind"] = night_ringer.RUNTIME_KIND
     page_debug(
         f"handle_stream_prepare_contract action={action_name} stream={stream_id} "
         f"metadata={audio_metadata}"
@@ -16894,7 +17705,192 @@ def handle_sendmsg(conn, parts):
     conn.sendall(b"DONE\n")
 
 
+@dataclass
+class BroadcastDelivery:
+    priority: str
+    recipients: dict
+    has_audio: bool
+    groups: frozenset = field(default_factory=frozenset)
+    interrupted: threading.Event = field(default_factory=threading.Event)
+
+    def overlaps(self, other):
+        if self.groups and other.groups and (
+            self.groups & other.groups or "0" in self.groups or "0" in other.groups
+        ):
+            return True
+        for module in self.recipients.keys() & other.recipients.keys():
+            ours = self.recipients[module]
+            theirs = other.recipients[module]
+            if ours & theirs or {"0", "all"} & (ours | theirs):
+                return True
+        return False
+
+
+class BroadcastDeliveryQueue:
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.waiting = {}
+        self.playing = {}
+
+    def _can_start(self, stream_id, delivery):
+        emergency = delivery.priority == "Emergency"
+        if emergency and not delivery.has_audio:
+            return True
+        for other_id, other in self.waiting.items():
+            if other_id == stream_id:
+                break
+            if other.priority == delivery.priority and delivery.overlaps(other):
+                return False
+        if not emergency:
+
+            for other in self.waiting.values():
+                takes_precedence = other.priority == "Emergency" or (
+                    delivery.priority == "Low" and other.priority == "High"
+                )
+                if takes_precedence and other.has_audio and delivery.overlaps(other):
+                    return False
+
+        overlapping = [other for other in self.playing.values() if delivery.overlaps(other)]
+        if not emergency:
+            return not overlapping
+        if any(other.priority == "Emergency" for other in overlapping):
+            return False
+        for other in overlapping:
+            other.interrupted.set()
+        return not overlapping
+
+    def acquire(self, stream_id, delivery, check_pending):
+        with self.changed:
+            self.waiting[stream_id] = delivery
+        try:
+            while True:
+                status = check_pending()
+                if status:
+                    return status
+                with self.changed:
+                    if self._can_start(stream_id, delivery):
+                        if delivery.has_audio:
+                            self.playing[stream_id] = delivery
+                        return None
+                    self.changed.wait(timeout=0.5)
+        finally:
+            with self.changed:
+                del self.waiting[stream_id]
+                self.changed.notify_all()
+
+    def release(self, stream_id):
+        with self.changed:
+            if self.playing.pop(stream_id, None) is not None:
+                self.changed.notify_all()
+
+
+broadcast_delivery_queue = BroadcastDeliveryQueue()
+
+
+def broadcast_group_deliveries(broadcast):
+    groups = recipient_group_ids(broadcast.get("groups"))
+    all_groups = "0" in groups
+    if (
+        (len(groups) < 2 and not all_groups)
+        or broadcast.get("monitor_child")
+        or broadcast.get("delivery_parent_id")
+    ):
+        return []
+
+    explicit = broadcast.get("explicit_targets") is not None
+    remaining_targets = set(broadcast_target_tokens(broadcast)) if explicit else set()
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            rows = fetch_group_rows(cur, None if all_groups else groups)
+            if all_groups and not explicit and regular_group_targets(rows):
+                cur.execute("SELECT id FROM users")
+                remaining_targets = set(broadcast_target_tokens({
+                    **broadcast,
+                    "explicit_targets": ["guest", *(f"user/{row[0]}" for row in cur.fetchall())],
+                }))
+    finally:
+        conn.close()
+    rows_by_id = {str(row["id"]): row for row in rows}
+    if all_groups:
+        groups = [group for group in rows_by_id if group != "0"]
+    batches = []
+    assigned_targets = set()
+    for group in groups:
+        row = rows_by_id.get(group)
+        if not row:
+            continue
+        targets = broadcast_target_tokens({
+            **broadcast,
+            "explicit_targets": regular_group_targets([row]),
+        })
+        targets = [
+            target for target in targets
+            if target not in assigned_targets and (not explicit or target in remaining_targets)
+        ]
+        if not targets:
+            continue
+        assigned_targets.update(targets)
+        batches.append((group, targets))
+    unassigned = remaining_targets - assigned_targets
+    if unassigned:
+        batches.append(("", sorted(unassigned)))
+    if len(batches) < 2:
+        return []
+
+    deliveries = []
+    for group, targets in batches:
+        child_stream_id = uuid.uuid4().hex
+        child = dict(
+            broadcast,
+            id=uuid.uuid4().hex,
+            groups=group or broadcast["groups"],
+            explicit_targets=targets,
+            delivery=f"{QUEUED_DELIVERY_PREFIX}{child_stream_id}",
+            delivery_group=group,
+            delivery_parent_id=broadcast["id"],
+            source_broadcast_id=broadcast["id"],
+        )
+        deliveries.append((child_stream_id, child))
+    return deliveries
+
+
+def deliver_broadcast_groups(stream_id, broadcast_id, deliveries):
+    if not stage_broadcast_delivery_groups(broadcast_id, stream_id, [child for _, child in deliveries]):
+        return "expired"
+    with ThreadPoolExecutor(max_workers=len(deliveries)) as workers:
+        tasks = [
+            workers.submit(finish_claimed_broadcast_delivery, child_stream_id, child["id"], "group_delivery", group_delivery=True)
+            for child_stream_id, child in deliveries
+        ]
+        results = []
+        for task in tasks:
+            try:
+                results.append(task.result())
+            except Exception as exc:
+                log(f"group_delivery error broadcast={broadcast_id}: {exc}")
+                results.append("failed")
+    for status in ("sent", "stopped", "failed", "cancelled", "dropped", "expired"):
+        if status in results:
+            return status
+
+
+def broadcast_queue_status(broadcast_id, parent_id=None):
+    if not fetch_broadcast(broadcast_id):
+        return "expired"
+    if active_broadcast_stop_requested(broadcast_id) or (
+        parent_id and active_broadcast_stop_requested(parent_id)
+    ):
+        return "cancelled"
+    return None
+
+
 def deliver_broadcast(stream_id, broadcast_id):
+    with contextlib.ExitStack() as resources:
+        return deliver_broadcast_to_targets(stream_id, broadcast_id, resources)
+
+
+def deliver_broadcast_to_targets(stream_id, broadcast_id, resources):
     from clientd import (
         send_stream_frame,
         start_desktop_broadcast_stream,
@@ -16916,12 +17912,50 @@ def deliver_broadcast(stream_id, broadcast_id):
     if should_drop:
         log(f"handle_broadcast dropped broadcast={broadcast_id}: sending to all recipients is disabled")
         return "dropped"
-    if active_broadcast_stop_requested(broadcast_id):
-        return "stopped"
+    parent_id = broadcast.get("delivery_parent_id")
+    if active_broadcast_stop_requested(broadcast_id) or (
+        parent_id and active_broadcast_stop_requested(parent_id)
+    ):
+        return "cancelled"
+    deliveries = broadcast_group_deliveries(broadcast)
+    if deliveries:
+        return deliver_broadcast_groups(stream_id, broadcast_id, deliveries)
     targets = broadcast_target_tokens(broadcast)
     broadcast["shortmessage"] = developer_short_message(broadcast.get("shortmessage") or "")
     msg_type = broadcast.get("type")
     internal_codec = configured_internal_streaming_codec() if is_audio_type(msg_type) else None
+    audio_files = broadcast.get("audio") or ""
+    first_frame = None
+    if internal_codec is not None:
+        gen = resources.enter_context(contextlib.closing(broadcast_audio_frames(audio_files, internal_codec)))
+        first_frame = next(gen, None)
+    target_map = normalize_targets(targets) if targets else {}
+    recipients = {module: set(sub_targets) for module, sub_targets in target_map.items()}
+    desktop_targets = {token for token in targets if token == "guest" or token.startswith("user/")}
+    explicit = broadcast.get("explicit_targets")
+    if parent_id:
+        groups = frozenset(recipient_group_ids(broadcast.get("delivery_group")))
+    else:
+        groups = frozenset(recipient_group_ids(broadcast.get("groups"))) if not explicit else frozenset()
+    if "0" in groups:
+        desktop_targets.add("all")
+    if desktop_targets:
+        recipients["desktop"] = desktop_targets
+    priority = str(broadcast.get("priority") or "").strip().title()
+    if priority not in MESSAGE_PRIORITY_ORDER:
+        priority = "Normal"
+    delivery = BroadcastDelivery(priority, recipients, first_frame is not None and bool(recipients), groups)
+    status = broadcast_delivery_queue.acquire(
+        stream_id, delivery, lambda: broadcast_queue_status(broadcast_id, parent_id),
+    )
+    if status:
+        return status
+    if delivery.interrupted.is_set():
+        return "cancelled"
+    dispatching = f"sending:dispatching:{stream_id}"
+    if not mark_active_broadcast_delivery(broadcast_id, dispatching):
+        return "expired"
+    broadcast["delivery"] = dispatching
 
     try:
         from srv.email_delivery import queue_broadcast_email
@@ -16939,7 +17973,6 @@ def deliver_broadcast(stream_id, broadcast_id):
             return "sent"
         log(f"handle_broadcast no_targets stream={stream_id} broadcast={broadcast_id} groups={broadcast.get('groups')}")
         return "failed"
-    audio_files = broadcast.get("audio") or ""
     selected_font = str(broadcast.get("font") or "").strip()
     font_record = None
     if selected_font:
@@ -16971,14 +18004,7 @@ def deliver_broadcast(stream_id, broadcast_id):
     if internal_codec is not None:
         use_pcm = internal_streaming_uses_pcm(internal_codec)
         metadata.update(internal_stream_audio_metadata(internal_codec))
-        gen = broadcast_audio_frames(audio_files, internal_codec)
-        try:
-            first_frame = next(gen)
-            has_audio = True
-        except StopIteration:
-            has_audio = False
-        if has_audio:
-            target_map = normalize_targets(targets)
+        if first_frame is not None:
             endpoint_state = None
             if target_map:
                 endpoint_state = create_stream_state(stream_id, target_map)
@@ -16994,6 +18020,8 @@ def deliver_broadcast(stream_id, broadcast_id):
                         sample_rate=ENDPOINT_PCM_SAMPLE_RATE if use_pcm else 8000,
                         broadcast=broadcast,
                     )
+                    if desktop_sock is not None:
+                        resources.callback(desktop_sock.close)
                 except Exception as exc:
                     desktop_sock = None
                     desktop_result = {}
@@ -17005,13 +18033,20 @@ def deliver_broadcast(stream_id, broadcast_id):
                     pop_stream_state(stream_id)
                 return "failed"
             if endpoint_state is not None:
-                ready = endpoint_state.ready_event.wait(23.0 if DEVICE_MODULES.intersection(target_map) else 10.0)
+                ready_deadline = time.monotonic() + (23.0 if DEVICE_MODULES.intersection(target_map) else 10.0)
+                while not delivery.interrupted.is_set():
+                    remaining = ready_deadline - time.monotonic()
+                    if remaining <= 0 or endpoint_state.ready_event.wait(min(0.1, remaining)):
+                        break
+                ready = endpoint_state.ready_event.is_set()
                 log(
                     f"handle_broadcast endpoints_ready stream={stream_id} ready={ready} "
                     f"ready_modules={sorted(endpoint_state.ready_modules)} "
                     f"failed_modules={sorted(endpoint_state.failed_modules)} "
                     f"pending={sorted(endpoint_state.pending_modules)}"
                 )
+                if delivery.interrupted.is_set():
+                    return "stopped"
                 if not endpoint_state.ready_modules and desktop_matched <= 0:
                     finish_stream(stream_id, stopped=True)
                     log(f"handle_broadcast all endpoints failed stream={stream_id} broadcast={broadcast_id}")
@@ -17019,6 +18054,7 @@ def deliver_broadcast(stream_id, broadcast_id):
             recording = None
             try:
                 recording = BroadcastRecordingWriter(broadcast_id, internal_codec)
+                resources.callback(recording.close)
             except Exception as exc:
                 log(f"broadcast recording start error broadcast={broadcast_id}: {exc}")
             frame_duration = 160 / 8000
@@ -17045,9 +18081,12 @@ def deliver_broadcast(stream_id, broadcast_id):
 
             mark_active_broadcast_delivery(broadcast_id, f"sending:playing:{stream_id}")
             for frame in itertools.chain([first_frame], gen):
+                if delivery.interrupted.is_set():
+                    stopped = True
+                    break
                 if frames_since_stop_check <= 0:
                     frames_since_stop_check = stop_check_interval
-                    if active_broadcast_stop_requested(broadcast_id):
+                    if broadcast_queue_status(broadcast_id, parent_id):
                         stopped = True
                         break
                 frames_since_stop_check -= 1
@@ -17079,7 +18118,7 @@ def deliver_broadcast(stream_id, broadcast_id):
 
 
                     next_send_time = time.perf_counter()
-            mark_active_broadcast_delivery(broadcast_id, f"sending:{stream_id}")
+            mark_active_broadcast_delivery(broadcast_id, dispatching)
             try:
                 if desktop_sock is not None:
                     desktop_sock.close()
@@ -17104,11 +18143,8 @@ def deliver_broadcast(stream_id, broadcast_id):
                         log(f"web widget audio archive error broadcast={broadcast_id}: {exc}")
             if recording_path:
                 try:
-                    updated = dict(broadcast or {})
-                    updated["runtime_recording"] = recording_path
-                    updated["runtime_recording_codec"] = "wav"
-                    updated["runtime_recording_sample_rate"] = recording.sample_rate
-                    put_active_broadcast(updated)
+                    if not save_active_broadcast_recording(broadcast_id, recording_path, recording.sample_rate):
+                        recording.path.unlink(missing_ok=True)
                 except Exception as exc:
                     log(f"broadcast recording persist error broadcast={broadcast_id}: {exc}")
             return "stopped" if stopped else "sent"
@@ -17118,43 +18154,45 @@ def deliver_broadcast(stream_id, broadcast_id):
     return "stopped" if active_broadcast_stop_requested(broadcast_id) else "sent"
 
 
-def finish_claimed_broadcast_delivery(stream_id, broadcast_id, source):
+def finish_claimed_broadcast_delivery(stream_id, broadcast_id, source, *, group_delivery=False):
     try:
-        try:
-            sync_modules()
-        except Exception as exc:
-            log(f"{source} sync_modules error broadcast={broadcast_id}: {exc}")
+        if not group_delivery:
+            try:
+                sync_modules()
+            except Exception as exc:
+                log(f"{source} sync_modules error broadcast={broadcast_id}: {exc}")
         broadcast = fetch_broadcast(broadcast_id)
         try:
-            status = deliver_broadcast(stream_id, broadcast_id)
+            status = deliver_broadcast(stream_id, broadcast_id) if broadcast else "expired"
         except Exception:
             mark_active_broadcast_delivery(broadcast_id, "failed")
             raise
         clear_active_broadcast_stop_request(broadcast_id)
-        if status == "sent":
-            mark_broadcast_history_delivery(broadcast_id, "sent")
-            mark_active_broadcast_delivery(broadcast_id, "sent")
-            log(f"{source} dispatched broadcast={broadcast_id} stream={stream_id}")
-        elif status == "stopped":
+        if status != "expired" and not fetch_broadcast(broadcast_id):
+            status = "expired"
+        history_status = status
+        active_status = status
+        if status == "stopped":
             persistent = bool(broadcast) and not record_is_bell(broadcast) and not record_is_immediate(broadcast)
-            mark_broadcast_history_delivery(broadcast_id, "stopped" if persistent else "cancelled")
-            mark_active_broadcast_delivery(broadcast_id, "stopped")
-            log(f"{source} stopped broadcast={broadcast_id} stream={stream_id} persistent={persistent}")
+            history_status = "stopped" if persistent else "cancelled"
         elif status == "dropped":
-            mark_broadcast_history_delivery(broadcast_id, "cancelled")
-            mark_active_broadcast_delivery(broadcast_id, "cancelled")
-            log(f"{source} dropped broadcast={broadcast_id}: sending to all recipients is disabled")
-        else:
-            mark_broadcast_history_delivery(broadcast_id, "failed")
-            mark_active_broadcast_delivery(broadcast_id, "failed")
-            log(f"{source} dispatch_failed broadcast={broadcast_id} stream={stream_id}")
+            history_status = active_status = "cancelled"
+        if not group_delivery:
+            mark_broadcast_history_delivery(broadcast_id, history_status)
+        if status != "expired":
+            mark_active_broadcast_delivery(broadcast_id, active_status)
+        log(f"{source} {status} broadcast={broadcast_id} stream={stream_id}")
+        return status
     finally:
-        with stream_states_lock:
-            unfinished = stream_id in stream_states
-        if unfinished:
-            finish_stream(stream_id, stopped=True)
-        with broadcast_delivery_lock:
-            broadcast_delivery_ids.discard(broadcast_id)
+        try:
+            with stream_states_lock:
+                unfinished = stream_id in stream_states
+            if unfinished:
+                finish_stream(stream_id, stopped=True)
+        finally:
+            broadcast_delivery_queue.release(stream_id)
+            with broadcast_delivery_lock:
+                broadcast_delivery_ids.discard(broadcast_id)
 
 
 def handle_broadcast(conn, parts):
@@ -17249,6 +18287,7 @@ def deliver_pending_broadcast(broadcast_id):
 
 def broadcast_watcher_loop():
     log("broadcast_watcher polling interval=0.05s")
+    next_file_expiration_check = 0.0
     while not broadcast_watcher_stop.is_set():
         try:
             for broadcast_id in fetch_pending_broadcast_ids():
@@ -17257,6 +18296,13 @@ def broadcast_watcher_loop():
                     args=(broadcast_id,),
                     daemon=True,
                 ).start()
+            now = time.monotonic()
+            if now >= next_file_expiration_check:
+                next_file_expiration_check = now + 1.0
+                with loaded_modules_lock:
+                    archive_output = loaded_modules.get(save_to_file.MODULE)
+                if archive_output is not None:
+                    archive_output.poll_expirations()
         except Exception as exc:
             log(f"broadcast_watcher error: {exc}")
         broadcast_watcher_stop.wait(0.05)
@@ -17283,7 +18329,7 @@ def normalize_module_status_endpoints(module_info):
             capabilities = endpoint.get("capabilities")
             if not isinstance(capabilities, list):
                 capabilities = []
-            if "bells" not in capabilities:
+            if endpoint["bell_capable"] and "bells" not in capabilities:
                 capabilities.append("bells")
             endpoint["capabilities"] = capabilities
     module_info["count"] = len(endpoints)
@@ -17634,6 +18680,22 @@ def handle_ipc_client(conn):
 
             handle_ipc(conn, parts)
             return
+        if command == "NIGHT_RINGER_BLF":
+            from sip.index import sip_server
+            from srv import plugin_sip
+
+            token = plugin_sip.runtime_token
+            if len(parts) != 4 or not token or not hmac.compare_digest(parts[1].encode(), token.encode()):
+                send_ipc_json(conn, {"ok": False, "error": "Unauthorized BLF check."})
+                return
+            try:
+                status = sip_server.night_ringers.probe(sip_server, parts[2], parts[3])
+                send_ipc_json(conn, {"ok": True, "status": status})
+            except ValueError as exc:
+                send_ipc_json(conn, {"ok": False, "error": str(exc)})
+            except OSError:
+                send_ipc_json(conn, {"ok": False, "error": "Error getting BLF status."})
+            return
         if command == "PLUGIN_SOUND":
             from srv.plugin_sound import authorized_request
 
@@ -17743,6 +18805,9 @@ def handle_ipc_client(conn):
                         conn.sendall(json.dumps({"ok": False, "error": str(exc)}).encode("utf-8") + b"\n")
         elif command == "LIST_ENDPOINT_MODULES":
             handle_list_endpoint_modules(conn)
+        elif command == "SYNC_ENDPOINT_MODULES":
+            schedule_module_sync(package_changed=True)
+            send_ipc_json(conn, {"ok": True})
         else:
             conn.sendall(b"ERROR\n")
     except Exception as exc:

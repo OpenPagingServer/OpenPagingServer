@@ -169,11 +169,23 @@ function blockDemoSettingsChange() {
     return true;
 }
 
-document.addEventListener('submit', function(event) {
-    if (event.target.closest('[data-demo-mode="1"]') && blockDemoSettingsChange()) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
+function preventDemoSettingsAction(event) {
+    if (!blockDemoSettingsChange()) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+}
+
+document.addEventListener('click', function(event) {
+    const control = event.target.closest?.('button, input, [data-demo-settings-action]');
+    if (!control) return;
+    if (control.hasAttribute('data-demo-settings-action') ||
+        (control.form?.closest('[data-demo-mode="1"]') && ['submit', 'image'].includes(control.type))) {
+        preventDemoSettingsAction(event);
     }
+}, true);
+
+document.addEventListener('submit', function(event) {
+    if (event.target.closest('[data-demo-mode="1"]')) preventDemoSettingsAction(event);
 }, true);
 
 function postSettings(formId, buttonId, statusId, successText, reloadAfter) {

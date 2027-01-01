@@ -356,7 +356,7 @@ def build_monitor_message_child_records(cursor, base_record):
 
 
 def record_is_livepage(record):
-    return str((record or {}).get("runtime_kind") or "").strip().lower() in {"livepage", "linein"}
+    return str((record or {}).get("runtime_kind") or "").strip().lower() in {"livepage", "linein", "night_ringer"}
 
 
 def record_is_bell(record):

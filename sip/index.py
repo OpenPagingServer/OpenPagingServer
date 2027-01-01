@@ -51,7 +51,7 @@ from audio_utils import generate_wav, chain_generators, generate_supervision_bee
 from rtp import RTPSession
 from broadcasts import query_setting
 from sip.tls_config import hostname_matches
-from sip import blf, moh, phone_keys, transparent, wakeup, routes as sip_routes
+from sip import blf, moh, night_ringer, provisioning, transparent, wakeup, routes as sip_routes
 from srv.optional_features import CALL_RECORDING, feature_enabled, feature_override
 
 
@@ -199,7 +199,6 @@ def sip_sockname(sock):
         return "unknown"
 
 loaded_triggers = {}
-immediate_cancel_triggers = set()
 triggers_dir = os.path.join(os.path.dirname(__file__), "triggers")
 if os.path.isdir(triggers_dir):
     for filename in os.listdir(triggers_dir):
@@ -211,8 +210,6 @@ if os.path.isdir(triggers_dir):
             spec.loader.exec_module(module)
             if hasattr(module, "trigger_name") and hasattr(module, "handle"):
                 loaded_triggers[module.trigger_name] = module.handle
-                if getattr(module, "immediate_cancel", False):
-                    immediate_cancel_triggers.add(module.trigger_name)
 
 class SipCongestionError(Exception):
     pass
@@ -827,11 +824,12 @@ class SipServer:
         self.registration_peers = {}
         self.line_keys = blf.LineKeys()
         self.blf_thread = None
+        self.night_ringers = night_ringer.NightRingers()
+        self.night_ringer_thread = None
         self.client_transactions = {}
         self.outbound_calls = {}
         self.outbound_trunks = {}
         self.tcp_buffers = {}
-        self.immediate_trigger_calls = {}
         self.rtp_port_cursor = None
         self.public_ip_cache = {"value": "", "loaded_at": 0.0}
         self.intrusion_trunk_networks = ()
@@ -1978,7 +1976,7 @@ class SipServer:
 
         return False
 
-    def get_endpoint_trigger(self, extension, origin=None, speaker_caller=None):
+    def get_endpoint_trigger(self, extension, origin=None, speaker_caller=None, *, disa_outbound=None):
         try:
             conn = self.connect_db()
             try:
@@ -1996,17 +1994,25 @@ class SipServer:
                     device = sip_routes.device(cur, origin)
                     number = extension.replace("%23", "#")
                     outbound = None
+                    caller_name = ""
+                    access = ""
                     if device:
                         caller_name, caller_number, access, kind = device
                         if speaker_caller is not None and caller_number:
                             speaker_caller.update(cid=str(caller_number), cnam=" ".join(str(caller_name or "").splitlines()).strip())
                             if kind in ("phone", "consoleata") and speaker_caller["cnam"]:
                                 speaker_caller["sender"] = speaker_caller["cnam"]
-                    if phone_keys.ADDRESS.fullmatch(number):
-                        action = phone_keys.resolve(cur, origin, number) if device else None
+                    if provisioning.PHONE_KEY_ADDRESS.fullmatch(number):
+                        action = provisioning.resolve_phone_key(cur, origin, number) if device else None
                         return action or ("not_found", None, None, None, None)
-                    if device:
-                        outbound = sip_routes.best(cur, access, number)
+                    if device and provisioning.EXTRA_PHONE_KEY_DIAL_ADDRESS.fullmatch(number):
+                        action = provisioning.resolve_phone_key(cur, origin, number)
+                        if action:
+                            return action
+                    if disa_outbound is True or (disa_outbound is None and device):
+                        route_access = (access or "") if device else sip_routes.origin_partitions(cur, origin)
+                        if route_access is not None:
+                            outbound = sip_routes.best(cur, route_access, number)
                     cur.execute(
                         f"SELECT d.`trigger`, {passcode_expr}, d.`group`, COALESCE(d.speaker_id,p.speaker_id), d.priority "
                         "FROM `endpoints-input-siptrunk` d LEFT JOIN `endpoints-input-siptrunk` p ON p.id=d.parent_id "
@@ -2019,6 +2025,8 @@ class SipServer:
                     for trigger, passcode, groups, speaker, priority in cur.fetchall():
                         if outbound and outbound[0] > priority:
                             break
+                        if device and str(trigger).startswith("nightringer:"):
+                            continue
                         speaker_name = None
                         if str(trigger).startswith("intercom:"):
                             ids = trigger.rsplit(":", 1)[-1]
@@ -2045,7 +2053,7 @@ class SipServer:
         except Exception:
             return "error", None, None, None, None
 
-    def get_disa_extensions(self, entry_extension, origin):
+    def get_disa_extensions(self, entry_extension, origin, allow_outbound):
         try:
             conn = self.connect_db()
             try:
@@ -2057,9 +2065,9 @@ class SipServer:
                         (origin, entry_extension, entry_extension.replace("#", "%23")),
                     )
                     numbers = [row[0] for row in cur.fetchall()]
-                    device = sip_routes.device(cur, origin)
-                    if device:
-                        for _, _, rules, _ in sip_routes.choices(cur, device[2]):
+                    access = sip_routes.origin_partitions(cur, origin) if allow_outbound else None
+                    if access is not None:
+                        for _, _, rules, _ in sip_routes.choices(cur, access):
                             numbers.extend(rules)
                     return numbers
             finally:
@@ -3486,6 +3494,72 @@ class SipServer:
         text = str(value or "").strip().replace('"', "")
         return text[:100]
 
+    def send_outbound_message(self, trunk_id, destination, message, *, markdown=False):
+        trunk = self.fetch_trunk_row(trunk_id)
+        if not trunk:
+            raise SipOutboundRouteError("SIP trunk not found")
+        route, state = self.choose_outbound_route(trunk)
+        if not route:
+            raise SipOutboundRouteError("No reachable SIP server is configured for this trunk")
+        transport = route["transport"]
+        temporary = state is None
+        if temporary:
+            state = {"id": str(trunk_id), "conn": None, "send_lock": threading.Lock()}
+        try:
+            if transport in {"tcp", "tls"} and state.get("conn") is None:
+                self.open_outbound_state_connection(state, route)
+            host, port = self.local_signaling_address(route, state, nat_mode=trunk.get("outbound_nat"))
+            target = destination if destination.lower().startswith("sips:") else self.target_uri_for_number(destination, route)
+            username = str(trunk.get("username") or "").strip()
+            from_user = str(trunk.get("callerid_number") or username or "openpagingserver")
+            from_uri = f"sip:{urllib.parse.quote(from_user, safe='+*')}@{self.route_domain(route)}"
+            call_id = f"{uuid.uuid4().hex}@{host}"
+            tag = uuid.uuid4().hex[:12]
+            content_type = "text/markdown" if markdown else "text/plain"
+            content_length = len(message.encode("utf-8"))
+            auth_header = None
+            for sequence in (1, 2):
+                branch = uuid.uuid4().hex
+                cseq = f"{sequence} MESSAGE"
+                lines = [
+                    f"MESSAGE {target} SIP/2.0",
+                    f"Via: SIP/2.0/{transport.upper()} {host}:{port};branch=z9hG4bK{branch}{self.sip_via_params(transport)}",
+                    "Max-Forwards: 70",
+                    f"From: <{from_uri}>;tag={tag}",
+                    f"To: <{target}>",
+                    f"Call-ID: {call_id}",
+                    f"CSeq: {cseq}",
+                    "User-Agent: OpenPagingServer",
+                    *(f"Route: {value}" for value in self.initial_route_headers(route)),
+                ]
+                if auth_header:
+                    lines.append(auth_header)
+                lines.extend((f"Content-Type: {content_type}; charset=UTF-8", f"Content-Length: {content_length}", "", message))
+                txn = self.start_client_transaction(call_id, cseq)
+                try:
+                    self.send_trunk_payload(state, route, "\r\n".join(lines))
+                    response, _ = self.wait_for_final_response(txn, 8.0)
+                finally:
+                    self.finish_client_transaction(call_id, cseq)
+                if response is None:
+                    raise SipOutboundRouteError("SIP MESSAGE timed out")
+                status = safe_int(response.get("status_code"), 0)
+                if 200 <= status < 300:
+                    return
+                if sequence == 1 and username and status in (401, 407):
+                    proxy = status == 407
+                    header = "proxy-authenticate" if proxy else "www-authenticate"
+                    auth_header = self.build_digest_header(
+                        response.get("headers", {}).get(header, ""), username,
+                        str(trunk.get("password") or "").strip(), "MESSAGE", target, proxy=proxy,
+                    )
+                    if auth_header:
+                        continue
+                raise SipOutboundRouteError(f"SIP MESSAGE failed ({status})")
+        finally:
+            if temporary:
+                self.close_outbound_state_connection(state)
+
     def build_outbound_invite(self, call, trunk, route, auth_header=None, extra_headers=None):
         number = str(call.number or "").strip()
         route_transport = str(route.get("transport") or "udp").lower()
@@ -4710,71 +4784,6 @@ class SipServer:
         ])
         return "\r\n".join(lines) + "\r\n\r\n"
 
-    def immediate_trigger_context(self, call_id):
-        now = time.monotonic()
-        cutoff = now - 120.0
-        with self.lock:
-            stale_call_ids = [
-                cached_call_id
-                for cached_call_id, context in self.immediate_trigger_calls.items()
-                if float(context.get("created_at") or 0.0) < cutoff
-            ]
-            for cached_call_id in stale_call_ids:
-                self.immediate_trigger_calls.pop(cached_call_id, None)
-            context = self.immediate_trigger_calls.get(call_id)
-            if context is not None:
-                return False, context["branch"]
-            branch = uuid.uuid4().hex[:10]
-            self.immediate_trigger_calls[call_id] = {
-                "created_at": now,
-                "branch": branch,
-            }
-            return True, branch
-
-    def build_immediate_cancel(
-        self,
-        headers,
-        source_ip,
-        source_port,
-        local_sip_ip,
-        local_sip_port,
-        branch,
-        transport="udp",
-        nat_mode=None,
-    ):
-        contact = self.normalize_dialog_contact(
-            self.get_first(headers, "Contact"),
-            source_ip,
-            source_port,
-            transport=transport,
-            nat_mode=nat_mode,
-        )
-        request_uri = self.sip_uri_from_header(contact)
-        if not request_uri:
-            request_uri = f"sip:{source_ip}:{source_port}"
-        invite_cseq = self.get_first(headers, "CSeq")
-        cseq_number = str(invite_cseq or "1").strip().split(" ", 1)[0] or "1"
-        signaling_port = self.active_port or local_sip_port or 5060
-        lines = [
-            f"CANCEL {request_uri} SIP/2.0",
-            f"Via: SIP/2.0/{transport.upper()} {local_sip_ip}:{signaling_port};branch=z9hG4bK{branch}{self.sip_via_params(transport)}",
-            f"From: {self.get_first(headers, 'To') or self.get_first(headers, 't')}",
-            f"To: {self.get_first(headers, 'From') or self.get_first(headers, 'f')}",
-            f"Call-ID: {self.get_first(headers, 'Call-ID')}",
-            f"CSeq: {cseq_number} CANCEL",
-            "Max-Forwards: 70",
-        ]
-        for record_route in self.get_all(headers, "Record-Route"):
-            lines.append(f"Route: {record_route}")
-        lines.extend(
-            [
-                'Reason: SIP ;cause=200 ;text="Call completed elsewhere"',
-                "User-Agent: OpenPagingServer",
-                "Content-Length: 0",
-            ]
-        )
-        return "\r\n".join(lines) + "\r\n\r\n"
-
     def send_provisional_response(self, headers, status, source_ip, source_port, transport="udp", conn=None, local_ip=None, local_port=None):
         try:
             response = self.build_response(
@@ -4928,10 +4937,12 @@ class SipServer:
                 call["disa_supervision_cancel"] = threading.Event()
         return generate_supervision_beeps(frequency)
 
-    def stop_call(self, call_id):
+    def stop_call(self, call_id, *, remote_hangup=False):
         with self.lock:
             call = self.calls.pop(call_id, None)
         if call is not None:
+            if remote_hangup and hasattr(call["session"], "on_remote_hangup"):
+                call["session"].on_remote_hangup()
             self.stop_inbound_call_media(call)
 
     def stop_inbound_call_media(self, call):
@@ -4961,28 +4972,6 @@ class SipServer:
             parsed_trigger = "#" + parsed_trigger[3:]
         return parsed_trigger, arg
 
-    def run_immediate_cancel_trigger(self, trigger, groups, headers, call_id, speaker_caller=None, on_broadcast=None):
-        parsed_trigger, arg = self.parse_trigger(trigger)
-        if parsed_trigger not in immediate_cancel_triggers:
-            return False, None
-        handler = loaded_triggers.get(parsed_trigger)
-        if handler is None:
-            return False, None
-        should_dispatch, branch = self.immediate_trigger_context(call_id)
-        if should_dispatch:
-            identity = speaker_caller or self.caller_identity_from_headers(headers)
-            try:
-                handler(
-                    arg,
-                    group=groups,
-                    sender=identity.get("sender") or identity.get("cid") or "",
-                    sender_context=identity,
-                    **({"on_broadcast": on_broadcast} if on_broadcast else {}),
-                )
-            except Exception:
-                traceback.print_exc()
-        return True, branch
-
     def build_trigger_result(self, trigger, user, headers, call_id, origin, groups, speaker_caller=None):
         generator = None
         early_media_status = None
@@ -4999,15 +4988,21 @@ class SipServer:
             if speaker_caller and parsed_trigger in ("page", "message", "manualbell"):
                 sender = speaker_caller.get("sender") or sender
             if parsed_trigger == "page":
-                page_group = groups or arg or user
+                page_group = groups or (user if arg == "valet" else arg or user)
                 res = loaded_triggers[parsed_trigger](arg, group=page_group, sender=sender)
+            elif parsed_trigger == "panic":
+                identity = speaker_caller or self.caller_identity_from_headers(headers)
+                res = loaded_triggers[parsed_trigger](arg, group=groups, sender=sender, sender_context=identity)
             elif parsed_trigger == "message" and groups:
                 res = loaded_triggers[parsed_trigger](f"{groups}|{arg}", sender=sender)
             elif parsed_trigger == "disa":
+                _, allow_outbound = sip_routes.disa_options(arg)
                 res = loaded_triggers[parsed_trigger](
                     arg,
-                    load_extensions=lambda: self.get_disa_extensions(user, origin),
-                    route_extension=lambda session, extension: self.route_disa_extension(call_id, session, extension),
+                    load_extensions=lambda: self.get_disa_extensions(user, origin, allow_outbound),
+                    route_extension=lambda session, extension: self.route_disa_extension(
+                        call_id, session, extension, allow_outbound,
+                    ),
                 )
             else:
                 try:
@@ -5095,7 +5090,7 @@ class SipServer:
     def connected_identity(self, call, extension):
         host = call.get("local_sip_ip") or call["local_ip"]
         uri = f"<sip:{urllib.parse.quote(extension, safe='*')}@{host}>"
-        if phone_keys.ADDRESS.fullmatch(extension):
+        if provisioning.PHONE_KEY_ADDRESS.fullmatch(extension):
             uri = f"<sip:{host}>"
         name = " ".join(str(call.get("speaker_name") or "").splitlines()).strip()
         if not name:
@@ -5122,11 +5117,17 @@ class SipServer:
         call["local_cseq"] += 1
         return peer, packet
 
-    def route_disa_extension(self, call_id, session, extension):
+    def route_disa_extension(self, call_id, session, extension, allow_outbound):
         with self.lock:
-            origin = self.calls.get(call_id, {}).get("dialplan_origin")
+            call = self.calls.get(call_id)
+            if call is None or call.get("session") is not session:
+                return False
+            origin = call.get("dialplan_origin")
         caller = {}
-        status, trigger, passcode, groups, speaker_name = self.get_endpoint_trigger(extension, origin, caller)
+
+        status, trigger, passcode, groups, speaker_name = self.get_endpoint_trigger(
+            extension, origin, caller, disa_outbound=allow_outbound,
+        )
         if status != "found":
             return False
         trigger_name, _ = self.parse_trigger(trigger)
@@ -5156,18 +5157,6 @@ class SipServer:
                 if call is None or call["session"] is not old_session:
                     return False
             trigger_name, trigger_arg = self.parse_trigger(trigger)
-            if trigger_name in immediate_cancel_triggers and not passcode:
-                with self.lock:
-                    if self.calls.get(call_id) is not call:
-                        return False
-                    connected_line = None if isinstance(old_session, PasscodeRTPSession) else self.disa_connected_line_update(call, user)
-                if connected_line:
-                    self.send_packet_to_call(*connected_line)
-                self.run_immediate_cancel_trigger(trigger, groups, call["headers"], call_id, call.get("speaker_caller"),
-                                                  self.line_keys.track(call.get("dialplan_origin"), user))
-                self.finish_call(call_id)
-                return True
-
             passcode = str(passcode or "").strip()
             wakeup_call = trigger_name == "wakeup"
             wakeup_context = self.wakeup_session_context(
@@ -5214,7 +5203,7 @@ class SipServer:
                 traceback.print_exc()
                 self.finish_call(call_id)
                 return True
-            if call.get("disa_supervision_frequency"):
+            if trigger_name != "panic" and call.get("disa_supervision_frequency"):
                 if wakeup_call or trigger_name == "intercom" and not passcode:
                     session.on_answer = lambda: self.disa_answer_beeps(call, session)
                 elif not passcode and trigger_name != "disa":
@@ -5484,12 +5473,25 @@ class SipServer:
             return self.build_response(headers, "403 Ambiguous or unknown SIP origin")
         speaker_caller = {}
         db_status, trigger, passcode, trigger_groups, speaker_name = self.get_endpoint_trigger(user, origin, speaker_caller)
-        if phone_keys.ADDRESS.fullmatch(user) and db_status == "not_found":
+        if provisioning.PHONE_KEY_ADDRESS.fullmatch(user) and db_status == "not_found":
             return self.build_response(headers, "404 Not Found", transport=transport)
         if db_status == "unavailable":
             return self.build_response(headers, "480 Temporarily Unavailable", transport=transport)
         trigger_name, trigger_arg = self.parse_trigger(trigger)
-        disa_frequency = int(trigger_arg) if trigger_name == "disa" and trigger_arg in {"2400", "2600"} else None
+        if trigger_name == night_ringer.MODULE:
+            if speaker or not str(trigger_arg or "").isdecimal():
+                return self.build_response(headers, "404 Not Found")
+            try:
+                return self.night_ringers.invite_extension(
+                    self, trigger_arg, headers, (source_ip, source_port), transport, conn,
+                )
+            except pymysql.MySQLError:
+                return self.build_response(headers, "503 SIP routing database unavailable")
+        disa_frequency = None
+        if trigger_name == "disa":
+            frequency, _ = sip_routes.disa_options(trigger_arg)
+            if frequency:
+                disa_frequency = int(frequency)
         wakeup_call = trigger_name == "wakeup"
         if wakeup_call and not wakeup.enabled(self.connect_db):
             return self.build_response(headers, "404 Not Found")
@@ -5509,31 +5511,6 @@ class SipServer:
             early_media_status = "503 Service Unavailable"
             generator = chain_generators(generate_wav("./audio/503.wav"), generate_wav("./audio/database_error.wav"))
         else:
-            immediate_cancel, branch = (False, None) if passcode else self.run_immediate_cancel_trigger(
-                trigger,
-                trigger_groups,
-                headers,
-                call_id,
-                speaker_caller,
-                self.line_keys.track(origin, user),
-            )
-            if immediate_cancel and not phone_keys.ADDRESS.fullmatch(user):
-                local_sip_ip, local_sip_port = self.inbound_response_address(
-                    source_ip,
-                    transport=transport,
-                    conn=conn,
-                    nat_mode=nat_mode,
-                )
-                return self.build_immediate_cancel(
-                    headers,
-                    source_ip,
-                    source_port,
-                    local_sip_ip,
-                    local_sip_port,
-                    branch,
-                    transport=transport,
-                    nat_mode=nat_mode,
-                )
             passcode_str = str(passcode).strip() if passcode is not None else ""
             if passcode_str or wakeup_call:
                 remote_media_ip, remote_media_port, has_video, negotiated_codec, negotiated_payload_type = self.parse_sdp_offer(
@@ -5639,11 +5616,7 @@ class SipServer:
                     extra_headers=["Supported: from-change"] if trigger_name == "disa" else self.speaker_identity_headers(call),
                 )
 
-            if immediate_cancel:
-                generator = generate_wav("./audio/sending.wav")
-                session_class = RTPSession
-            else:
-                session_class, generator, on_start, early_media_status = self.build_trigger_result(trigger, user, headers, call_id, origin, trigger_groups, speaker_caller)
+            session_class, generator, on_start, early_media_status = self.build_trigger_result(trigger, user, headers, call_id, origin, trigger_groups, speaker_caller)
 
         cucm_narrowband = bool(cucm_peer and early_media_status)
         codec_preferences = self.cucm_intercept_codecs() if cucm_narrowband else None
@@ -6268,6 +6241,8 @@ class SipServer:
             response = self.build_response(headers, "200 OK")
         elif method == "SUBSCRIBE":
             response = self.line_keys.subscribe(self, headers, addr, transport, conn)
+        elif method == "NOTIFY":
+            response = self.night_ringers.notify(self, headers, body, addr)
         elif method == "REGISTER":
             username = self.extract_username_from_auth(headers)
             speaker = self.is_speaker_request(headers, "To")
@@ -6317,6 +6292,13 @@ class SipServer:
                     nonce = uuid.uuid4().hex
                     response = self.build_response(headers, "401 Unauthorized", extra_headers=[f'WWW-Authenticate: Digest realm="OpenPagingServer", nonce="{nonce}", algorithm=MD5, qop="auth"'])
         elif method == "INVITE":
+            night_ringer_response = self.night_ringers.extension_response(self, headers, addr, transport)
+            if night_ringer_response is not None:
+                encoded = night_ringer_response.encode("utf-8")
+                if tcp:
+                    return encoded
+                sock.sendto(encoded, addr)
+                return None
             call_id = self.get_first(headers, "Call-ID")
 
             def send_invite_response(message):
@@ -6461,6 +6443,8 @@ class SipServer:
                             self.activate_call_media(call)
                             return None
         elif method == "CANCEL":
+            if self.night_ringers.cancel_extension(self, headers, addr, transport):
+                return None
             call_id = self.get_first(headers, "Call-ID")
             identity = (addr[0], addr[1], self.get_first(headers, "Via"), self.get_first(headers, "CSeq").split()[:1])
             with self.lock:
@@ -6529,8 +6513,12 @@ class SipServer:
                         if call:
                             if call.get("transparent_answer") and addr[0] != call["remote_sip_ip"]:
                                 return None
+                            if hasattr(call["session"], "on_remote_hangup"):
+                                tag = re.search(r";\s*tag=([^;\s]+)", self.get_first(headers, "To"), re.IGNORECASE)
+                                if addr[0] != call["remote_sip_ip"] or not tag or tag[1] != call["local_tag"]:
+                                    return None
                             local_tag = call.get("local_tag")
-                    self.stop_call(call_id)
+                    self.stop_call(call_id, remote_hangup=True)
                 response = self.build_response(headers, "200 OK", call_tag=local_tag)
         elif method == "INFO":
             call_id = self.get_first(headers, "Call-ID")
@@ -6545,7 +6533,8 @@ class SipServer:
                             if re.search(r"(?im)^\s*Signal\s*=\s*1\s*$", body):
                                 outbound.note_replay_digit()
                     call = self.calls.get(call_id)
-                    if call and self.parse_trigger(call.get("trigger"))[0] == "disa":
+                    if call and (self.parse_trigger(call.get("trigger"))[0] == "disa" or
+                                 hasattr(call["session"], "on_remote_hangup")):
                         to_header = self.get_first(headers, "To")
                         tag = re.search(r";\s*tag=([^;\s]+)", to_header, re.IGNORECASE)
                         if addr[0] != call["remote_sip_ip"] or not tag or tag[1] != call["local_tag"]:
@@ -6555,7 +6544,7 @@ class SipServer:
                         signal_match = re.search(r'signal\s*=\s*([0-9abcd\*#]+|%23)', body_lower, re.IGNORECASE)
                         if signal_match:
                             sig = signal_match.group(1)
-                            if sig == "%23":
+                            if sig == "%23" or (sig == "11" and hasattr(call["session"], "on_remote_hangup")):
                                 sig = "#"
                             sig = sig.upper()
                             if sig in ("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "#", "A", "B", "C", "D"):
@@ -6793,7 +6782,6 @@ class SipServer:
         return True
 
     def manager(self):
-        from sip import provisioning
         from sip.tls_config import valid_names
         last_settings = None
         while not self.stop_event.is_set():
@@ -6922,8 +6910,12 @@ class SipServer:
         if self.blf_thread is None or not self.blf_thread.is_alive():
             self.blf_thread = threading.Thread(target=self.line_keys.run, args=(self,), name="sip-blf", daemon=True)
             self.blf_thread.start()
+        if self.night_ringer_thread is None or not self.night_ringer_thread.is_alive():
+            self.night_ringer_thread = threading.Thread(
+                target=self.night_ringers.run, args=(self,), name="night-ringer", daemon=True,
+            )
+            self.night_ringer_thread.start()
         if not getattr(self, "tftp_thread", None) or not self.tftp_thread.is_alive():
-            from sip import provisioning
             self.tftp_thread = threading.Thread(target=provisioning.serve_tftp, args=(self.connect_db, self.stop_event),
                                                 name="phone-provisioning", daemon=True)
             self.tftp_thread.start()

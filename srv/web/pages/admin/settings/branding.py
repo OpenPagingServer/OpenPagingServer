@@ -28,8 +28,8 @@ def _logo_field(key, label, name):
             </div>
         </div>
         <div class="message-icon-actions">
-            <button type="button" onclick="openLoginBackgroundPicker('{key}')">Select Image</button>
-            <button type="button" class="message-icon-clear" id="{key}Clear" onclick="clearImage('{key}')"{' disabled' if not name else ''}>Clear</button>
+            <button type="button" data-demo-settings-action onclick="openLoginBackgroundPicker('{key}')">Select Image</button>
+            <button type="button" data-demo-settings-action class="message-icon-clear" id="{key}Clear" onclick="clearImage('{key}')"{' disabled' if not name else ''}>Clear</button>
         </div>
     </div>"""
 
@@ -225,8 +225,8 @@ def handle_request():
                             </div>
                         </div>
                         <div class="message-icon-actions">
-                            <button type="button" onclick="openLoginBackgroundPicker()">Select Image</button>
-                            <button type="button" class="message-icon-clear" id="loginBackgroundClear" onclick="clearImage('loginBackground')"{' disabled' if not selected_background else ''}>Clear</button>
+                            <button type="button" data-demo-settings-action onclick="openLoginBackgroundPicker()">Select Image</button>
+                            <button type="button" data-demo-settings-action class="message-icon-clear" id="loginBackgroundClear" onclick="clearImage('loginBackground')"{' disabled' if not selected_background else ''}>Clear</button>
                         </div>
                     </div>
                     <div class="message-icon-picker-backdrop" id="loginBackgroundBackdrop" onclick="closeLoginBackgroundPicker()"></div>

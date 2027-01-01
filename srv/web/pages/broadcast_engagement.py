@@ -265,7 +265,7 @@ def collected(bid):
 
 
 def notifications():
-    user = require_user()
+    user = require_user(json_errors=True)
     if not isinstance(user, dict):
         return user
     ensure_schema()

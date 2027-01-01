@@ -86,7 +86,7 @@ def render_message_markdown(value, allow_images=True):
     return _message_markdown_parser(allow_images).render(str(value or ""))
 
 
-def filter_message_markdown(value):
+def filter_message_markdown(value, *, list_style="preserve"):
     from markdown_it.tree import SyntaxTreeNode
 
     def inline_text(node):
@@ -101,11 +101,13 @@ def filter_message_markdown(value):
             return "".join(inline_text(child) for child in node.children)
         if node.type in {"fence", "code_block"}:
             return node.content.removesuffix("\n")
+        if list_style == "comma" and node.type in {"bullet_list", "ordered_list", "list_item"}:
+            return ", ".join(filter(None, map(block_text, node.children)))
         if node.type in {"bullet_list", "ordered_list"}:
             start = int(node.attrs.get("start", 1))
             items = []
             for index, item in enumerate(node.children):
-                marker = f"{start + index}. " if node.type == "ordered_list" else "- "
+                marker = f"{start + index}. " if node.type == "ordered_list" and list_style == "preserve" else "- "
                 content = block_text(item)
                 indent = "\n" + " " * len(marker)
                 items.append((marker + content.replace("\n", indent)).rstrip())
@@ -742,12 +744,14 @@ def expand_message_variables(text, cursor, sender="", sender_context=None, now=N
             if "status" in extras:
                 return str(extras.get("status") or "") if allow_status else ""
             return match.group(0)
+        if key in extras:
+            return str(extras[key] or "")
         return match.group(0)
 
     return MESSAGE_VARIABLE_RE.sub(replace_variable, raw_text)
 
 
-def expand_broadcast_record_variables(cursor, record, source_values=None):
+def expand_broadcast_record_variables(cursor, record, source_values=None, *, extra_vars=None):
     sender = str((record or {}).get("sender") or "").strip()
     sender_context = normalize_sender_context(sender=sender, context=source_values or {})
     issued = (record or {}).get("issued")
@@ -756,9 +760,8 @@ def expand_broadcast_record_variables(cursor, record, source_values=None):
     api_cache = {}
     product = product_name_value(cursor)
     source = source_values or {}
-    extra_vars = None
+    extra_vars = dict(extra_vars or {})
     if "monitorname" in source or "status" in source:
-        extra_vars = {}
         if "monitorname" in source:
             extra_vars["monitorname"] = str(source.get("monitorname") or "")
         if "status" in source:
@@ -1050,7 +1053,7 @@ def _monitor_child_records_for_parent(parent_id, snapshots):
     return [
         record
         for record in (snapshots or [])
-        if str(record.get("source_broadcast_id") or "").strip() == wanted
+        if record.get("monitor_child") and str(record.get("source_broadcast_id") or "").strip() == wanted
     ]
 
 
@@ -1090,7 +1093,7 @@ def _expire_matching_broadcasts_for_groups(cursor, matcher, trigger_groups, excl
     expired_ids = []
     group_updates = []
     for record in snapshots:
-        if not record or bool(record.get("monitor_child")):
+        if not record or record.get("monitor_child") or record.get("delivery_parent_id"):
             continue
         record_id = str(record.get("id") or "").strip()
         if not record_id or record_id in excluded or not matcher(record):
@@ -1112,6 +1115,12 @@ def _expire_matching_broadcasts_for_groups(cursor, matcher, trigger_groups, excl
         updated_record = dict(record)
         updated_record["groups"] = _serialize_group_ids(remaining_group_ids)
         put_active_broadcast(updated_record)
+        for child in snapshots:
+            if (
+                child.get("delivery_parent_id") == record_id
+                and child.get("groups") in target_group_set
+            ):
+                mark_active_broadcast_delivery(child["id"], "expired")
         _sync_monitor_children_for_parent(cursor, updated_record, snapshots)
         group_updates.append((record_id, updated_record["groups"]))
     if group_updates:

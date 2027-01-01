@@ -71,7 +71,7 @@ try:
 except ImportError:
     OneLogin_Saml2_Auth = None
 import endpoints
-from srv import web_widget
+from srv import cap, cap_endpoint, save_to_file, web_widget
 from srv.web.widget_views import register_widget_routes
 from srv.bell_feature import SETTING as BELLS_SETTING, bells_enabled, bells_override
 from srv.email_verification import email_sign_in_allowed
@@ -98,12 +98,14 @@ from clientd import (
 )
 from dotenv import load_dotenv
 from srv import (
+    ADMIN_ROLE_VALUES,
     DASHBOARD_WARNING,
     PRODUCTION_WARNING,
     cleanup_old_debug_logs_if_disk_full,
     developer_mode_enabled,
     disk_usage_percentage,
     filter_developer_log,
+    is_admin_user,
     is_disk_full_error,
 )
 from group_features import all_recipients_disabled, ensure_group_feature_schema, record_is_active_emergency, suspended_bell_groups
@@ -230,7 +232,6 @@ DEMO_MODE_MAINTENANCE_LAST_ACTIVITY_KEY = "demo_mode_maintenance_last_activity"
 DEMO_MODE_MAINTENANCE_IDLE_TIMEOUT_SECONDS = 600
 DEMO_MODE_MAINTENANCE_BLOCK_SETTING = "demo_mode_block_non_maintenance"
 OPS_SYSTEMD_UNIT = "openpagingserver.service"
-ADMIN_ROLE_VALUES = {"admin", "tempadmin"}
 RECEIVER_ROLE_VALUES = {"receiver", "tempreceiver"}
 IDENTITY_PROVIDER_VALUES = {"local", "ldap", "oidc", "saml"}
 REDIRECT_IDENTITY_PROVIDER_VALUES = {"oidc", "saml"}
@@ -318,6 +319,8 @@ LDAP_STATUS_TEMPLATES = {
 SSO_SETTING_DEFAULTS = {
     "identity_redirect_auto": "1",
     "identity_allow_local_login": "0",
+    "identity_create_sso_users": "0",
+    "identity_sso_default_role": "receiver",
     "identity_setup_complete": "0",
 }
 OIDC_SETTING_DEFAULTS = {
@@ -328,6 +331,8 @@ OIDC_SETTING_DEFAULTS = {
     "oidc_scope": "openid profile email",
     "oidc_username_claim": "preferred_username",
     "oidc_email_claim": "email",
+    "oidc_group_claim": "groups",
+    "oidc_role_mappings": "[]",
 }
 SAML_SETTING_DEFAULTS = {
     "saml_idp_entity_id": "",
@@ -336,6 +341,8 @@ SAML_SETTING_DEFAULTS = {
     "saml_password_change_url": "",
     "saml_username_attribute": "uid",
     "saml_email_attribute": "mail",
+    "saml_group_attribute": "groups",
+    "saml_role_mappings": "[]",
 }
 DESKTOP_AUTO_LOGIN_DEFAULTS = {
     "chromeos_auto_login": "0",
@@ -1783,6 +1790,10 @@ def _upgrade_identity_access_schema():
     )
     execute_many(setting_statements + [
         (
+            "INSERT IGNORE INTO systemsettings (`parameter`, `value`, `description`) VALUES (%s,%s,%s)",
+            ("marketplace_server", "https://marketplace.openpagingserver.org", "Marketplace server"),
+        ),
+        (
             "INSERT IGNORE INTO systemsettings (`parameter`, `value`, `description`) VALUES ('allow_user_custom_css','0','Allow users to set their own custom CSS (0/1)')",
             (),
         ),
@@ -2162,10 +2173,6 @@ def role_permission_mode(role):
     return "receiver"
 
 
-def is_admin_user(user):
-    return str((user or {}).get("role") or "").strip().lower() in ADMIN_ROLE_VALUES
-
-
 def is_receiver_user(user):
     return str((user or {}).get("role") or "").strip().lower() in RECEIVER_ROLE_VALUES
 
@@ -2435,13 +2442,13 @@ def claims_match_requirement(claims_source, configured_value):
     return False
 
 
-def normalize_ldap_role_mapping_entry(entry, valid_group_ids=None, valid_message_ids=None, valid_schedule_ids=None):
+def normalize_ldap_role_mapping_entry(entry, valid_group_ids=None, valid_message_ids=None, valid_schedule_ids=None, *, allow_fallback=True):
     from srv.plugins import normalize_ldap_permission_keys
 
     entry = entry if isinstance(entry, dict) else {}
     role = normalize_identity_mapping_role(entry.get("role") or "receiver")
     group_match = str(entry.get("group_match") or entry.get("group") or "").strip()
-    fallback = truthy(entry.get("fallback")) or group_match.lower() == "other"
+    fallback = allow_fallback and (truthy(entry.get("fallback")) or group_match.lower() == "other")
     normalized = {
         "group_match": "other" if fallback else group_match,
         "claim_match": "" if fallback else normalize_claim_match_text(entry.get("claim_match") or entry.get("match_claims") or entry.get("claims") or ""),
@@ -2475,7 +2482,7 @@ def normalize_ldap_role_mapping_entry(entry, valid_group_ids=None, valid_message
     return normalized
 
 
-def normalize_ldap_role_mappings(value, valid_group_ids=None, valid_message_ids=None, valid_schedule_ids=None):
+def normalize_ldap_role_mappings(value, valid_group_ids=None, valid_message_ids=None, valid_schedule_ids=None, *, include_fallback=True):
     loaded = value
     if isinstance(value, str):
         text = str(value or "").strip()
@@ -2492,11 +2499,15 @@ def normalize_ldap_role_mappings(value, valid_group_ids=None, valid_message_ids=
     mappings = []
     fallback_mapping = None
     for entry in loaded:
-        normalized = normalize_ldap_role_mapping_entry(entry, valid_group_ids, valid_message_ids, valid_schedule_ids)
+        normalized = normalize_ldap_role_mapping_entry(
+            entry, valid_group_ids, valid_message_ids, valid_schedule_ids, allow_fallback=include_fallback,
+        )
         if normalized.get("fallback") == "1":
             fallback_mapping = normalized
             continue
         mappings.append(normalized)
+    if not include_fallback:
+        return mappings
     if fallback_mapping is None:
         fallback_mapping = normalize_ldap_role_mapping_entry(
             {"group_match": "other", "fallback": "1", "role": "receiver"},
@@ -2514,6 +2525,13 @@ def ldap_role_mappings(data=None):
 
 
 def provider_role_mappings_for_identity(config, provider, raw_groups, claims_source=None):
+    if provider in REDIRECT_IDENTITY_PROVIDER_VALUES:
+        groups = set(raw_groups)
+        mappings = normalize_ldap_role_mappings(config.get(f"{provider}_role_mappings"), include_fallback=False)
+        matches = [mapping for mapping in mappings if mapping["group_match"] and mapping["group_match"] in groups]
+        return matches or [normalize_ldap_role_mapping_entry(
+            {"role": normalize_ldap_default_role(config.get("identity_sso_default_role"))}
+        )]
     fallback_mapping = None
     matched_mappings = []
     for mapping in ldap_role_mappings(config) if provider == "ldap" else []:
@@ -2532,7 +2550,7 @@ def provider_role_mapping_for_identity(config, provider, raw_groups, claims_sour
 
 def identity_access_profile(provider, config, raw_groups, claims_source=None):
     normalized_provider = str(provider or "").strip().lower()
-    groups = normalize_identity_group_values(raw_groups or [])
+    groups = normalize_identity_group_values(raw_groups or []) if normalized_provider == "ldap" else raw_groups or []
     mappings = provider_role_mappings_for_identity(config, normalized_provider, groups, claims_source)
     if mappings:
         role_priority = {"none": 0, "receiver": 1, "user": 2, "admin": 3}
@@ -2549,7 +2567,7 @@ def identity_access_profile(provider, config, raw_groups, claims_source=None):
             key for mapping in mappings
             if normalize_identity_mapping_role(mapping.get("role")) in {"user", "receiver"}
             for key in mapping.get("plugin_permissions", [])
-        }) if normalized_provider == "ldap" and role in {"user", "receiver"} else []
+        }) if role in {"user", "receiver"} else []
         if role == "user":
             user_mappings = [mapping for mapping in mappings if normalize_identity_mapping_role(mapping.get("role")) == "user"]
 
@@ -2747,8 +2765,8 @@ def unique_external_username(provider, preferred_username, email="", external_id
             row = query_one("SELECT id FROM users WHERE username=%s LIMIT 1", (trimmed,))
             if not row or str(row.get("id")) == str(ignore_user_id or ""):
                 return trimmed
-    for suffix in range(2, 1000):
-        suffix_text = f"-{suffix}"
+    for attempt in range(2, 1000):
+        suffix_text = f"-{attempt}"
         stem = base[:100 - len(suffix_text) - len(suffix)]
         candidate = f"{stem}{suffix_text}{suffix}"
         row = query_one("SELECT id FROM users WHERE username=%s LIMIT 1", (candidate,))
@@ -2800,7 +2818,7 @@ def apply_identity_access_profile_to_user(user_id, provider, username, email, di
             provider,
             external_id or None,
             ldap_groups or None,
-            json.dumps(access_profile.get("plugin_permissions", []), separators=(",", ":")) if provider == "ldap" else None,
+            json.dumps(access_profile.get("plugin_permissions", []), separators=(",", ":")),
             role_value,
             userperm_value if role_value == "user" else "",
             restrict_groups,
@@ -3284,6 +3302,7 @@ def identity_provider_settings(data=None):
     normalized["ldap_enabled"] = "1" if provider == "ldap" or truthy(normalized.get("ldap_enabled")) else "0"
     normalized["identity_redirect_auto"] = "1" if truthy(normalized.get("identity_redirect_auto", "1")) else "0"
     normalized["identity_allow_local_login"] = "1" if truthy(normalized.get("identity_allow_local_login", "0")) else "0"
+    normalized["identity_create_sso_users"] = "1" if truthy(normalized["identity_create_sso_users"]) else "0"
     normalized["ldap_secure"] = "1" if truthy(normalized.get("ldap_secure", "0")) else "0"
     normalized["ldap_auto_create_users"] = "1" if truthy(normalized.get("ldap_auto_create_users", "1")) else "0"
     normalized["ldap_local_login_fallback"] = "1" if truthy(normalized.get("ldap_local_login_fallback", "1")) else "0"
@@ -4079,17 +4098,7 @@ def normalize_identity_group_values(values):
 
 
 def identity_claim_value(source, claim_name):
-    claim = str(claim_name or "").strip()
-    if not claim:
-        return ""
-    if isinstance(source, dict) and claim in source:
-        current = source[claim]
-    else:
-        current = source
-        for part in claim.split("."):
-            if not isinstance(current, dict) or part not in current:
-                return ""
-            current = current[part]
+    current = identity_claim_data(source, claim_name)
     if isinstance(current, (list, tuple, set)):
         for item in current:
             text = str(item or "").strip()
@@ -4097,6 +4106,61 @@ def identity_claim_value(source, claim_name):
                 return text
         return ""
     return str(current or "").strip()
+
+
+def identity_claim_data(source, claim_name):
+    claim = str(claim_name or "").strip()
+    if not claim:
+        return None
+    if isinstance(source, dict) and claim in source:
+        return source[claim]
+    current = source
+    for part in claim.split("."):
+        if not isinstance(current, dict) or part not in current:
+            return None
+        current = current[part]
+    return current
+
+
+def sso_group_values(value):
+    values = value if isinstance(value, (list, tuple)) else [value]
+    return [item.strip() for item in values if isinstance(item, str) and item.strip()]
+
+
+def provision_sso_user(provider, config, identity_result, external_id):
+    with identity_transaction():
+
+        setting = query_one(
+            "SELECT value FROM systemsettings WHERE parameter='identity_create_sso_users' FOR UPDATE"
+        )
+        if not setting or not truthy(setting["value"]):
+            return None
+        current = identity_provider_settings()
+        provider_defaults = OIDC_SETTING_DEFAULTS if provider == "oidc" else SAML_SETTING_DEFAULTS
+        if current["identity_provider"] != provider or any(current[key] != config[key] for key in provider_defaults):
+            return None
+        user = query_one(
+            identity_user_select_clause() + " WHERE auth_provider=%s AND BINARY external_id=%s LIMIT 1",
+            (provider, external_id),
+        )
+        if user:
+            return user
+        access_profile = identity_access_profile(provider, current, identity_result.get("groups"))
+        role = access_profile["role"]
+        if role == "none":
+            return None
+        email = unique_external_email(identity_result.get("email"))
+        username = unique_external_username(provider, identity_result["username"], email, identity_result["external_id"])
+        user_id = execute(
+            """
+            INSERT INTO users (username, email, password, salt, role, auth_provider, external_id)
+            VALUES (%s, %s, '', '', %s, %s, %s)
+            """,
+            (username, email, role, provider, external_id),
+        )
+        return apply_identity_access_profile_to_user(
+            user_id, provider, username, email, "", external_id, "", access_profile,
+        )
 
 
 def match_sso_user(provider, config, identity_result):
@@ -4107,9 +4171,17 @@ def match_sso_user(provider, config, identity_result):
     user = None
     if subject:
 
+        namespace = (
+            [config["oidc_discovery_url"], config["oidc_client_id"]]
+            if provider == "oidc" else [config["saml_idp_entity_id"]]
+        )
+        external_id = "sso:" + hashlib.sha256(json.dumps([*namespace, subject]).encode()).hexdigest()
+        legacy_id = None if subject.startswith("sso:") else subject
         user = query_one(
-            identity_user_select_clause() + " WHERE auth_provider=%s AND BINARY external_id=%s LIMIT 1",
-            (provider, subject),
+            identity_user_select_clause()
+            + " WHERE auth_provider=%s AND BINARY external_id IN (%s, %s) "
+            "ORDER BY (BINARY external_id=%s) DESC LIMIT 1",
+            (provider, external_id, legacy_id, external_id),
         )
     if not user and username:
         user = query_one(
@@ -4126,6 +4198,8 @@ def match_sso_user(provider, config, identity_result):
         if user and email_user and user["id"] != email_user["id"]:
             raise IdentityAccessDenied(identity_access_denied_message(config))
         user = user or email_user
+    if not user and subject and config.get("identity_create_sso_users") == "1":
+        user = provision_sso_user(provider, config, identity_result, external_id)
     if not user or user_account_is_expired(user) or not email_sign_in_allowed(user):
         raise IdentityAccessDenied(identity_access_denied_message(config))
     return user
@@ -4259,19 +4333,30 @@ def oidc_identity_result(config, token, client):
     username = identity_claim_value(claims, config["oidc_username_claim"])
     email_claim = config["oidc_email_claim"]
     email = identity_claim_value(claims, email_claim) if claims.get("email_verified") is True else ""
-    if (not username or (email_claim and not email)) and client.load_server_metadata().get("userinfo_endpoint"):
+    group_claim = config.get("oidc_group_claim")
+    group_data = identity_claim_data(claims, group_claim)
+    groups = sso_group_values(group_data)
+    needs_groups = (
+        config.get("identity_create_sso_users") == "1"
+        and bool(group_claim)
+        and config.get("oidc_role_mappings") not in (None, "", "[]")
+        and group_data is None
+    )
+    if (not username or (email_claim and not email) or needs_groups) and client.load_server_metadata().get("userinfo_endpoint"):
         try:
             userinfo = client.userinfo(token=token, timeout=oidc_http_timeout())
         except Exception:
             if username:
-                return {"external_id": subject, "username": username, "email": email}
+                return {"external_id": subject, "username": username, "email": email, "groups": groups}
             raise
         if identity_claim_value(userinfo, "sub") != subject:
             raise IdentityAccessDenied(identity_access_denied_message(config))
         username = username or identity_claim_value(userinfo, config["oidc_username_claim"])
         if userinfo.get("email_verified") is True:
             email = email or identity_claim_value(userinfo, email_claim)
-    return {"external_id": subject, "username": username, "email": email}
+        if needs_groups:
+            groups = sso_group_values(identity_claim_data(userinfo, group_claim))
+    return {"external_id": subject, "username": username, "email": email, "groups": groups}
 
 
 def saml_request_data():
@@ -4340,6 +4425,7 @@ def saml_identity_result(config, auth):
         "external_id": subject,
         "username": identity_claim_value(attributes, config["saml_username_attribute"]) or subject,
         "email": identity_claim_value(attributes, config["saml_email_attribute"]) or (subject if auth.get_nameid_format() == "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress" else ""),
+        "groups": sso_group_values(identity_claim_data(attributes, config.get("saml_group_attribute"))),
     }
 
 
@@ -4423,6 +4509,7 @@ def safe_login_redirect(target):
         or "\\" in path or any(ord(char) < 32 or ord(char) == 127 for char in target + path)
         or any(segment in {".", ".."} for segment in path.split("/"))
         or path.lower().split("/", 2)[1] in {"login", "logout"}
+        or path.rstrip("/") == "/broadcasts/response-notifications"
     ):
         return ""
     return target
@@ -4481,18 +4568,24 @@ def authenticate_user_credentials(username, password, data=None):
         return {"ok": True, "user": user, "provider": "local"}
     return {"ok": False, "provider": "local", "reason": "invalid", "error": ""}
 
-def require_user():
+def require_user(*, json_errors=False):
     user = current_user()
     return_path = ""
     if request.method in {"GET", "HEAD"}:
         return_path = request.full_path if request.query_string else request.path
     if not user:
+        if json_errors:
+            return jsonify(error="Unauthorized"), 401
         return redirect(login_page_url(return_path))
     if getattr(g, "ops_soft_logout", False) and not soft_access_path(request.path or ""):
+        if json_errors:
+            return jsonify(error="Sign in again to continue."), 401
         return redirect(login_page_url(return_path, reauth=1))
     if user_requires_password_change(user) and request.path.rstrip("/") not in {
         "/user/settings", "/account/email/send-verification",
     }:
+        if json_errors:
+            return jsonify(error="Password change required."), 403
         return redirect(password_change_redirect_target())
     return user
 
@@ -4946,6 +5039,7 @@ def legacy_sidebar_html(ctx, active):
             ("/admin/manage-users", "users-cog", "Manage Users", "users"),
             ("/admin/manage-endpoints", "shapes", "Manage Endpoints", "endpoints"),
             ("/admin/manage-groups", "user-group", "Manage Groups", "groups"),
+            ("/admin/marketplace", "store", "Marketplace", "marketplace"),
             ("/admin/settings/general", "cogs", "Server Settings", "settings"),
         ]
         for href, icon, label, key in admin_links:
@@ -5055,6 +5149,7 @@ def legacy_page(title, ctx, active, style, content, extra_script="", extra_after
 #ops-page-banners .system-banner-close:hover{background:rgba(0,0,0,.08)}
 #ops-page-banners .system-banner-danger{background:#FDECEA;border-color:#F4B1AB;color:#A50E0E}
 #ops-page-banners .system-banner-info{background:#E3F2FD;border-color:#90CAF9;color:#0D47A1}
+#ops-page-banners .marketplace-update-link{color:inherit;text-decoration:underline}
 #ops-page-banners .system-banner-action{display:inline-block;flex:0 0 auto;background:var(--ops-accent-hover);color:#FFF;padding:3px 14px;border-radius:999px;text-decoration:none;font-size:0.9em;align-self:center}
 #ops-page-banners .system-banner-action:hover{background:var(--ops-accent-hover)}
 #ops-page-banners .system-banner-warning{background:#FFF8E1;border-color:#F2C94C;color:#8A5A00}
@@ -5088,6 +5183,22 @@ body[data-page] > #sidebar{top:var(--ops-banner-offset, 0px);bottom:0;height:aut
 }
 """
     banner_markup = render_system_banners(ctx)
+    marketplace_banner = ""
+    marketplace_assets = ""
+    if ctx.get("is_admin") and not getattr(g, "ops_soft_logout", False) and not demo_mode_enabled():
+        marketplace_banner = """
+<template id="marketplace-update-banner">
+    <div class="system-banner system-banner-info">
+        <div class="system-banner-main">
+            <span class="system-banner-icon"><i class="fa-solid fa-rotate" aria-hidden="true"></i></span>
+            <span class="system-banner-text" role="status"><span data-market-update-count></span>
+                <a class="marketplace-update-link" href="/admin/marketplace?view=updates">View updates</a>
+            </span>
+        </div>
+    </div>
+</template>"""
+    if marketplace_banner or active == "marketplace":
+        marketplace_assets = '<script src="/assets/marketplace.js" defer></script>'
     demo_markup = ""
     demo_script = ""
     demo_modal_requested = False
@@ -5347,6 +5458,8 @@ window.addEventListener('resize', syncSystemBannerOffset);
 {extra_script}
 </script>
 {demo_markup}
+{marketplace_banner}
+{marketplace_assets}
 {extra_after}
 </body>
 </html>"""
@@ -5381,6 +5494,7 @@ def sidebar(active="dashboard", is_admin=False, is_receiver=False):
                 ("/admin/manage-users", "users-cog", "Manage Users", "users"),
                 ("/admin/manage-endpoints", "shapes", "Manage Endpoints", "endpoints"),
                 ("/admin/manage-groups", "user-group", "Manage Groups", "groups"),
+                ("/admin/marketplace", "store", "Marketplace", "marketplace"),
                 ("/admin/settings/general", "cogs", "Server Settings", "settings"),
             ]
         )
@@ -5799,6 +5913,11 @@ def builtin_endpoint_modules():
                      trusted=True, can_load=True, system_builtin=True, input_capable=True, output_capable=key in endpoints.DEVICE_MODULES,
                      input_type=endpoints.module_info_type(key), web_load_error="", has_settings_page=False, has_forms=True)
            for key, name in endpoints.SIP_MODULES.items()},
+        endpoints.night_ringer.MODULE: dict(
+            module=endpoints.night_ringer.MODULE, name=endpoints.night_ringer.NAME, description=endpoints.night_ringer.DESCRIPTION,
+            version=endpoints.OPS_VERSION, enabled=True, loaded=True, trusted=True, can_load=True, system_builtin=True,
+            input_type="Input", input_capable=True, output_capable=False, has_settings_page=False, has_forms=True,
+        ),
         "siptrunks": {
             "module": "siptrunks",
             "name": "SIP Trunks",
@@ -5870,6 +5989,20 @@ def builtin_endpoint_modules():
             "web_load_error": service_monitor_web_error,
             "has_settings_page": False,
             "has_forms": bool(getattr(service_monitor_web_mod, "forms", None)) if service_monitor_web_mod else False,
+        },
+        cap.MODULE: {
+            **cap_endpoint.module_info(),
+            "developer": "Open Paging Server",
+            "version": endpoints.OPS_VERSION,
+            "has_settings_page": False,
+            "has_forms": True,
+        },
+        save_to_file.MODULE: {
+            **save_to_file.module_info(),
+            "developer": "Open Paging Server",
+            "version": endpoints.OPS_VERSION,
+            "has_settings_page": False,
+            "has_forms": True,
         },
         web_widget.MODULE: {
             "module": web_widget.MODULE,
@@ -7159,6 +7292,18 @@ def dashboard_feed():
     return response
 
 
+DASHBOARD_SYSTEM_STATUS_WIDGET = "system-status"
+
+
+def dashboard_layout_for_user(layout, user):
+    if is_admin_user(user) or not isinstance(layout, list):
+        return layout
+    return [
+        widget for widget in layout
+        if not isinstance(widget, dict) or widget.get("type") != DASHBOARD_SYSTEM_STATUS_WIDGET
+    ]
+
+
 @alias("/dashboard/layout", methods=["GET", "PUT"])
 def dashboard_layout():
     user = current_user()
@@ -7179,7 +7324,10 @@ def dashboard_layout():
         if any(not isinstance(widget, dict) or not isinstance(widget.get("type"), str) for widget in layout):
             return jsonify(error="Invalid dashboard widget."), 400
         try:
-            stored = json.dumps(layout, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+            stored = json.dumps(
+                dashboard_layout_for_user(layout, user),
+                ensure_ascii=True, separators=(",", ":"), allow_nan=False,
+            )
         except (ValueError, RecursionError):
             return jsonify(error="Invalid dashboard layout."), 400
         sql = "UPDATE users SET dashboards=%s WHERE id=%s"
@@ -7196,7 +7344,19 @@ def dashboard_layout():
             ), 507
     row = query_one("SELECT dashboards FROM users WHERE id=%s", (user["id"],))
     layout = json.loads(row["dashboards"]) if row and row["dashboards"] is not None else None
-    response = jsonify(layout=layout)
+    response = jsonify(layout=dashboard_layout_for_user(layout, user))
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@alias("/dashboard/system-status/session")
+def dashboard_system_status_session():
+    user = require_admin()
+    if not isinstance(user, dict):
+        return user
+
+    token, _expires_at = build_desktop_token(user, session_id=session.get("web_session_id"))
+    response = jsonify(token=token, websocket_path="/desktop/ws?channel=system-status")
     response.headers["Cache-Control"] = "private, no-store"
     return response
 
@@ -7817,6 +7977,15 @@ def endpoint_action_page():
 @alias("/admin/endpoint-module-settings", methods=["GET", "POST"])
 def endpoint_module_settings():
     return dispatch_web_page("admin/endpoint-module-settings")
+
+
+@alias("/admin/marketplace", methods=["GET", "POST"])
+@alias("/admin/marketplace/media", endpoint="marketplace_media")
+@alias("/admin/marketplace/update-summary", endpoint="marketplace_update_summary")
+def marketplace():
+    from srv.web.marketplace import handle_request
+
+    return handle_request()
 
 
 @alias("/admin/endpoint-module-settings-configure", methods=["GET", "POST"])

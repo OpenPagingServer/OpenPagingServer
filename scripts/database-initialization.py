@@ -699,6 +699,7 @@ def seed_defaults(cursor, webserver_http_port, insecure_sip_port, fresh_install=
                        ("sip_music_on_hold", json.dumps({"mode":"files","files":tracks}), "SIP music on hold"))
 
     systemsettings = [
+        ("marketplace_server", "https://marketplace.openpagingserver.org", "Marketplace server"),
         ("enable_insecure_sip", "1", "Enable SIP over UDP and TCP (0/1)"),
         ("enable_login_logo", "1", "Enable the logo on login page"),
         (
@@ -795,6 +796,8 @@ def seed_defaults(cursor, webserver_http_port, insecure_sip_port, fresh_install=
         ("identity_provider", "local", ""),
         ("identity_redirect_auto", "1", ""),
         ("identity_allow_local_login", "0", ""),
+        ("identity_create_sso_users", "0", ""),
+        ("identity_sso_default_role", "receiver", ""),
         ("identity_setup_complete", "0", ""),
         ("chromeos_auto_login", "0", ""),
         ("chromeos_workspace_domain", "", ""),
@@ -840,12 +843,16 @@ def seed_defaults(cursor, webserver_http_port, insecure_sip_port, fresh_install=
         ("oidc_scope", "openid profile email", ""),
         ("oidc_username_claim", "preferred_username", ""),
         ("oidc_email_claim", "email", ""),
+        ("oidc_group_claim", "groups", ""),
+        ("oidc_role_mappings", "[]", ""),
         ("saml_idp_entity_id", "", ""),
         ("saml_sso_url", "", ""),
         ("saml_x509_certificate", "", ""),
         ("saml_password_change_url", "", ""),
         ("saml_username_attribute", "uid", ""),
         ("saml_email_attribute", "mail", ""),
+        ("saml_group_attribute", "groups", ""),
+        ("saml_role_mappings", "[]", ""),
         ("notify_users_about_account_expiration", "1", ""),
     ]
     cursor.executemany(

@@ -49,6 +49,18 @@ def device(cur, origin):
     return cur.fetchone()
 
 
+def origin_partitions(cur, origin):
+    cur.execute("SELECT COALESCE(partition_ids,'') FROM `sip-trunks` WHERE id=%s", (origin,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def disa_options(argument):
+    options = (argument or "").split(":")
+    frequency = options[0] if options[0] in {"2600", "2400"} else ""
+    return frequency, options == ["outbound"] or bool(frequency and options[1:] == ["outbound"])
+
+
 def best(cur, access, number):
     for priority, trunk, rules, caller_id in choices(cur, access):
         if any(matches(rule, number) for rule in rules):

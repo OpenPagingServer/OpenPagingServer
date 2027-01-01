@@ -17,6 +17,8 @@ DB_PATH = RUNTIME_DIR / "active_broadcasts.sqlite3"
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 LOCK_TIMEOUT_SECONDS = float(os.getenv("ACTIVE_BROADCAST_LOCK_TIMEOUT", "5"))
 REMOVAL_DELIVERY_STATES = {"expired", "cancelled"}
+QUEUED_DELIVERY_PREFIX = "sending:queued:"
+GROUP_DELIVERY_PREFIX = "sending:groups:"
 BROADCAST_END_RETENTION_SECONDS = 31 * 86400
 TRANSIENT_RUNTIME_KINDS = {"livepage", "linein", "multicast_linein", "bell"}
 MESSAGE_EXPIRATION_MESSAGE_ID_RE = re.compile(r"^\d+$")
@@ -129,6 +131,20 @@ def _connect():
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_broadcast_end_times ON broadcast_end_times (ended_at)"
         )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS broadcast_expirations (id TEXT PRIMARY KEY, expired_at REAL NOT NULL)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_broadcast_expirations_time ON broadcast_expirations (expired_at)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS file_archive_entries ("
+            "entry_id TEXT PRIMARY KEY, broadcast_id TEXT NOT NULL, archive TEXT NOT NULL, "
+            "created_at REAL NOT NULL, retry_at REAL NOT NULL DEFAULT 0)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_file_archive_entries_broadcast ON file_archive_entries (broadcast_id)"
+        )
         yield conn
         conn.commit()
     except Exception:
@@ -229,18 +245,27 @@ def _remember_end_times(conn, ends):
     conn.executemany("INSERT OR IGNORE INTO broadcast_end_times (id, ended_at) VALUES (?, ?)", ends)
 
 
-def _delete_ids(conn, broadcast_ids, scheduled_ends=None):
+def _delete_ids(conn, broadcast_ids, scheduled_ends=None, *, expired=False):
     ids = [str(item).strip() for item in (broadcast_ids or []) if str(item).strip()]
     if not ids:
         return
+    ids = list(dict.fromkeys([*ids, *_delivery_child_ids(conn, ids)]))
     placeholders = ", ".join(["?"] * len(ids))
     rows = conn.execute(
-        f"SELECT id, payload FROM active_broadcasts WHERE id IN ({placeholders})",
+        "SELECT id, payload, json_extract(payload, '$.delivery_parent_id') AS parent_id "
+        f"FROM active_broadcasts WHERE id IN ({placeholders})",
         ids,
     ).fetchall()
     scheduled_ends = scheduled_ends or {}
     now = datetime.now().timestamp()
     _remember_end_times(conn, [(row["id"], scheduled_ends.get(row["id"], now)) for row in rows])
+    if expired:
+        conn.executemany(
+            "INSERT OR IGNORE INTO broadcast_expirations (id, expired_at) VALUES (?, ?)",
+            [(row["id"], scheduled_ends.get(row["id"], scheduled_ends.get(row["parent_id"], now))) for row in rows],
+        )
+    else:
+        conn.execute(f"DELETE FROM file_archive_entries WHERE broadcast_id IN ({placeholders})", ids)
     runtime_root = RUNTIME_DIR.resolve()
     for row in rows:
         payload = row["payload"] if isinstance(row, sqlite3.Row) else (row[0] if row else "")
@@ -287,25 +312,72 @@ def _prune_expired_records(conn):
         ):
             ends[row["id"]] = (issued + timedelta(seconds=IMMEDIATE_BROADCAST_RETENTION_SECONDS)).timestamp()
     if ends:
-        _delete_ids(conn, ends, scheduled_ends=ends)
+        _delete_ids(conn, ends, scheduled_ends=ends, expired=True)
     cutoff = now.timestamp() - BROADCAST_END_RETENTION_SECONDS
     oldest = conn.execute("SELECT MIN(ended_at) FROM broadcast_end_times").fetchone()[0]
     if oldest is not None and oldest < cutoff:
         conn.execute("DELETE FROM broadcast_end_times WHERE ended_at < ?", (cutoff,))
+        conn.execute(
+            "DELETE FROM file_archive_entries WHERE created_at < ? "
+            "AND broadcast_id NOT IN (SELECT id FROM active_broadcasts) "
+            "AND broadcast_id NOT IN (SELECT id FROM broadcast_expirations)",
+            (cutoff,),
+        )
+        conn.execute(
+            "DELETE FROM broadcast_expirations WHERE expired_at < ? "
+            "AND id NOT IN (SELECT broadcast_id FROM file_archive_entries)",
+            (cutoff,),
+        )
     return list(ends)
+
+
+def track_file_archive_entry(broadcast_id, entry_id, archive):
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO file_archive_entries (entry_id, broadcast_id, archive, created_at) VALUES (?, ?, ?, ?)",
+            (entry_id, broadcast_id, json.dumps(archive), datetime.now().timestamp()),
+        )
+
+
+def pending_file_archive_expirations():
+    with _connect() as conn:
+        return conn.execute(
+            "SELECT entry_id, archive, expired_at FROM broadcast_expirations "
+            "JOIN file_archive_entries ON broadcast_id = id "
+            "WHERE retry_at <= ? ORDER BY expired_at LIMIT 100",
+            (datetime.now().timestamp(),),
+        ).fetchall()
+
+
+def finish_file_archive_expiration(entry_id, *, retry=False):
+    with _connect() as conn:
+        if retry:
+            conn.execute(
+                "UPDATE file_archive_entries SET retry_at = ? WHERE entry_id = ?",
+                (datetime.now().timestamp() + 30, entry_id),
+            )
+        else:
+            conn.execute("DELETE FROM file_archive_entries WHERE entry_id = ?", (entry_id,))
 
 
 def broadcast_line_states():
     with _connect() as conn:
         _prune_expired_records(conn)
-        return {
-            row["id"]: (row["template_id"], row["groups_value"], row["delivery"] == "live" or row["delivery"].startswith("sending:playing:"))
-            for row in conn.execute(
-                "SELECT id, template_id, groups_value, delivery FROM active_broadcasts "
-                "WHERE delivery NOT IN ('failed', 'expired', 'cancelled') "
-                "AND NOT EXISTS (SELECT 1 FROM broadcast_end_times e WHERE e.id = active_broadcasts.id)"
-            )
-        }
+        rows = conn.execute(
+            "SELECT id, template_id, groups_value, delivery, "
+            "json_extract(payload, '$.delivery_parent_id') AS parent_id "
+            "FROM active_broadcasts WHERE delivery NOT IN ('failed', 'expired', 'cancelled') "
+            "AND NOT EXISTS (SELECT 1 FROM broadcast_end_times e WHERE e.id = active_broadcasts.id)"
+        ).fetchall()
+    playing = {
+        row["id"] for row in rows
+        if row["delivery"] == "live" or row["delivery"].startswith("sending:playing:")
+    }
+    playing.update(row["parent_id"] for row in rows if row["parent_id"] and row["id"] in playing)
+    return {
+        row["id"]: (row["template_id"], row["groups_value"], row["id"] in playing)
+        for row in rows
+    }
 
 
 def broadcast_widget_visibility(retention_seconds, broadcast_id=None):
@@ -337,34 +409,82 @@ def broadcast_widget_visibility(retention_seconds, broadcast_id=None):
 
 
 def put_active_broadcast(record):
+    with _connect() as conn:
+        return _put_active_broadcast(conn, record)
+
+
+def _put_active_broadcast(conn, record):
     normalized = _normalize_record(record)
     if "shortmessage" in normalized:
         normalized["shortmessage"] = developer_short_message(normalized["shortmessage"])
     if not normalized["id"]:
         raise ValueError("Active broadcast record requires an id")
     payload = json.dumps(normalized, sort_keys=True)
-    with _connect() as conn:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO active_broadcasts (
-                id, template_id, expires_rule, sender, groups_value,
-                delivery, issued, expires, payload
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                normalized["id"],
-                normalized.get("template_id"),
-                normalized.get("expires_rule"),
-                normalized.get("sender", ""),
-                normalized.get("groups", ""),
-                normalized.get("delivery", "pending"),
-                normalized.get("issued"),
-                normalized.get("expires"),
-                payload,
-            ),
-        )
-        conn.execute("DELETE FROM active_broadcast_controls WHERE id = ?", (normalized["id"],))
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO active_broadcasts (
+            id, template_id, expires_rule, sender, groups_value,
+            delivery, issued, expires, payload
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            normalized["id"],
+            normalized.get("template_id"),
+            normalized.get("expires_rule"),
+            normalized.get("sender", ""),
+            normalized.get("groups", ""),
+            normalized.get("delivery", "pending"),
+            normalized.get("issued"),
+            normalized.get("expires"),
+            payload,
+        ),
+    )
+    conn.execute("DELETE FROM active_broadcast_controls WHERE id = ?", (normalized["id"],))
     return normalized["id"]
+
+
+def _delivery_child_ids(conn, parent_ids):
+    placeholders = ", ".join("?" for _ in parent_ids)
+    return [
+        row["id"]
+        for row in conn.execute(
+            "SELECT id FROM active_broadcasts "
+            f"WHERE json_extract(payload, '$.delivery_parent_id') IN ({placeholders})",
+            parent_ids,
+        )
+    ]
+
+
+def stage_broadcast_delivery_groups(broadcast_id, stream_id, children):
+    with _connect() as conn:
+        _prune_expired_records(conn)
+        cursor = conn.execute(
+            "UPDATE active_broadcasts SET delivery = ?, "
+            "payload = json_set(payload, '$.delivery_partitioned', 1) "
+            "WHERE id = ? AND delivery = ?",
+            (f"{GROUP_DELIVERY_PREFIX}{stream_id}", broadcast_id, f"{QUEUED_DELIVERY_PREFIX}{stream_id}"),
+        )
+        if not cursor.rowcount:
+            return False
+        for child in children:
+            _put_active_broadcast(conn, child)
+        return True
+
+
+def broadcast_waiting_for_delivery(record):
+    delivery = str(record.get("delivery") or "").strip().lower()
+    return delivery in {"", "pending"} or delivery.startswith(QUEUED_DELIVERY_PREFIX)
+
+
+def save_active_broadcast_recording(broadcast_id, path, sample_rate):
+    with _connect() as conn:
+        cursor = conn.execute(
+            "UPDATE active_broadcasts SET payload = json_set(payload, "
+            "'$.runtime_recording', ?, '$.runtime_recording_codec', 'wav', "
+            "'$.runtime_recording_sample_rate', ?) WHERE id = ?",
+            (path, sample_rate, broadcast_id),
+        )
+        return cursor.rowcount > 0
 
 
 def fetch_active_broadcast(broadcast_id):
@@ -512,7 +632,7 @@ def claim_active_broadcast_delivery(broadcast_id, stream_id):
         cursor = conn.execute(
             "UPDATE active_broadcasts SET delivery = ? "
             "WHERE id = ? AND (delivery = '' OR delivery = 'pending')",
-            (f"sending:{stream_id}", wanted),
+            (f"{QUEUED_DELIVERY_PREFIX}{stream_id}", wanted),
         )
     return cursor.rowcount > 0
 
@@ -524,13 +644,9 @@ def mark_active_broadcast_delivery(broadcast_id, status):
     state = str(status or "").strip()
     with _connect() as conn:
         if state in REMOVAL_DELIVERY_STATES:
-            _remember_end_times(conn, [
-                (row["id"], datetime.now().timestamp())
-                for row in conn.execute("SELECT id FROM active_broadcasts WHERE id = ?", (wanted,))
-            ])
-            cursor = conn.execute("DELETE FROM active_broadcasts WHERE id = ?", (wanted,))
-            conn.execute("DELETE FROM active_broadcast_controls WHERE id = ?", (wanted,))
-            conn.execute("DELETE FROM active_broadcast_receipts WHERE broadcast_id = ?", (wanted,))
+            exists = conn.execute("SELECT 1 FROM active_broadcasts WHERE id = ?", (wanted,)).fetchone()
+            _delete_ids(conn, [wanted], expired=state == "expired")
+            return exists is not None
         else:
             if state in {"failed", "stopped"}:
                 row = conn.execute(
@@ -614,7 +730,7 @@ def expire_active_broadcasts_by_template_ids(template_ids, exclude_broadcast_ids
         ).fetchall()
         expired_ids = [row["id"] for row in rows]
         if expired_ids:
-            _delete_ids(conn, expired_ids)
+            _delete_ids(conn, expired_ids, expired=True)
     return expired_ids
 
 
@@ -634,7 +750,7 @@ def expire_active_broadcasts_triggered_by_template(template_id, exclude_broadcas
             if record and record["id"] not in excluded and _matches_expires_rule(record, token):
                 expired_ids.append(record["id"])
         if expired_ids:
-            _delete_ids(conn, expired_ids)
+            _delete_ids(conn, expired_ids, expired=True)
     return expired_ids
 
 
@@ -653,5 +769,5 @@ def expire_active_broadcasts_any_message(exclude_broadcast_ids=None):
             if _message_expiration_trigger_targets(record.get("expires_rule")).get("any_message"):
                 expired_ids.append(record["id"])
         if expired_ids:
-            _delete_ids(conn, expired_ids)
+            _delete_ids(conn, expired_ids, expired=True)
     return expired_ids

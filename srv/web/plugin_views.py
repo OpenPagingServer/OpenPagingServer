@@ -15,7 +15,9 @@ from srv.web.app import (
     current_user, demo_mode_enabled, demo_mode_page, guest_receiver_enabled, h, legacy_guest_context,
     legacy_page, legacy_user_context, require_user,
 )
-from srv.web.package_upload import PACKAGE_UPLOAD_SCRIPT, PACKAGE_UPLOAD_STYLE, package_upload_dialog
+from srv.web.package_upload import (
+    PACKAGE_UNINSTALL_SCRIPT, PACKAGE_UPLOAD_SCRIPT, PACKAGE_UPLOAD_STYLE, package_upload_dialog,
+)
 from srv.web.pages.admin.settings.common import SETTINGS_STYLE
 
 PLUGIN_STYLE = '<link rel="stylesheet" href="/assets/plugins.css">'
@@ -29,7 +31,7 @@ PLUGIN_TRUST_NOTICE = (
     '<p class="plugin-trust-notice">Before accepting, ensure that you trust this module and it\'s developer. '
     'For open source modules, review the source code before running</p>'
 )
-WARNING_SCRIPT = PACKAGE_UPLOAD_SCRIPT + """
+WARNING_SCRIPT = PACKAGE_UPLOAD_SCRIPT + PACKAGE_UNINSTALL_SCRIPT + """
 document.querySelectorAll('[data-plugin-dialog]').forEach(button => {
     button.addEventListener('click', () => document.getElementById(button.dataset.pluginDialog).showModal());
 });
@@ -43,6 +45,7 @@ document.querySelectorAll('[data-plugin-warning]').forEach(box => {
         confirmation.disabled = !box.checked;
     });
 });
+document.querySelector('.plugin-consent-dialog[data-plugin-open]')?.showModal();
 """
 
 
@@ -65,8 +68,11 @@ def management_action():
         upload = request.files.get("plugin_bundle")
         if upload is None or not (upload.filename or "").lower().endswith(".opsplugin"):
             raise ValueError("Select an .opsplugin file.")
-        plugins.upload(upload.stream.read(plugins.MAX_PACKAGE + 1))
+        plugins.upload(upload.stream.read())
         return
+    if operation == "uninstall":
+        plugins.uninstall(request.form.get("plugin_id", ""), request.form.get("plugin_digest", ""))
+        return redirect("/admin/settings/features#plugins", code=303)
     if operation not in {"enable", "disable", "download_patch"}:
         abort(400)
     package, state = plugins.load(request.form.get("plugin_id", ""))
@@ -144,9 +150,9 @@ def permissions_html(package, active):
     return "".join(rows) or "<p>This plugin requests no permissions.</p>"
 
 
-def dialog(identifier, title, content, *, style=""):
+def dialog(identifier, title, content, *, style="", open_on_load=False):
     return f"""
-    <dialog class="plugin-dialog{style}" id="{identifier}" aria-labelledby="{identifier}-title">
+    <dialog class="plugin-dialog{style}" id="{identifier}" aria-labelledby="{identifier}-title"{' data-plugin-open' if open_on_load else ''}>
         <div class="plugin-dialog-head">
             <h3 id="{identifier}-title">{h(title)}</h3>
             <button type="button" class="plugin-close" data-plugin-close aria-label="Close">×</button>
@@ -155,7 +161,16 @@ def dialog(identifier, title, content, *, style=""):
     </dialog>"""
 
 
-def management_html(error=""):
+def uninstall_form(fields):
+    return f"""<form method="post" data-uninstall-confirm="Uninstall this plugin? Its saved data will be kept.">
+        {fields}
+        <button class="plugin-button plugin-disable" name="plugin_operation" value="uninstall">
+            {icon("trash")} Uninstall
+        </button>
+    </form>"""
+
+
+def management_html(error="", *, review_plugin=""):
     packages, states, errors = plugins.catalog()
     cards = []
     csrf = csrf_input()
@@ -168,7 +183,7 @@ def management_html(error=""):
         disable = ""
         if enabled:
             links = '<div class="plugin-pages">' + "".join(
-                f'<a href="{h(url_for("plugin_page", plugin_id=package.key, slug=slug))}">'
+                f'<a data-demo-settings-action href="{h(url_for("plugin_page", plugin_id=package.key, slug=slug))}">'
                 f'{icon("arrow-up-right-from-square")}{h(title)}</a>' for slug, title in package.pages.items()
                 if slug not in package.unlisted_pages
             ) + "</div>"
@@ -194,7 +209,7 @@ def management_html(error=""):
                         {"Save permissions" if enabled else "Accept"}
                     </button>
                 </div>
-            </form>""", style=" plugin-consent-dialog")
+            </form>""", style=" plugin-consent-dialog", open_on_load=package.key == review_plugin)
         state = "Enabled" if enabled else "Disabled"
         metadata = " - ".join(part for part in (
             package.developer, f"Version {package.version}" if package.version else ""
@@ -221,26 +236,40 @@ def management_html(error=""):
                 </div>
                 <div class="plugin-toolbar">
                     {disable}
-                    <button class="plugin-button{'' if enabled else ' plugin-enable'}" type="button" data-plugin-dialog="plugin-consent-{index}">
+                    {uninstall_form(fields) if states.get(package.key, {}).get("bundle") is not None else ""}
+                    <button class="plugin-button{'' if enabled else ' plugin-enable'}" type="button" data-demo-settings-action data-plugin-dialog="plugin-consent-{index}">
                         {f'{icon("shield-halved")} Permissions' if enabled else 'Enable'}
                     </button>
                 </div>
             </div>
             {links}
         </article>{consent}""")
+    for plugin_id, state in sorted(states.items()):
+        if plugin_id not in packages and state["bundle"] is not None:
+            fields = (f'{csrf}<input type="hidden" name="plugin_id" value="{h(plugin_id)}">'
+                      f'<input type="hidden" name="plugin_digest" value="{h(state["digest"])}">')
+            cards.append(f"""<article class="plugin-card">
+                <div class="plugin-card-head">
+                    <div class="plugin-card-title"><h3>{h(plugin_id)}</h3></div>
+                    <div class="plugin-toolbar">{uninstall_form(fields)}</div>
+                </div>
+            </article>""")
     messages = "".join(f'<p class="plugin-error" role="alert">{h(message)}</p>' for message in [error, *errors] if message)
     upload = package_upload_dialog(
         "plugin-upload", "Upload plugin", "Choose a signed plugin package",
-        ".opsplugin", f"{plugins.MAX_PACKAGE // (1024 * 1024)} MiB", "plugin_bundle",
+        ".opsplugin", "", "plugin_bundle",
         f'{csrf}<input type="hidden" name="plugin_operation" value="upload">',
     )
     return f"""
     {PLUGIN_STYLE}
     {PACKAGE_UPLOAD_STYLE}
-    <section class="plugin-management">
+    <section class="plugin-management" id="plugins">
         <div class="plugin-management-head">
             <h2>Plugins</h2>
-            <button class="package-upload-button" type="button" data-package-upload-open="plugin-upload">{icon("upload")} Upload</button>
+            <div class="actions">
+                <a class="package-upload-button" href="/admin/marketplace?type=opsplugin">{icon("store")} Marketplace</a>
+                <button class="package-upload-button" type="button" data-demo-settings-action data-package-upload-open="plugin-upload">{icon("upload")} Upload</button>
+            </div>
         </div>
         {messages}
         {''.join(cards) or '<p class="plugin-empty">No plugins available.</p>'}

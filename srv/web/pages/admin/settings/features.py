@@ -73,4 +73,8 @@ def handle_request():
       postSettings('optionalFeaturesForm', 'saveFeatures', 'featuresStatus', 'Feature settings saved.', true);
     });
     """
-    return settings_page("Features", ctx, "features", body + management_html(plugin_error), script + WARNING_SCRIPT)
+    return settings_page(
+        "Features", ctx, "features",
+        body + management_html(plugin_error, review_plugin=request.args.get("review_plugin", "")),
+        script + WARNING_SCRIPT,
+    )

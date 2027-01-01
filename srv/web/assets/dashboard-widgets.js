@@ -20,7 +20,7 @@
   const compact = window.matchMedia('(max-width:767px)');
   const columns = 12;
   const widgetCards = new Map();
-  const pluginWidgets = new Map();
+  const widgetDisposers = new Map();
   const pluginType = /^plugin:(?:dev:)?[a-z][a-z0-9_-]{0,47}:[a-z][a-z0-9_-]{0,47}$/;
   const resizeObserver = new ResizeObserver(() => {
     widgetCards.forEach((config, card) => applySize(card, config));
@@ -37,6 +37,7 @@
   let refreshing = false;
   let layoutChanged = false;
   let pluginRequests = Promise.resolve();
+  let systemStatusStream;
   const previousLayout = loadLegacyWidgets();
   let widgets = loadCachedWidgets() ?? previousLayout ?? defaultWidgets();
 
@@ -82,7 +83,11 @@
   }
 
   function defaultWidgets() {
-    return [widgetConfig('clock', {width: 6})];
+    const defaults = [widgetConfig('clock', {width: 6})];
+    if (catalog.has('system-status')) {
+      defaults.push(widgetConfig('system-status', {width: 6, column: 7}));
+    }
+    return defaults;
   }
 
   function normalizeLayout(layout) {
@@ -171,8 +176,8 @@
       if (JSON.stringify(layout) !== JSON.stringify(widgets)) {
         resizeObserver.disconnect();
         widgetCards.clear();
-        pluginWidgets.forEach(dispose => dispose());
-        pluginWidgets.clear();
+        widgetDisposers.forEach(dispose => dispose());
+        widgetDisposers.clear();
         clocks.clear();
         window.clearInterval(clockTimer);
         clockTimer = null;
@@ -223,7 +228,7 @@
     const insets = pixels(style.paddingLeft) + pixels(style.paddingRight) +
       pixels(style.borderLeftWidth) + pixels(style.borderRightWidth);
     const calendar = config.clock?.showDate && config.clock.dateFormat === 'calendar';
-    const contentWidth = calendar ? 210 : (config.type === 'clock' ? 144 : 175);
+    const contentWidth = calendar ? 210 : ({clock: 144, 'system-status': 260}[config.type] ?? 175);
     const gap = pixels(getComputedStyle(grid).columnGap);
     const minimum = clamp(Math.ceil((contentWidth + insets + gap) / gridStep()), 1, columns);
     const width = clamp(config.width, minimum, columns);
@@ -929,6 +934,131 @@
     card.dispatchEvent(new Event('dashboard-edit-change'));
   }
 
+  function createSystemStatusStream() {
+    const listeners = new Set();
+    let snapshot = null;
+    let disposed = false;
+    let timer;
+    let controller;
+    let socket;
+    let retryDelay = 1000;
+
+    function reconnect() {
+      window.clearTimeout(timer);
+      if (disposed) return;
+      timer = window.setTimeout(connect, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 20000);
+    }
+
+    async function connect() {
+      controller = new AbortController();
+      timer = window.setTimeout(() => controller.abort(), 10000);
+      try {
+        const response = await fetch('/dashboard/system-status/session', {cache: 'no-store', signal: controller.signal});
+        if (disposed) return;
+        if (response.redirected || response.status === 403 || response.status === 401) {
+          window.clearTimeout(timer);
+          return;
+        }
+        if (!response.ok) throw new Error('System status session failed');
+        const info = await response.json();
+        if (disposed) return;
+        window.clearTimeout(timer);
+        const url = new URL(info.websocket_path, window.location.href);
+        url.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        url.searchParams.set('token', info.token);
+        socket = new WebSocket(url);
+        timer = window.setTimeout(() => socket.close(), 20000);
+        socket.addEventListener('message', event => {
+          if (disposed) return;
+          let data;
+          try {
+            data = JSON.parse(event.data);
+          } catch (_error) {
+            return;
+          }
+          if (data?.type !== 'system_status') return;
+          window.clearTimeout(timer);
+          timer = window.setTimeout(() => socket.close(), 20000);
+          retryDelay = 1000;
+          if (!data.metrics) return;
+          snapshot = {
+            ...data.metrics,
+            active_broadcasts: data.metrics.active_broadcasts ?? snapshot?.active_broadcasts ?? null,
+          };
+          listeners.forEach(listener => listener(snapshot));
+        });
+        socket.addEventListener('close', reconnect);
+      } catch (_error) {
+        reconnect();
+      }
+    }
+
+    connect();
+    return {
+      subscribe(listener) {
+        listeners.add(listener);
+        if (snapshot) listener(snapshot);
+        return () => {
+          listeners.delete(listener);
+          if (listeners.size) return;
+          disposed = true;
+          controller?.abort();
+          socket?.close();
+          window.clearTimeout(timer);
+          systemStatusStream = null;
+        };
+      },
+    };
+  }
+
+  function bindSystemStatus(card) {
+    const readings = card.querySelector('[data-system-readings]');
+    const broadcasts = card.querySelector('[data-system-broadcasts]');
+    const uptime = card.querySelector('[data-system-uptime]');
+    const rings = Object.fromEntries(Array.from(card.querySelectorAll('[data-system-ring]'),
+      element => [element.dataset.systemRing, element]));
+    const details = Object.fromEntries(Array.from(card.querySelectorAll('[data-system-detail]'),
+      element => [element.dataset.systemDetail, element]));
+    const numbers = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
+
+    function formatBytes(bytes) {
+      const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+      let unit = 0;
+      while (bytes >= 1024 && unit < units.length - 1) {
+        bytes /= 1024;
+        unit += 1;
+      }
+      return `${numbers.format(bytes)} ${units[unit]}`;
+    }
+
+    function setUsage(ring, percent) {
+      const usage = clamp(percent, 0, 100);
+      ring.textContent = `${numbers.format(usage)}%`;
+      ring.style.setProperty('--dash-ring-progress', `${usage}%`);
+      ring.dataset.level = usage >= 90 ? 'red' : usage >= 75 ? 'orange' : usage >= 60 ? 'yellow' : 'green';
+    }
+
+    function render(data) {
+      setUsage(rings.cpu, data.cpu);
+      for (const name of ['memory', 'storage']) {
+        const {percent, used, total} = data[name];
+        setUsage(rings[name], percent);
+        details[name].textContent = `${formatBytes(used)} / ${formatBytes(total)}`;
+      }
+      broadcasts.textContent = data.active_broadcasts === null ? '—' : numbers.format(data.active_broadcasts);
+      const minutes = Math.floor(data.uptime / 60);
+      const hours = Math.floor(minutes / 60);
+      const days = Math.floor(hours / 24);
+      uptime.textContent = days ? `${numbers.format(days)}d ${hours % 24}h ${minutes % 60}m`
+        : hours ? `${hours}h ${minutes % 60}m` : `${minutes}m ${data.uptime % 60}s`;
+      readings.hidden = false;
+    }
+
+    systemStatusStream ??= createSystemStatusStream();
+    widgetDisposers.set(card, systemStatusStream.subscribe(render));
+  }
+
   function bindPluginWidget(card, template) {
     const content = card.querySelector('.dash-widget-content');
     content.classList.add('dash-plugin-content');
@@ -965,7 +1095,7 @@
       });
     }
     refresh();
-    pluginWidgets.set(card, () => {
+    widgetDisposers.set(card, () => {
       disposed = true;
       controller?.abort();
       window.clearTimeout(timer);
@@ -994,14 +1124,15 @@
     bindLayoutHandle(card, card.querySelector('[data-resize]'), config, true);
     if (config.type === 'rss') bindFeed(card, config);
     if (config.type === 'messages') bindMessages(card, config);
+    if (config.type === 'system-status') bindSystemStatus(card);
     if (pluginType.test(config.type)) bindPluginWidget(card, template);
     const removeClock = config.type === 'clock' ? bindClock(card, config) : null;
     card.querySelector('[data-remove]').addEventListener('click', () => {
       if (!editing) return;
       widgets = widgets.filter(widget => widget !== config);
       removeClock?.();
-      pluginWidgets.get(card)?.();
-      pluginWidgets.delete(card);
+      widgetDisposers.get(card)?.();
+      widgetDisposers.delete(card);
       widgetCards.delete(card);
       resizeObserver.unobserve(content);
       resizeObserver.unobserve(header);

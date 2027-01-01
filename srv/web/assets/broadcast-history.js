@@ -45,7 +45,7 @@
     const objectUrl = URL.createObjectURL(await response.blob());
     const link = document.createElement('a');
     link.href = objectUrl;
-    link.download = filename || 'BroadcastHistory.pdf';
+    link.download = filename || dialog.dataset.reportFilename;
     link.click();
     setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
   }
@@ -55,7 +55,7 @@
     const url = new URL(form.action);
     url.search = new URLSearchParams(new FormData(form));
     if (event.submitter?.value !== 'pdf') {
-      busy('Searching for broadcasts');
+      busy(dialog.dataset.searchLabel);
       window.location.assign(url);
       return;
     }
@@ -94,7 +94,7 @@
   dialog.addEventListener('cancel', event => event.preventDefault());
   document.querySelectorAll('.history-nav').forEach(nav => nav.addEventListener('click', event => {
     if (event.target.closest('a') && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
-      busy('Searching for broadcasts');
+      busy(dialog.dataset.searchLabel);
     }
   }));
   window.addEventListener('pageshow', () => { if (dialog.open) dialog.close(); });

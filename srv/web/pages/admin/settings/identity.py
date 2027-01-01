@@ -60,7 +60,7 @@ IDENTITY_WIZARD = """
 </section>
 <section id="wizardSsoChoice" hidden>
     <h2 tabindex="-1">How should users sign in?</h2>
-    <p>You can choose for users to login directly on this server, or use an external single-sign on service or server. SSO must return the email or username of a local or LDAP synced user.</p>
+    <p>Users can sign in directly on this server or use an external single sign-on provider.</p>
     <fieldset class="identity-wizard-choices" aria-label="Sign-in method">
         <label id="wizardLocalSignIn"><input type="radio" name="wizard_sign_in" value="local"> Locally</label>
         <label><input type="radio" name="wizard_sign_in" value="sso"> Single sign-on (SAML/OIDC)</label>
@@ -76,7 +76,7 @@ IDENTITY_WIZARD = """
 </section>
 <section id="wizardSsoConnection" hidden>
     <h2 tabindex="-1">How do we connect to your sign-in provider?</h2>
-    <p>Use the settings from your provider. Its username or email must match an existing account.</p>
+    <p>Use the settings from your provider.</p>
 </section>
 <section id="wizardSsoBehavior" hidden>
     <h2 tabindex="-1">How should login be handled?</h2>
@@ -266,6 +266,8 @@ def _normalize_identity_settings(form, existing, *, save_registration=False):
         "identity_provider": provider,
         "identity_redirect_auto": "1" if form.get("identity_redirect_auto") else "0",
         "identity_allow_local_login": "1" if form.get("identity_allow_local_login") else "0",
+        "identity_create_sso_users": "1" if provider in REDIRECT_IDENTITY_PROVIDER_VALUES and form.get("identity_create_sso_users") == "1" else "0",
+        "identity_sso_default_role": normalize_ldap_default_role(form.get("identity_sso_default_role", existing_identity["identity_sso_default_role"])),
         "ldap_enabled": "1" if form.get("ldap_enabled") else "0",
         "ldap_template": str(form.get("ldap_template") or "generic").strip().lower() or "generic",
         "ldap_password_change_url": str(form.get("ldap_password_change_url") or "").strip(),
@@ -292,6 +294,28 @@ def _normalize_identity_settings(form, existing, *, save_registration=False):
         "saml_email_attribute": str(form.get("saml_email_attribute", existing_identity["saml_email_attribute"])).strip(),
         LDAP_ROLE_MAPPING_SETTING: normalized_mappings,
     }
+
+    for protocol, claim_field in (("oidc", "oidc_group_claim"), ("saml", "saml_group_attribute")):
+        mapping_field = f"{protocol}_role_mappings"
+        cleaned[claim_field] = str(form.get(claim_field, existing_identity[claim_field])).strip()
+        cleaned[mapping_field] = existing_identity[mapping_field]
+        if mapping_field not in form:
+            continue
+        try:
+            submitted = json.loads(form[mapping_field])
+            if not isinstance(submitted, list):
+                raise ValueError
+        except ValueError:
+            errors.append(f"{protocol.upper()} role mapping data is invalid.")
+            continue
+        mappings = normalize_ldap_role_mappings(
+            submitted, valid_group_ids, valid_message_ids, valid_schedule_ids, include_fallback=False,
+        )
+        if any(not mapping["group_match"] for mapping in mappings):
+            errors.append(f"Enter a group for each {protocol.upper()} role mapping.")
+        if mappings and not cleaned[claim_field]:
+            errors.append(f"Enter the {protocol.upper()} group field used by the role mappings.")
+        cleaned[mapping_field] = json.dumps(mappings, separators=(",", ":"))
 
     if cleaned["ldap_failure_behavior"] not in IDENTITY_FAILURE_BEHAVIORS:
         errors.append("Select a valid failure behavior.")
@@ -359,6 +383,20 @@ def _write_identity_settings(cleaned):
         )
         for key, value in cleaned.items()
     ])
+
+
+def sso_group_mapping_fields(protocol, claim_field, claim_label, data):
+    return f"""
+        <fieldset class="sso-group-mapping" data-sso-mapping-provider="{protocol}" hidden disabled>
+            <legend>{protocol.upper()} group to role mapping</legend>
+            <label class="info-label" for="{claim_field}">{claim_label}</label>
+            <input type="text" id="{claim_field}" name="{claim_field}" value="{h(data[claim_field])}">
+            <p class="info-description">Enter group names or IDs exactly as the provider sends them. If several groups match, the highest matching role applies.</p>
+            <input type="hidden" name="{protocol}_role_mappings" data-sso-role-mappings>
+            <div class="ldap-role-mapping-list" data-sso-role-list></div>
+            <button type="button" class="ldap-role-mapping-add" data-sso-add-role><i class="fa-solid fa-plus"></i> Add Role Mapping</button>
+        </fieldset>
+    """
 
 
 def _save_identity_settings(cleaned, reset=False, delete_ldap=False, initial_sync=False):
@@ -735,11 +773,21 @@ def handle_request():
         _select_option_html(identity_data.get("ldap_failure_behavior", "deny"), value, label)
         for value, label in (("deny", "Deny"), ("fallback", "Local Fallback"))
     )
+    sso_default_role_options = "".join(
+        _select_option_html(identity_data["identity_sso_default_role"], value, label)
+        for value, label in permission_controls.ACCOUNT_ROLES
+    )
     body = f"""
     <style>
         {permission_controls.STYLE}
         #identitySettingsForm [hidden] {{ display:none !important; }}
         #identitySettingsForm .switch input:focus-visible + .slider {{ outline:2px solid var(--ops-accent); outline-offset:4px; }}
+        #ssoUserCreation .info-row {{ border-bottom:0; }}
+        #identityCreateSsoUsers:disabled + .slider {{ background:#999; cursor:not-allowed; opacity:.55; }}
+        #identityCreateSsoUsers:disabled + .slider::before {{ background:#eee; }}
+        .sso-group-mapping {{ border:0; padding:0; margin:12px 0; min-width:0; }}
+        .sso-group-mapping legend {{ font-weight:600; margin-bottom:8px; }}
+        .sso-group-mapping > label {{ display:block; }}
         .info-label.identity-switch-label {{ font: inherit; }}
         .identity-wizard-choices {{ display:grid; gap:10px; border:0; margin:0; padding:0; }}
         .identity-wizard-choices legend {{ margin-bottom:8px; font-weight:500; }}
@@ -1130,7 +1178,22 @@ def handle_request():
                 {wizard_markup if wizard else ""}
                 <section aria-labelledby="ldapSettingsTitle"{" hidden" if wizard else ""}>
                     <h4 id="ldapSettingsTitle">User federation</h4>
-                    <p>Sync users from a central source</p>
+                    <div id="ssoUserCreation">
+                        <div class="info-row">
+                            <label class="info-label identity-switch-label" for="identityCreateSsoUsers">Create users from SSO</label>
+                            <label class="switch"><input type="checkbox" role="switch" name="identity_create_sso_users" id="identityCreateSsoUsers" value="1" aria-describedby="ssoUserCreationHelp" aria-controls="ssoProvisioningFields"{" checked" if identity_data.get("identity_create_sso_users") == "1" else ""}{" disabled" if provider not in REDIRECT_IDENTITY_PROVIDER_VALUES else ""}><span class="slider"></span></label>
+                        </div>
+                        <p id="ssoUserCreationHelp">With OIDC or SAML configured, users without a matching account are created on their first sign-in.</p>
+                        <fieldset id="ssoProvisioningFields" class="sso-group-mapping" aria-label="New SSO accounts" hidden disabled>
+                            <div class="info-row">
+                                <label class="info-label" for="identitySsoDefaultRole">Default role</label>
+                                <select id="identitySsoDefaultRole" name="identity_sso_default_role" aria-describedby="identitySsoDefaultRoleHelp">{sso_default_role_options}</select>
+                            </div>
+                            <p class="info-description" id="identitySsoDefaultRoleHelp">Applies when no group mapping matches.</p>
+                            {sso_group_mapping_fields("oidc", "oidc_group_claim", "Group claim", identity_data)}
+                            {sso_group_mapping_fields("saml", "saml_group_attribute", "Group attribute", identity_data)}
+                        </fieldset>
+                    </div>
                     <div class="info-row">
                         <label class="info-label identity-switch-label" id="ldapEnableLabel" for="ldapEnabled">Synchronization with LDAP</label>
                         <label class="switch"><input type="checkbox" role="switch" name="ldap_enabled" id="ldapEnabled"{" disabled" if ldap_locked else ""} aria-labelledby="ldapEnableLabel"{" checked" if identity_data.get("ldap_enabled") == "1" else ""}><span class="slider"></span></label>
@@ -1269,7 +1332,7 @@ def handle_request():
                 </section>
                 <section style="margin-top:24px;" aria-labelledby="ssoSettingsTitle"{" hidden" if wizard else ""}>
                 <h4 id="ssoSettingsTitle">Single sign-on</h4>
-                <p>Authenticate users with an external identity provider. The username or email must either exist locally or be synced using federation.</p>
+                <p>Authenticate users with an external identity provider.</p>
                 <div id="identityProtocolRow" class="info-row" style="flex-direction: column; align-items: flex-start; gap: 8px; border-bottom: none; padding-bottom: 0;">
                     <select name="identity_provider" id="identityProvider" aria-label="Sign-on protocol">
                         {provider_options}
@@ -1467,6 +1530,9 @@ document.addEventListener('DOMContentLoaded', function() {
     const ldapStatusTemplates = __LDAP_STATUS_TEMPLATES__;
     const identityProvider = document.getElementById('identityProvider');
     const ssoIdentityOptions = document.getElementById('ssoIdentityOptions');
+    const identityCreateSsoUsers = document.getElementById('identityCreateSsoUsers');
+    const ssoProvisioningFields = document.getElementById('ssoProvisioningFields');
+    const ssoMappingPanels = Array.from(ssoProvisioningFields.querySelectorAll('[data-sso-mapping-provider]'));
     const ldapIdentityFields = document.getElementById('ldapIdentityFields');
     const oidcIdentityFields = document.getElementById('oidcIdentityFields');
     const samlIdentityFields = document.getElementById('samlIdentityFields');
@@ -1496,6 +1562,7 @@ document.addEventListener('DOMContentLoaded', function() {
     const roleMappingDefaultPermissions = __OPS_ROLE_MAPPING_DEFAULT_PERMISSIONS__;
     const roleMappingRoles = __OPS_ROLE_MAPPING_ROLES__;
     const initialLdapRoleMappings = __OPS_LDAP_ROLE_MAPPINGS__;
+    const initialSsoRoleMappings = __OPS_SSO_ROLE_MAPPINGS__;
     if (typeof initRegistrationSettings === 'function') {
         initRegistrationSettings({
             groups: roleMappingGroupOptions,
@@ -1566,11 +1633,11 @@ document.addEventListener('DOMContentLoaded', function() {
         return uniqueTokenList(tokens);
     }
 
-    function normalizeRoleMapping(mapping) {
+    function normalizeRoleMapping(mapping, includeFallback = true) {
         const source = mapping && typeof mapping === 'object' ? mapping : {};
         const roleValue = String(source.role || 'receiver').trim().toLowerCase();
         const role = ['none', 'admin', 'user', 'receiver'].indexOf(roleValue) >= 0 ? roleValue : 'receiver';
-        const fallback = source.fallback === '1' || source.fallback === 1 || source.fallback === true || String(source.group_match || source.group || '').trim().toLowerCase() === 'other';
+        const fallback = includeFallback && (source.fallback === '1' || source.fallback === 1 || source.fallback === true || String(source.group_match || source.group || '').trim().toLowerCase() === 'other');
         const normalized = {
             group_match: fallback ? 'other' : String(source.group_match || source.group || '').trim(),
             claim_match: fallback ? '' : String(source.claim_match || source.match_claims || source.claims || '').replace(/\r/g, '').trim(),
@@ -1599,7 +1666,7 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     function ensureFallbackRoleMapping(values) {
-        const list = Array.isArray(values) ? values.map(normalizeRoleMapping) : [];
+        const list = Array.isArray(values) ? values.map(mapping => normalizeRoleMapping(mapping)) : [];
         const withoutFallback = list.filter(function(mapping) { return mapping.fallback !== '1'; });
         const fallback = list.find(function(mapping) { return mapping.fallback === '1'; }) || normalizeRoleMapping({ group_match: 'other', fallback: '1', role: 'receiver' });
         withoutFallback.push(fallback);
@@ -1773,14 +1840,13 @@ document.addEventListener('DOMContentLoaded', function() {
         };
     }
 
-    function createRoleMappingEditor(listElement, inputElement, addButton, initialState) {
+    function createRoleMappingEditor(listElement, inputElement, addButton, initialState, includeFallback = true) {
         let mappings = Array.isArray(initialState) ? initialState : [];
 
         function currentRoleMappings() {
-            if (!Array.isArray(mappings)) return ensureFallbackRoleMapping([]);
-            return ensureFallbackRoleMapping(mappings).filter(function(mapping) {
-                return mapping && typeof mapping === 'object';
-            });
+            return includeFallback
+                ? ensureFallbackRoleMapping(mappings)
+                : mappings.map(mapping => normalizeRoleMapping(mapping, false));
         }
 
         function syncInput() {
@@ -1803,7 +1869,7 @@ document.addEventListener('DOMContentLoaded', function() {
                       '</div>'
                     : '<div class="ldap-role-mapping-field">' +
                         '<span class="info-label">Match group</span>' +
-                        '<input type="text" data-role-mapping-group-match value="' + escapeHtml(mapping.group_match) + '" placeholder="Group name">' +
+                        '<input type="text" aria-label="Match group" data-role-mapping-group-match value="' + escapeHtml(mapping.group_match) + '" placeholder="' + (includeFallback ? 'Group name' : 'Group name or ID') + '">' +
                       '</div>' +
                       (mapping.claim_match ? '<div class="ldap-role-mapping-field">' +
                         '<span class="info-label">Legacy claim condition</span>' +
@@ -1965,6 +2031,17 @@ document.addEventListener('DOMContentLoaded', function() {
         };
     }
 
+    function syncSsoProvisioning() {
+        const provider = identityProvider.value;
+        identityCreateSsoUsers.disabled = provider !== 'oidc' && provider !== 'saml';
+        ssoProvisioningFields.disabled = identityCreateSsoUsers.disabled || !identityCreateSsoUsers.checked;
+        ssoProvisioningFields.hidden = ssoProvisioningFields.disabled;
+        for (const panel of ssoMappingPanels) {
+            panel.disabled = panel.dataset.ssoMappingProvider !== provider;
+            panel.hidden = panel.disabled;
+        }
+    }
+
     function syncIdentityProvider(userChanged) {
         const value = identityProvider ? identityProvider.value : 'local';
         const isLdap = ldapEnabled.checked;
@@ -1978,6 +2055,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const isOidc = value === 'oidc';
         const isSaml = value === 'saml';
         const isSso = isOidc || isSaml;
+        syncSsoProvisioning();
         if (ssoIdentityOptions) ssoIdentityOptions.style.display = isSso ? 'block' : 'none';
         if (ldapIdentityFields) ldapIdentityFields.style.display = isLdap ? 'block' : 'none';
         if (oidcIdentityFields) oidcIdentityFields.style.display = isOidc ? 'block' : 'none';
@@ -2040,6 +2118,16 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     }
     const ldapRoleMappingEditor = createRoleMappingEditor(ldapRoleMappingsList, ldapRoleMappingsInput, ldapAddRoleMappingBtn, initialLdapRoleMappings);
+    for (const panel of ssoMappingPanels) {
+        createRoleMappingEditor(
+            panel.querySelector('[data-sso-role-list]'),
+            panel.querySelector('[data-sso-role-mappings]'),
+            panel.querySelector('[data-sso-add-role]'),
+            initialSsoRoleMappings[panel.dataset.ssoMappingProvider],
+            false
+        ).render();
+    }
+    identityCreateSsoUsers.addEventListener('change', syncSsoProvisioning);
     if (saveIdentityBtn) {
         saveIdentityBtn.addEventListener('click', function() {
             ldapRoleMappingEditor.syncInput();
@@ -2062,6 +2150,7 @@ document.addEventListener('DOMContentLoaded', function() {
         moveFields('wizardLdapGroups', 'ldapGroupMappingRow');
         moveFields('wizardLdapConnection', 'ldapConnectionFields');
         moveFields('wizardSsoConnection', 'oidcIdentityFields', 'samlIdentityFields');
+        moveFields('wizardSsoBehavior', 'ssoUserCreation');
 
         const progress = document.getElementById('identityWizardProgress');
         const back = document.getElementById('identityWizardBack');
@@ -2112,7 +2201,8 @@ document.addEventListener('DOMContentLoaded', function() {
                 const directory = ldapEnabled.checked ? ldapTemplatePicker.selectedOptions[0].textContent : 'Disabled';
                 const provider = identityProvider.value === 'local' ? 'Disabled' : identityProvider.selectedOptions[0].textContent;
                 document.getElementById('identityReviewSummary').textContent =
-                    'LDAP user syncing: ' + directory + '. Single sign-on: ' + provider + '.';
+                    'LDAP user syncing: ' + directory + '. Single sign-on: ' + provider + '.' +
+                    (!identityCreateSsoUsers.disabled && identityCreateSsoUsers.checked ? ' Create users from SSO.' : '');
                 const syncSummary = document.getElementById('identityReviewLdap');
                 syncSummary.hidden = !ldapEnabled.checked;
                 document.getElementById('identityReviewLdapInterval').textContent =
@@ -2350,5 +2440,9 @@ document.addEventListener('DOMContentLoaded', function() {
     script = script.replace("__OPS_ROLE_MAPPING_DEFAULT_PERMISSIONS__", json.dumps(default_user_permission_values).replace("<", r"\u003c"))
     script = script.replace("__OPS_ROLE_MAPPING_ROLES__", json.dumps([("none", "None"), *permission_controls.ACCOUNT_ROLES]))
     script = script.replace("__OPS_LDAP_ROLE_MAPPINGS__", json.dumps(role_mapping_state).replace("<", r"\u003c"))
+    script = script.replace("__OPS_SSO_ROLE_MAPPINGS__", json.dumps({
+        protocol: normalize_ldap_role_mappings(identity_data[f"{protocol}_role_mappings"], include_fallback=False)
+        for protocol in ("oidc", "saml")
+    }).replace("<", r"\u003c"))
     return settings_page("Identity Settings", ctx, "identity", body,
                          script if wizard else script + registration_settings.SCRIPT)

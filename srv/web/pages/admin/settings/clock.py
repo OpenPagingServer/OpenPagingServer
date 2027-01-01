@@ -394,7 +394,7 @@ def date_time_body(state, token):
                 <div class="clock-display">
                     <time id="clock-display" datetime="{h(now.isoformat())}" data-ms="{int(now.timestamp() * 1000)}"
                           data-zone="{h(zone)}" data-url="{DATE_URL}?status=1">{h(regional.time_text(now))}</time>
-                    <button type="button" id="clock-edit" class="clock-edit" aria-label="Edit date and time"
+                    <button type="button" id="clock-edit" class="clock-edit" data-demo-settings-action aria-label="Edit date and time"
                             aria-haspopup="dialog" aria-controls="clock-editor" title="Edit date and time"{" hidden" if auto else ""}>
                         <i class="fa-solid fa-pen-to-square" aria-hidden="true"></i>
                     </button>

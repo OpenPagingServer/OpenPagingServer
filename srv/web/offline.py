@@ -160,10 +160,19 @@ self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim(
 async function loadPage(request) {
   let deadline;
   try {
-    const response = await Promise.race([
-      fetch(request),
+    const pending = fetch(request);
+    let response = await Promise.race([
+      pending,
       new Promise((resolve) => { deadline = setTimeout(resolve, 8000); })
     ]);
+    if (!response && new URL(request.url).pathname === "/admin/marketplace") {
+      const check = await fetch("/bundled-assets/connection-check", {
+        method: "HEAD",
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000)
+      });
+      if (check.status === 204) response = await pending;
+    }
     if (response && response.status !== 502 && response.status !== 504) return response;
   } catch {
   } finally {

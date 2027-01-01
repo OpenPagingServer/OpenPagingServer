@@ -1,4 +1,5 @@
 from srv.broadcast_engagement import form_value
+from srv.system_messages import PANIC_MESSAGE_SETTING, load_panic_message
 from srv.web.app import *
 from srv.web.font_support import normalize_message_font
 from srv.web.pages.messages.recipients import recipient_groups
@@ -32,21 +33,35 @@ def handle_request():
     ctx = legacy_user_context(user)
     if not can_edit_messages(user):
         abort(403)
+    system_message = request.values.get("system", "")
+    if system_message and not is_admin_user(user):
+        abort(403)
+    if system_message and system_message != "panic":
+        abort(404)
     if demo_mode_enabled():
         return demo_mode_iframe_html("messages")
-    ensure_message_vendor_schema()
 
     msgid = request.values.get("msgid", "")
-    if not re.fullmatch(r"\d+", str(msgid or "")):
-        abort(400)
-    row = query_one("SELECT * FROM messages WHERE messageid=%s LIMIT 1", (msgid,))
-    if not row:
-        abort(404)
-    if not user_can_access_message(user, msgid):
-        abort(403)
-    columns = table_columns("messages")
+    if system_message:
+        with db() as conn, conn.cursor() as cur:
+            row = load_panic_message(cur)
+        columns = row.keys()
+        title = "Edit Panic Button"
+        identity_field = '<input type="hidden" name="system" value="panic">'
+    else:
+        ensure_message_vendor_schema()
+        if not re.fullmatch(r"\d+", str(msgid or "")):
+            abort(400)
+        row = query_one("SELECT * FROM messages WHERE messageid=%s LIMIT 1", (msgid,))
+        if not row:
+            abort(404)
+        if not user_can_access_message(user, msgid):
+            abort(403)
+        columns = table_columns("messages")
+        title = "Edit Message"
+        identity_field = f'<input type="hidden" name="msgid" value="{h(msgid)}">'
     message_type = str(row.get("type") or "")
-    unified = message_type in {"text", "audio", "text+audio", ""}
+    unified = bool(system_message) or message_type in {"text", "audio", "text+audio", ""}
     show_visual = unified or message_type in {"liveaudio+text"}
     show_audio = unified
     error = ""
@@ -98,7 +113,9 @@ def handle_request():
                 updates["vendor_specific"] = vendor_specific_from_form(request.form, row.get("vendor_specific"))
             if "response_form" in columns:
                 updates["response_form"] = form_value(request.form, row.get("response_form"))
-            if updates:
+            if system_message:
+                save_setting(PANIC_MESSAGE_SETTING, json.dumps(updates, ensure_ascii=False), "Panic button message template")
+            elif updates:
                 execute(
                     f"UPDATE messages SET {', '.join('`'+k+'`=%s' for k in updates)} WHERE messageid=%s",
                     tuple(updates.values()) + (msgid,),
@@ -107,11 +124,13 @@ def handle_request():
         except Exception as exc:
             error = str(exc)
             row.update(request.form.to_dict())
+            if show_audio:
+                row["audio"] = ":".join(value.strip() for value in request.form.getlist("audio_files[]") if value.strip())
 
     selected_audio = [item for item in str(row.get("audio") or "").split(":") if item.strip()]
     expiration_messages = filter_message_rows_for_user(
         user,
-        query_all(
+        query_all("SELECT messageid, name FROM messages ORDER BY name ASC, messageid ASC") if system_message else query_all(
             "SELECT messageid, name FROM messages WHERE messageid <> %s ORDER BY name ASC, messageid ASC",
             (msgid,),
         ),
@@ -158,16 +177,16 @@ def handle_request():
     vendor_specific_html = vendor_specific_editor_html(
         row.get("vendor_specific") or "",
         message=row,
-        context={"mode": "message_edit", "message_id": msgid},
+        context={"mode": "message_edit", "message_id": msgid} if not system_message else {"mode": "message_edit"},
     )
     content = f"""    <div class="header-actions">
-        <h1>Edit Message</h1>
+        <h1>{title}</h1>
     </div>
 
     <div class="info-card">
         {error_html}
         <form method="POST">
-            <input type="hidden" name="msgid" value="{h(row.get("messageid") or msgid)}">
+            {identity_field}
 
             <div class="form-group">
                 <label class="main-label" for="name">Name</label>
@@ -201,4 +220,4 @@ def handle_request():
         </form>
     </div>
 {message_variable_guide_html(recipient_groups=recipient_groups(user)) if (show_visual or show_audio) else ""}"""
-    return legacy_page("Edit Message", ctx, "messages", MESSAGE_FORM_STYLE, content, MESSAGE_FORM_SCRIPT, MARKDOWN_ASSETS + '<link rel="stylesheet" href="/assets/message-send-actions.css">')
+    return legacy_page(title, ctx, "messages", MESSAGE_FORM_STYLE, content, MESSAGE_FORM_SCRIPT, MARKDOWN_ASSETS + '<link rel="stylesheet" href="/assets/message-send-actions.css">')

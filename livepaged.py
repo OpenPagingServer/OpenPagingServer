@@ -7,6 +7,7 @@ import re
 import select
 import socket
 import struct
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -17,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 from srv import developer_log_message, developer_mode_enabled
+from sip import night_ringer
 
 import pymysql
 from dotenv import load_dotenv
@@ -73,6 +75,7 @@ AUDIO_FRAME_BYTES = 160
 LIVE_PAGE_MAX_BUFFER_FRAMES = 8
 LIVE_PAGE_TARGET_BUFFER_FRAMES = 3
 LINE_IN_TYPES = {"Line-in", "Multicast Line-in"}
+LIVE_RUNTIME_KINDS = {"Line-in": "linein", "Multicast Line-in": "multicast_linein", night_ringer.NAME: night_ringer.RUNTIME_KIND}
 
 
 RECORDINGS_DIR = Path("/var/spool/openpagingserver/recordings")
@@ -143,6 +146,8 @@ def endpoint_stream_prepare_command(stream_id, group_id, targets, internal_codec
     command = "PREPARELIVEPCM" if internal_streaming_uses_pcm(internal_codec) else "PREPARELIVE"
     kind = str(runtime_kind or "").strip().lower()
     marker = " __OPS_RUNTIME_KIND_MULTICAST_LINEIN__" if kind == "multicast_linein" else (" __OPS_RUNTIME_KIND_LINEIN__" if kind == "linein" else "")
+    if kind == "night_ringer":
+        marker = " __OPS_RUNTIME_KIND_NIGHT_RINGER__"
     if name or sender:
         marker += " " + broadcast_identity_marker(name, sender)
     return f"{command} {stream_id} {group_id} {' '.join(targets)}{marker}\n"
@@ -520,7 +525,7 @@ class LivePageSession:
             "sender": self.sender or self.broadcast_name or "Live Page",
             "priority": "Normal",
             "delivery": "live",
-            "runtime_kind": "multicast_linein" if self.broadcast_type == "Multicast Line-in" else ("linein" if self.broadcast_type == "Line-in" else "livepage"),
+            "runtime_kind": LIVE_RUNTIME_KINDS.get(self.broadcast_type, "livepage"),
         }
         try:
             put_active_broadcast(record)
@@ -594,7 +599,7 @@ class LivePageSession:
             conn = get_db_connection()
             try:
                 with conn.cursor() as cursor:
-                    runtime_kind = "linein" if self.broadcast_type in LINE_IN_TYPES else None
+                    runtime_kind = "linein" if self.broadcast_type in LINE_IN_TYPES else LIVE_RUNTIME_KINDS.get(self.broadcast_type)
                     if runtime_kind:
                         ensure_history_column(cursor, "runtime_kind", "VARCHAR(32) DEFAULT NULL")
                     insert_broadcast_history(cursor, {
@@ -604,7 +609,7 @@ class LivePageSession:
                         "runtime_kind": runtime_kind,
                         "issued": self.broadcast_started_at,
                         "groups": self.resolved_group_id,
-                        "sender": self.sender or "Live Page",
+                        "sender": (self.broadcast_name if runtime_kind == night_ringer.RUNTIME_KIND else self.sender) or "Live Page",
                         "priority": "Normal",
                         "delivery": "live",
                     })
@@ -984,8 +989,9 @@ class LivePageSession:
         page_debug(f"preflight_start stream={self.stream_id} group={self.group_id!r}")
         self.resolved_group_id, self.targets = self.resolve_page_targets()
         self.load_group_runtime_context()
+        night_ringing = self.broadcast_type == night_ringer.NAME
         try:
-            self.desktop_clients = connected_desktop_count(self.group_id)
+            self.desktop_clients = 0 if night_ringing else connected_desktop_count(self.group_id)
         except Exception as exc:
             self.desktop_clients = 0
             page_debug(
@@ -1043,7 +1049,7 @@ class LivePageSession:
                     self.internal_streaming_codec,
                     name=self.broadcast_name or "Live Page",
                     sender=self.sender or self.broadcast_name or "Live Page",
-                    runtime_kind="multicast_linein" if self.broadcast_type == "Multicast Line-in" else ("linein" if self.broadcast_type == "Line-in" else None),
+                    runtime_kind=LIVE_RUNTIME_KINDS.get(self.broadcast_type),
                 )
                 page_debug(
                     f"preflight_connect stream={self.stream_id} command={command.strip()!r}"
@@ -1067,14 +1073,15 @@ class LivePageSession:
                 if self.desktop_clients <= 0:
                     raise RuntimeError("503 Service Unavailable")
         try:
-            self.desktop_stream_sock, result = start_desktop_livepage(
-                self.stream_id,
-                self.resolved_group_id,
-                self.sender or "Live Page",
-                codec=self.internal_streaming_codec if self.endpoint_stream_pcm else "mulaw",
-                sample_rate=ENDPOINT_PCM_SAMPLE_RATE if self.endpoint_stream_pcm else 8000,
-            )
-            self.desktop_clients = int((result or {}).get("matched") or 0)
+            if not night_ringing:
+                self.desktop_stream_sock, result = start_desktop_livepage(
+                    self.stream_id,
+                    self.resolved_group_id,
+                    self.sender or "Live Page",
+                    codec=self.internal_streaming_codec if self.endpoint_stream_pcm else "mulaw",
+                    sample_rate=ENDPOINT_PCM_SAMPLE_RATE if self.endpoint_stream_pcm else 8000,
+                )
+                self.desktop_clients = int((result or {}).get("matched") or 0)
         except Exception as exc:
             page_debug(
                 f"desktop_start_error stream={self.stream_id} group={self.group_id!r} "
@@ -1341,6 +1348,66 @@ def recv_until(sock, marker, limit=8192):
     return data
 
 
+class ValetRecording:
+    def __init__(self):
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                seconds = query_setting(cursor, "page_time_limit_seconds", "0")
+        finally:
+            conn.close()
+        try:
+            self.seconds = int(seconds)
+        except (TypeError, ValueError):
+            self.seconds = 0
+        self.seconds = self.seconds if self.seconds > 0 else 300
+        self.max_bytes = self.seconds * 50 * ENDPOINT_PCM_FRAME_BYTES
+        self.audio = tempfile.TemporaryFile()
+        self.size = 0
+
+    def append(self, pcm):
+        remaining = self.max_bytes - self.size
+        self.size += self.audio.write(pcm[:remaining])
+        return self.size >= self.max_bytes
+
+    def reset(self):
+        self.audio.seek(0)
+        self.audio.truncate()
+        self.size = 0
+
+    def frames(self):
+        self.audio.seek(0)
+        while frame := self.audio.read(ENDPOINT_PCM_FRAME_BYTES):
+            yield frame.ljust(ENDPOINT_PCM_FRAME_BYTES, b"\x00")
+
+    def close(self):
+        self.audio.close()
+
+
+def play_valet_recording(recording, group_id, sender, *, on_audio_started=None):
+    if not recording.size:
+        raise ValueError("No audio recorded.")
+    page = LivePageSession("", 0, group_id=group_id, sender=sender)
+    page.broadcast_name = "Valet Page"
+    try:
+        page.preflight()
+        page.start_livepage_tracking()
+        page.play_pre_tones()
+        deadline = time.monotonic()
+        for frame in recording.frames():
+            if page.stop_event.is_set() or not page.forward_pcm_payload(frame):
+                break
+            if on_audio_started is not None:
+                on_audio_started()
+                on_audio_started = None
+            deadline = max(deadline + 0.02, time.monotonic())
+            page.stop_event.wait(deadline - time.monotonic())
+        if not page.stop_event.is_set():
+            page.play_post_tones()
+    finally:
+        page.cleanup()
+
+
 def websocket_accept_key(key):
     source = (key.strip() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
     return base64.b64encode(hashlib.sha1(source).digest()).decode("ascii")
@@ -1376,7 +1443,7 @@ def read_ws_exact(sock, length):
     return payload
 
 
-def read_ws_frame(sock):
+def read_ws_frame(sock, max_payload=None):
     header = read_ws_exact(sock, 2)
     if len(header) < 2:
         return None, b""
@@ -1394,6 +1461,8 @@ def read_ws_frame(sock):
         if len(extended) < 8:
             return None, b""
         length = struct.unpack("!Q", extended)[0]
+    if max_payload is not None and length > max_payload:
+        raise ValueError("WebSocket frame too large")
     mask = read_ws_exact(sock, 4) if masked else b""
     if masked and len(mask) < 4:
         return None, b""
@@ -1433,6 +1502,39 @@ def clean_group_id(value):
     return ".".join(parts)
 
 
+def handle_web_valet(conn, group_id, sender):
+    recording = ValetRecording()
+    try:
+        conn.settimeout(10)
+        send_ws_json(conn, {"type": "ready", "max_bytes": recording.max_bytes})
+        full = False
+        while True:
+            opcode, payload = read_ws_frame(conn, max_payload=ENDPOINT_PCM_FRAME_BYTES)
+            if opcode is None or opcode == 0x8:
+                return
+            if opcode == 0x9:
+                send_ws_frame(conn, 0xA, payload)
+            elif opcode == 0x2 and not full and len(payload) == ENDPOINT_PCM_FRAME_BYTES:
+                full = recording.append(payload)
+                if full:
+                    conn.settimeout(60)
+                    send_ws_json(conn, {"type": "recording_limit"})
+            elif opcode == 0x1 and payload == b"send":
+                if not recording.size:
+                    send_ws_json(conn, {"type": "error", "message": "No audio recorded."})
+                    return
+                try:
+                    play_valet_recording(recording, group_id, sender)
+                except Exception:
+                    logger.exception("Unable to send Valet page")
+                    send_ws_json(conn, {"type": "error", "message": "Unable to send page."})
+                else:
+                    send_ws_json(conn, {"type": "sent"})
+                return
+    finally:
+        recording.close()
+
+
 def handle_websocket_client(conn, addr, request=None):
     session = None
     try:
@@ -1454,6 +1556,9 @@ def handle_websocket_client(conn, addr, request=None):
             f"Sec-WebSocket-Accept: {websocket_accept_key(key)}\r\n\r\n"
         )
         conn.sendall(response.encode("ascii"))
+        if query.get("mode") == ["valet"]:
+            handle_web_valet(conn, group_id, sender)
+            return
         session = WebLivePageSession(addr[0], 0, group_id=group_id, sender=sender, source_codec=source_codec)
         try:
             session.preflight()

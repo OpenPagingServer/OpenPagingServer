@@ -1,4 +1,4 @@
-from srv import web_widget
+from srv import save_to_file, web_widget
 from srv.web.app import *
 
 ENDPOINTS_STYLE = r"""
@@ -88,6 +88,8 @@ def cmp_key_text(value):
 def endpoint_display_line(endpoint):
     if endpoint.get("module") == web_widget.MODULE:
         return web_widget.NAME
+    if endpoint.get("module") == save_to_file.MODULE:
+        return f"{endpoint['type']} ({save_to_file.NAME})"
     if endpoint.get("module") == "httprequest" and endpoint.get("template_name"):
         return f"{endpoint['template_name']} (HTTP Endpoint)"
     module = str(endpoint.get("module_display") or "").strip()
@@ -203,13 +205,18 @@ def handle_request():
         rendered_rows = []
         for endpoint in rows:
             endpoint_id = endpoint.get("id") or endpoint.get("name") or endpoint.get("address")
-            query = urlencode({"module": endpoint.get("module"), "id": endpoint_id})
-            status = "" if endpoint.get("module") == web_widget.MODULE else str(endpoint.get("status") or "")
+            module = endpoint.get("module")
+            managed_by = endpoint.get("managed_by")
+            query = urlencode({"module": module, "id": managed_by or endpoint_id})
+            status = "" if module in {web_widget.MODULE, save_to_file.MODULE} else str(endpoint.get("status") or "")
+            name = endpoint.get("name") or endpoint_id
             address = endpoint.get("address")
-            if endpoint.get("module") == "httprequest" and endpoint.get("template_name"):
+            if module == "httprequest" and endpoint.get("template_name"):
                 address = ""
             meta_line = endpoint_display_line(endpoint)
-            if address and not status:
+            if module == save_to_file.MODULE and address:
+                name = f"{name} ({address})"
+            elif address and not status:
                 meta_line = f"{meta_line} - {address}" if meta_line else address
             status_html = ""
             if status:
@@ -229,16 +236,22 @@ def handle_request():
                 status_html = f'<div class="endpoint-status">{endpoint_status_indicator(endpoint, status_class)}<span>{status_text}</span></div>'
             edit_href = "javascript:openDemoModePopup('manage-endpoints')" if demo else f"/admin/edit-endpoint?{h(query)}"
             delete_href = "javascript:openDemoModePopup('manage-endpoints')" if demo else f"/admin/delete-endpoint?{h(query)}"
+            delete_action = "" if managed_by else (
+                f'<a class="icon-action delete" href="{delete_href}" title="Delete"><i class="fa-solid fa-trash"></i></a>'
+            )
             rendered_rows.append(
                 f"""<li class="endpoint-item">
                         <div class="endpoint-main">
-                            <div class="endpoint-name">{h(endpoint.get("name") or endpoint_id)}</div>
+                            <div class="endpoint-name">{h(name)}</div>
                             <div class="endpoint-meta">{h(meta_line)}</div>
                             {status_html}
+                            <div class="endpoint-meta" data-market-module="{h(module)}" hidden>
+                                Update available · <a href="/admin/marketplace?view=updates">View</a>
+                            </div>
                         </div>
                         <div class="endpoint-actions">
                             <a class="icon-action" href="{edit_href}" title="Edit"><i class="fa-solid fa-pen-to-square"></i></a>
-                            <a class="icon-action delete" href="{delete_href}" title="Delete"><i class="fa-solid fa-trash"></i></a>
+                            {delete_action}
                         </div>
                     </li>"""
             )

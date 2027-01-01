@@ -31,6 +31,13 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 .field{ display:flex; flex-direction:column; gap:6px; margin-bottom:14px; }
 .field label{ color:#555; font-size:0.9em; font-weight:500; }
 .field select{ border:1px solid #CCC; border-radius:4px; padding:10px; font:inherit; background:#FFF; color:#202124; width:100%; }
+.paging-modes{ display:flex; margin-bottom:14px; }
+.paging-modes button{ flex:1; min-height:40px; border:1px solid var(--ops-accent); background:transparent; color:inherit; font:inherit; font-size:0.875rem; font-weight:500; letter-spacing:0.04em; cursor:pointer; }
+.paging-modes button:first-child{ border-radius:20px 0 0 20px; }
+.paging-modes button:last-child{ border-left:0; border-radius:0 20px 20px 0; }
+.paging-modes button[aria-pressed="true"]{ background:var(--ops-accent); color:#FFF; }
+.paging-modes button:focus-visible{ outline:2px solid currentColor; outline-offset:-4px; }
+.paging-modes button:disabled{ cursor:default; opacity:0.65; }
 .tips-card{ margin-top:18px; }
 .tips-card p{ color:#555; line-height:1.5; margin:0 0 12px; }
 .tips-card p:last-child{ margin-bottom:0; }
@@ -52,7 +59,13 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 .mic-button:disabled{ background:#9E9E9E; cursor:not-allowed; box-shadow:none; transform:none; }
 .mic-button.live{ background:#C62828; box-shadow:0 8px 18px rgba(198,40,40,0.28); }
 .mic-button.live:hover{ background:#B71C1C; }
+.mic-button[hidden]{ display:none; }
+.valet-actions:not([hidden]){ display:flex; justify-content:center; flex-wrap:wrap; gap:8px; }
+.valet-actions button{ min-height:40px; padding:0 16px; border:1px solid var(--ops-accent); background:transparent; color:inherit; font:inherit; cursor:pointer; }
+.valet-actions button[value="send"]{ background:var(--ops-accent); color:#FFF; }
+.valet-actions button:disabled{ opacity:0.5; cursor:default; }
 .status{ min-height:22px; color:#555; text-align:center; line-height:1.4; }
+.status:empty{ display:none; }
 .status.error{ color:#C62828; }
 .status.live{ color:#2E7D32; font-weight:500; }
 .permission-panel{ max-width:760px; }
@@ -94,6 +107,10 @@ const senderName = __SENDER__;
 const opsDemoMode = __OPS_DEMO_MODE__;
 const micSelect = document.getElementById('microphoneSelect');
 const micButton = document.getElementById('micButton');
+const valetActions = document.getElementById('valetActions');
+const valetButtons = Array.from(valetActions.querySelectorAll('button'));
+const meter = document.getElementById('pagingMeter');
+const modeButtons = Array.from(document.querySelectorAll('.paging-modes button'));
 const statusText = document.getElementById('statusText');
 const meterBar = document.getElementById('meterBar');
 const permissionPanel = document.getElementById('permissionPanel');
@@ -111,6 +128,13 @@ let stream = null;
 let socket = null;
 let processorSink = null;
 let paging = false;
+let valetMode = false;
+let recordingFrames = [];
+let recordingBytes = 0;
+let recordingMaxBytes = 0;
+let reviewHeartbeat = null;
+let reviewAudio = null;
+let reviewUrl = null;
 let sourceSampleRate = 48000;
 let resampleCarry = [];
 let frameCarry = new Uint8Array(0);
@@ -150,7 +174,23 @@ function setControlsLocked(locked) {
   if (pageAll) pageAll.disabled = locked;
   groupCheckboxes.forEach(cb => cb.disabled = locked || !!(pageAll && pageAll.checked) || cb.dataset.unavailable === '1');
   micSelect.disabled = locked;
+  modeButtons.forEach(button => button.disabled = locked);
 }
+function renderPagingButton() {
+  const icon = micButton.querySelector('i');
+  icon.classList.toggle('fa-microphone', !valetMode);
+  icon.classList.toggle('fa-circle', valetMode && !paging);
+  icon.classList.toggle('fa-stop', valetMode && paging);
+  micButton.setAttribute('aria-label', valetMode
+    ? (paging ? 'Stop recording' : 'Record page')
+    : (paging ? 'End page' : 'Start page'));
+}
+modeButtons.forEach(button => button.addEventListener('click', () => {
+  valetMode = button.value === 'valet';
+  modeButtons.forEach(option => option.setAttribute('aria-pressed', String(option === button)));
+  renderPagingButton();
+  setStatus('');
+}));
 if (pageAll) {
   pageAll.addEventListener('change', () => {
     groupCheckboxes.forEach(cb => {
@@ -204,7 +244,72 @@ function resampleToPcmS16leStereo(input) {
 function websocketUrl(groupId) {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const params = new URLSearchParams({ groups: groupId, sender: senderName, codec: 'pcm_s16le_48k_stereo' });
+  if (valetMode) params.set('mode', 'valet');
   return `${protocol}//${window.location.host}/live?${params.toString()}`;
+}
+function sendPageFrame(frame) {
+  if (valetMode) {
+    if (recordingBytes + frame.length > recordingMaxBytes) return;
+    recordingFrames.push(frame);
+    recordingBytes += frame.length;
+  }
+  socket.send(frame);
+}
+function reviewRecording() {
+  if (frameCarry.length && recordingBytes < recordingMaxBytes) {
+    const lastFrame = new Uint8Array(3840);
+    lastFrame.set(frameCarry);
+    sendPageFrame(lastFrame);
+  }
+  paging = false;
+  releaseMicrophone();
+  micButton.hidden = true;
+  meter.hidden = true;
+  valetActions.hidden = false;
+  valetButtons.forEach(button => {
+    button.disabled = !recordingBytes && (button.value === 'send' || button.value === 'listen');
+  });
+  setStatus('');
+  valetButtons.find(button => !button.disabled).focus();
+  reviewHeartbeat = window.setInterval(() => {
+    if (socket?.readyState === WebSocket.OPEN) socket.send('keepalive');
+  }, 5000);
+}
+function listenToRecording() {
+  if (!reviewAudio) {
+    const header = new Uint8Array(44);
+    const encoder = new TextEncoder();
+    header.set(encoder.encode('RIFF'), 0);
+    header.set(encoder.encode('WAVEfmt '), 8);
+    header.set(encoder.encode('data'), 36);
+    const wav = new DataView(header.buffer);
+    wav.setUint32(4, 36 + recordingBytes, true);
+    wav.setUint32(16, 16, true);
+    wav.setUint16(20, 1, true);
+    wav.setUint16(22, 2, true);
+    wav.setUint32(24, 48000, true);
+    wav.setUint32(28, 192000, true);
+    wav.setUint16(32, 4, true);
+    wav.setUint16(34, 16, true);
+    wav.setUint32(40, recordingBytes, true);
+    reviewUrl = URL.createObjectURL(new Blob([header, ...recordingFrames], {type: 'audio/wav'}));
+    reviewAudio = new Audio(reviewUrl);
+  }
+  const player = reviewAudio;
+  player.currentTime = 0;
+  player.play().catch(error => {
+    if (reviewAudio === player && error.name !== 'AbortError') {
+      setStatus('Unable to play recording.', 'error');
+    }
+  });
+}
+function closeRecordingPreview() {
+  if (reviewAudio) {
+    reviewAudio.pause();
+    reviewAudio = null;
+    URL.revokeObjectURL(reviewUrl);
+    reviewUrl = null;
+  }
 }
 async function startPaging() {
   if (opsDemoMode) {
@@ -218,6 +323,7 @@ async function startPaging() {
   }
   try {
     micButton.disabled = true;
+    setControlsLocked(true);
     setStatus('Requesting microphone permission...');
     const constraints = { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } };
     if (micSelect.value) constraints.audio.deviceId = { exact: micSelect.value };
@@ -238,14 +344,15 @@ async function startPaging() {
       try {
         const message = JSON.parse(event.data);
         if (message.type === 'ready') {
+          if (valetMode) recordingMaxBytes = message.max_bytes;
           paging = true;
-          document.getElementById('pagingDeveloperWarning').hidden = false;
+          if (!valetMode) document.getElementById('pagingDeveloperWarning').hidden = false;
           micButton.classList.add('live');
           micButton.disabled = false;
-          micButton.setAttribute('aria-label', 'End page');
-          setControlsLocked(true);
+          renderPagingButton();
+          if (valetMode) micButton.focus();
           setStatus(
-            message.pretone
+            valetMode ? 'Recording…' : message.pretone
               ? 'Playing pre-page tone... Paging is live. Press the microphone again to end.'
               : 'Paging is live. Press the microphone again to end.',
             'live'
@@ -253,6 +360,11 @@ async function startPaging() {
           source.connect(processor);
           processor.connect(processorSink);
           processorSink.connect(audioContext.destination);
+        } else if (message.type === 'recording_limit' && paging) {
+          reviewRecording();
+        } else if (message.type === 'sent') {
+          stopPaging();
+          micButton.focus();
         } else if (message.type === 'pretone_done') {
           setStatus('Paging is live. Press the microphone again to end.', 'live');
         } else if (message.type === 'time_limit') {
@@ -272,7 +384,8 @@ async function startPaging() {
       stopPaging();
     };
     socket.onclose = () => {
-      if (paging) setStatus('Paging ended.', '');
+      if (valetMode) setStatus('Paging service disconnected.', 'error');
+      else if (paging) setStatus('Paging ended.', '');
       stopPaging();
     };
     processor.onaudioprocess = event => {
@@ -283,7 +396,7 @@ async function startPaging() {
       pending.set(pcm, frameCarry.length);
       let offset = 0;
       for (; offset + 3840 <= pending.length; offset += 3840) {
-        socket.send(pending.slice(offset, offset + 3840));
+        sendPageFrame(pending.slice(offset, offset + 3840));
       }
       frameCarry = pending.slice(offset);
     };
@@ -322,35 +435,79 @@ async function requestInitialMicrophoneAccess() {
     }
   }
 }
-function stopPaging() {
-  paging = false;
-  micButton.classList.remove('live');
-  micButton.disabled = false;
-  micButton.setAttribute('aria-label', 'Start page');
-  meterBar.style.width = '0%';
-  setControlsLocked(false);
+function releaseMicrophone() {
+  if (processor) processor.onaudioprocess = null;
   if (processor) processor.disconnect();
   if (processorSink) processorSink.disconnect();
   if (source) source.disconnect();
   if (audioContext) audioContext.close();
   if (stream) stream.getTracks().forEach(track => track.stop());
-  if (socket && socket.readyState === WebSocket.OPEN) socket.close();
   processor = null;
   source = null;
   audioContext = null;
   stream = null;
-  socket = null;
   processorSink = null;
   resampleCarry = [];
   frameCarry = new Uint8Array(0);
+  meterBar.style.width = '0%';
+}
+function stopPaging() {
+  paging = false;
+  window.clearInterval(reviewHeartbeat);
+  reviewHeartbeat = null;
+  closeRecordingPreview();
+  recordingFrames = [];
+  recordingBytes = 0;
+  recordingMaxBytes = 0;
+  valetActions.hidden = true;
+  micButton.hidden = false;
+  meter.hidden = false;
+  micButton.classList.remove('live');
+  micButton.disabled = false;
+  renderPagingButton();
+  setControlsLocked(false);
+  releaseMicrophone();
+  if (socket) {
+    socket.onmessage = socket.onerror = socket.onclose = null;
+    socket.close();
+    socket = null;
+  }
 }
 micButton.addEventListener('click', () => {
-  if (paging) {
+  if (paging && valetMode) {
+    reviewRecording();
+  } else if (paging) {
     setStatus('Ending page...');
     stopPaging();
     setStatus('Paging ended.');
   } else {
     startPaging();
+  }
+});
+valetActions.addEventListener('click', event => {
+  const button = event.target.closest('button');
+  if (!button || button.disabled) return;
+  switch (button.value) {
+    case 'send':
+      closeRecordingPreview();
+      recordingFrames = [];
+      setStatus('');
+      valetButtons.forEach(action => action.disabled = true);
+      window.clearInterval(reviewHeartbeat);
+      socket.send('send');
+      break;
+    case 'listen':
+      listenToRecording();
+      break;
+    case 'rerecord':
+      stopPaging();
+      startPaging();
+      break;
+    case 'cancel':
+      stopPaging();
+      setStatus('');
+      micButton.focus();
+      break;
   }
 });
 requestInitialMicrophoneAccess();
@@ -458,6 +615,10 @@ def handle_request():
         <div>
             <div class="card">
                 <h2>Microphone</h2>
+                <div class="paging-modes" role="group" aria-label="Paging Mode">
+                    <button type="button" value="live" aria-pressed="true">LIVE</button>
+                    <button type="button" value="valet" aria-pressed="false">VALET</button>
+                </div>
                 <div class="field">
                     <label for="microphoneSelect">Input device</label>
                     <select id="microphoneSelect">
@@ -468,7 +629,13 @@ def handle_request():
                     <button type="button" class="mic-button" id="micButton" aria-label="Start page">
                         <i class="fa-solid fa-microphone"></i>
                     </button>
-                    <div class="meter"><span id="meterBar"></span></div>
+                    <div class="meter" id="pagingMeter"><span id="meterBar"></span></div>
+                    <div class="valet-actions" id="valetActions" hidden>
+                        <button type="button" value="send">Send</button>
+                        <button type="button" value="listen">Listen</button>
+                        <button type="button" value="rerecord">Re-record</button>
+                        <button type="button" value="cancel">Cancel</button>
+                    </div>
                     <div id="pagingDeveloperWarning" hidden>{developer_mode_banner()}</div>
                     <div class="status" id="statusText">Select recipients, then press the microphone.</div>
                 </div>

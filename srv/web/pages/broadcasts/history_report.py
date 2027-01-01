@@ -197,7 +197,8 @@ def markdown_paragraph(value):
     return "".join(fragments).removesuffix("<br/>")
 
 
-def build_report(settings, columns, rows, first, last, *, filter_text="", requested_start=None, requested_end=None):
+def build_report(settings, columns, rows, first, last, *, filter_text="", requested_start=None, requested_end=None,
+                 title="Broadcast History", record_names=("broadcast", "broadcasts")):
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import landscape, letter
     from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -213,7 +214,7 @@ def build_report(settings, columns, rows, first, last, *, filter_text="", reques
 
     buffer = BytesIO()
     product = settings.get("product_name") or "Open Paging Server"
-    title = f"{product} Broadcast History"
+    title = f"{product} {title}"
     doc = SimpleDocTemplate(
         buffer, pagesize=landscape(letter) if len(columns) > 6 else letter, title=title,
         leftMargin=36, rightMargin=36, topMargin=34, bottomMargin=32,
@@ -248,7 +249,7 @@ def build_report(settings, columns, rows, first, last, *, filter_text="", reques
             pass
     story.append(paragraph(title, styles["Title"]))
     count = len(rows)
-    noun = "broadcast" if count == 1 else "broadcasts"
+    noun = record_names[0] if count == 1 else record_names[1]
     story.append(paragraph(
         f"Report generated {report_time(datetime.now())} from {count:,} {noun} on {gethostname()}",
         styles["Italic"],
@@ -273,7 +274,7 @@ def build_report(settings, columns, rows, first, last, *, filter_text="", reques
     if date_range:
         story.extend([paragraph("Date Range:", section), paragraph(date_range, styles["Normal"]), Spacer(1, 14)])
     if not rows:
-        story.append(paragraph("No broadcasts matched", styles["Normal"]))
+        story.append(paragraph(f"No {record_names[1]} matched", styles["Normal"]))
     if rows:
         names, widths = zip(*columns)
         weights = sum(widths)

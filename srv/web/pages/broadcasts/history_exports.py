@@ -58,36 +58,44 @@ def report_chunks(records, columns, budget):
     kept.update(set(columns) & {"icon", "image"})
     if "audio" in columns:
         kept.add("page_recording")
+    def weighted_records():
+        for record in records:
+            stripped = {key: record.get(key) for key in kept}
+            weight = 1024 + 700 * len(columns)
+            for key in columns:
+                value = stripped.get(text_fields.get(key, key))
+                if not value:
+                    continue
+                if key in {"icon", "image"}:
+                    weight += 320 * 1024
+                elif key in text_fields:
+                    value = str(value)
+                    weight += 12 * len(value.encode("utf-8")) + 128 * value.count("\n")
+            yield stripped, weight
+
+    return budgeted_chunks(weighted_records(), budget)
+
+
+def budgeted_chunks(weighted_records, budget):
     chunk = []
     cost = 0
-    for record in records:
-        stripped = {key: record.get(key) for key in kept}
-        weight = 1024 + 700 * len(columns)
-        for key in columns:
-            value = stripped.get(text_fields.get(key, key))
-            if not value:
-                continue
-            if key in {"icon", "image"}:
-                weight += 320 * 1024
-            elif key in text_fields:
-                value = str(value)
-                weight += 12 * len(value.encode("utf-8")) + 128 * value.count("\n")
+    for record, weight in weighted_records:
         if chunk and cost + weight > budget:
             yield chunk
             chunk = []
             cost = 0
-        chunk.append(stripped)
+        chunk.append(record)
         cost += weight
     if chunk:
         yield chunk
 
 
-def record_date_bounds(records):
-    dates = [record["issued"] for record in records if record.get("issued")]
+def record_date_bounds(records, date_field="issued"):
+    dates = [record[date_field] for record in records if record.get(date_field)]
     return (dates[-1], dates[0]) if dates else (None, None)
 
 
-def report_filename(start, end, part=None):
+def report_filename(start, end, part=None, *, prefix="BroadcastHistory"):
     def stamp(value):
         if isinstance(value, (date, datetime)):
             return value.strftime("%Y%m%d")
@@ -97,7 +105,7 @@ def report_filename(start, end, part=None):
             return "NA"
     host = re.sub(r"[^A-Za-z0-9._-]+", "_", gethostname()) or "server"
     suffix = f"-part{part:02d}" if part is not None else ""
-    return f"BroadcastHistory_{host}_{stamp(start)}-{stamp(end)}{suffix}.pdf"
+    return f"{prefix}_{host}_{stamp(start)}-{stamp(end)}{suffix}.pdf"
 
 
 def plan_directory():
@@ -106,7 +114,7 @@ def plan_directory():
     return path
 
 
-def save_report_plan(user_id, chunks, metadata):
+def save_report_plan(user_id, chunks, metadata, *, date_field="issued"):
     root = plan_directory()
     now = time.time()
     for old in root.glob("*.sqlite"):
@@ -123,7 +131,7 @@ def save_report_plan(user_id, chunks, metadata):
             store.execute("CREATE TABLE parts (ordinal INTEGER PRIMARY KEY, records TEXT NOT NULL)")
             store.execute("CREATE TABLE plan (owner TEXT NOT NULL, details TEXT NOT NULL)")
             for ordinal, records in enumerate(chunks, 1):
-                first, last = record_date_bounds(records)
+                first, last = record_date_bounds(records, date_field)
                 newest = newest or last
                 oldest = first or oldest
                 store.execute("INSERT INTO parts VALUES (?, ?)", (ordinal, json.dumps(records, default=str)))
@@ -137,7 +145,7 @@ def save_report_plan(user_id, chunks, metadata):
     return token, ordinal
 
 
-def load_report_part(user_id, token, part):
+def load_report_part(user_id, token, part, *, report_kind="broadcasts"):
     if not TOKEN_PATTERN.fullmatch(token) or part < 1:
         return None
     path = plan_directory() / f"{token}.sqlite"
@@ -149,7 +157,7 @@ def load_report_part(user_id, token, part):
             if not result:
                 return None
             metadata = json.loads(result[0])
-            if part > metadata["parts"]:
+            if metadata.get("kind", "broadcasts") != report_kind or part > metadata["parts"]:
                 return None
             row = store.execute(
                 "SELECT records FROM parts WHERE ordinal = ?", (metadata["parts"] - part + 1,),

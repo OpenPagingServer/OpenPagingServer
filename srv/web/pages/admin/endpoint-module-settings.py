@@ -1,11 +1,12 @@
-import os
-import tempfile
+from io import BytesIO
 
 from srv.web.app import *
-from srv.web.package_upload import PACKAGE_UPLOAD_SCRIPT, PACKAGE_UPLOAD_STYLE, package_upload_dialog
-
-MAX_MODULE_UPLOAD_BYTES = 100 * 1024 * 1024
-MODULE_UPLOAD_TMP_DIR = Path(os.getenv("OPS_ENDPOINT_MODULE_UPLOAD_TMP", "/tmp"))
+from srv.web import http_template_admin
+from srv.web.package_upload import (
+    MAX_MODULE_UPLOAD_BYTES, PACKAGE_UPLOAD_SCRIPT, PACKAGE_UPLOAD_STYLE, format_bytes,
+    PACKAGE_UNINSTALL_SCRIPT, endpoint_package_lock, package_upload_dialog,
+    save_uploaded_endpoint_module, uninstall_endpoint_module,
+)
 
 MODULE_SETTINGS_STYLE = r"""
 body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; }
@@ -83,75 +84,6 @@ body,html{ background-color:#121212; color:#E0E0E0; }
 }
 """
 
-def format_bytes(value):
-    value = int(value or 0)
-    if value >= 1024 * 1024:
-        return f"{value / (1024 * 1024):.1f} MB"
-    if value >= 1024:
-        return f"{value / 1024:.1f} KB"
-    return f"{value} B"
-
-
-def clean_module_upload_name(name):
-    name = Path(str(name or "")).name
-    return re.sub(r"[^A-Za-z0-9._-]", "_", name)
-
-
-def validate_uploaded_endpoint_module(temp_path, original_name):
-    if Path(original_name).suffix.lower() != ".opsepm":
-        raise RuntimeError("Only .opsepm endpoint module packages are allowed.")
-    if not temp_path.is_file() or temp_path.stat().st_size <= 0:
-        raise RuntimeError("Choose a non-empty endpoint module package.")
-    if temp_path.stat().st_size > MAX_MODULE_UPLOAD_BYTES:
-        raise RuntimeError(f"Endpoint module package is too large. Limit: {format_bytes(MAX_MODULE_UPLOAD_BYTES)}.")
-    with open(temp_path, "rb") as handle:
-        if handle.read(2) != b"\x1f\x8b":
-            raise RuntimeError("The uploaded file is not a valid .opsepm package.")
-    package = endpoints.endpoint_package_info(temp_path, extract_if_trusted=True)
-    if not package.get("trusted"):
-        verification = package.get("verification") or {}
-        if verification.get("signature_state") == "unsigned":
-            raise RuntimeError(
-                "This endpoint module package is unsigned. Input modules also execute code and must include "
-                ".signature/cert.pem and .signature/signature.sig from a trusted signer."
-            )
-        raise RuntimeError(package.get("load_error") or "This module is not signed by a trusted CA.")
-    payload_path = Path(package.get("payload_path") or "")
-    if not payload_path.is_dir() or not (payload_path / "index.py").is_file():
-        raise RuntimeError("Endpoint module package is missing a valid payload/index.py file.")
-    manifest = package.get("manifest") or {}
-    module = manifest.get("module") or ""
-    if not endpoints.safe_module_name(module):
-        raise RuntimeError("Endpoint module manifest contains an invalid module id.")
-    return package
-
-
-def save_uploaded_endpoint_module(item):
-    if item is None or not item.filename:
-        raise RuntimeError("Choose an endpoint module package to upload.")
-    clean_name = clean_module_upload_name(item.filename)
-    MODULE_UPLOAD_TMP_DIR.mkdir(parents=True, exist_ok=True)
-    handle, tmp_name = tempfile.mkstemp(prefix="ops-endpoint-module-", suffix=".opsepm", dir=str(MODULE_UPLOAD_TMP_DIR))
-    os.close(handle)
-    temp_path = Path(tmp_name)
-    try:
-        item.save(temp_path)
-        package = validate_uploaded_endpoint_module(temp_path, clean_name)
-        manifest = package.get("manifest") or {}
-        module = manifest["module"]
-        endpoints.MODULE_STORE_DIR.mkdir(parents=True, exist_ok=True)
-        target = (endpoints.MODULE_STORE_DIR / f"{module}.opsepm").resolve()
-        store_root = endpoints.MODULE_STORE_DIR.resolve()
-        if store_root not in target.parents:
-            raise RuntimeError("Invalid endpoint module install path.")
-        temp_path.replace(target)
-        endpoints.upsert_module_package_registry(endpoints.discover_endpoint_packages(extract_if_trusted=False))
-        return manifest.get("name") or module
-    except Exception:
-        temp_path.unlink(missing_ok=True)
-        raise
-
-
 def module_has_render_settings(module):
     try:
         mod = load_endpoint_web(module)
@@ -167,36 +99,95 @@ def handle_request():
     if demo_mode_enabled():
         return demo_mode_page("Manage Endpoint Modules", legacy_user_context(user), "endpoints", "manage-endpoints")
     modules = endpoint_module_catalog()
+    template_web = endpoints.BuiltinHttpRequestWeb()
+    template_csrf = session.setdefault("http_template_csrf", secrets.token_urlsafe(32))
+    uninstall_csrf = session.setdefault("endpoint_uninstall_csrf", secrets.token_urlsafe(32))
+    template_actions = {"upload_http_template", "build_http_template", "delete_http_template"}
+    template_values = {}
+    wizard_error = upload_error = delete_error = ""
     messages = []
     errors = []
+    template_notice = session.pop("http_template_notice", "")
+    uninstall_notice = session.pop("endpoint_uninstall_notice", "")
+    if uninstall_notice:
+        messages.append(uninstall_notice)
     if request.method == "POST":
+        action = request.form.get("action", "")
+        if action in template_actions:
+            token = request.form.get("template_csrf", "")
+            if not hmac.compare_digest(template_csrf.encode(), token.encode()):
+                return Response("Invalid template request.", status=403, mimetype="text/plain")
+        if action == "uninstall_module" and not hmac.compare_digest(
+            uninstall_csrf.encode(), request.form.get("uninstall_csrf", "").encode(),
+        ):
+            abort(403)
         try:
-            action = request.form.get("action", "")
-            if action == "upload_module":
-                display_name = save_uploaded_endpoint_module(request.files.get("module_file"))
+            if action in template_actions:
+                if action == "upload_http_template":
+                    title = template_web.upload_template(request.files.get("template_xml"))
+                    session["http_template_notice"] = f"{title} uploaded."
+                elif action == "build_http_template":
+                    template_values = http_template_admin.wizard_values(request.form)
+                    raw = http_template_admin.build_template(template_values)
+                    title = template_web.save_template(raw)
+                    session["http_template_notice"] = f"{title} saved."
+                    filename = secure_filename(title)[:120].rstrip("._") or "http-template"
+                    if not filename.lower().endswith(".xml"):
+                        filename += ".xml"
+                    response = send_file(
+                        BytesIO(raw), mimetype="application/xml", as_attachment=True, download_name=filename,
+                    )
+                    response.headers["Cache-Control"] = "private, no-store"
+                    return response
+                else:
+                    template_web.delete_template(request.form.get("template_id", ""))
+                    session["http_template_notice"] = "HTTP template deleted."
+                return redirect("/admin/endpoint-module-settings#http-templates", code=303)
+            elif action == "upload_module":
+                _, display_name = save_uploaded_endpoint_module(request.files.get("module_file"))
                 messages.append(f"{display_name} uploaded.")
                 modules = endpoint_module_catalog()
+            elif action == "uninstall_module":
+                module = request.form.get("module", "")
+                uninstall_endpoint_module(module)
+                display_name = modules.get(module, {}).get("name") or module
+                notice = f"{display_name} uninstalled."
+                if not endpoint_ipc("SYNC_ENDPOINT_MODULES").get("ok"):
+                    notice += " The endpoint service could not be notified."
+                session["endpoint_uninstall_notice"] = notice
+                return redirect("/admin/endpoint-module-settings", code=303)
             elif action == "toggle_module":
                 module = request.form.get("module", "")
-                if module not in modules:
-                    raise RuntimeError("Invalid module action.")
-                if not modules[module].get("can_load", True):
-                    raise RuntimeError("This module cannot be loaded.")
-                ensure_endpoint_module_state_table()
-                states = endpoint_module_state_map(modules)
-                enabled = not bool(states.get(module))
-                execute(
-                    "INSERT INTO endpointmodulesloaded (`dir`, enabled) VALUES (%s,%s) ON DUPLICATE KEY UPDATE enabled=VALUES(enabled)",
-                    (module, "true" if enabled else "false"),
-                )
+                with endpoint_package_lock:
+                    package = endpoints.discover_endpoint_modules().get(module)
+                    if module not in modules or not package:
+                        raise RuntimeError("Invalid module action.")
+                    if not endpoints.endpoint_module_can_load(package):
+                        raise RuntimeError("This module cannot be loaded.")
+                    states = endpoint_module_state_map(modules)
+                    enabled = not bool(states.get(module))
+                    execute(
+                        "INSERT INTO endpointmodulesloaded (`dir`, enabled) VALUES (%s,%s) ON DUPLICATE KEY UPDATE enabled=VALUES(enabled)",
+                        (module, "true" if enabled else "false"),
+                    )
                 messages.append(f"{modules[module].get('name') or module} {'enabled' if enabled else 'disabled'}.")
                 modules = endpoint_module_catalog()
             else:
                 raise RuntimeError("Invalid module action.")
         except Exception as exc:
-            errors.append(str(exc))
+            if action == "build_http_template":
+                wizard_error = str(exc)
+                if request.accept_mimetypes.best_match(("text/html", "application/json")) == "application/json":
+                    return jsonify(error=wizard_error), 422 if isinstance(exc, ValueError) else 500
+            elif action == "upload_http_template":
+                upload_error = str(exc)
+            elif action == "delete_http_template":
+                delete_error = str(exc)
+            else:
+                errors.append(str(exc))
     notices = "".join(f'<div class="success">{h(message)}</div>' for message in messages)
     notices += "".join(f'<div class="error">{h(error)}</div>' for error in errors)
+    installed = endpoints.discover_endpoint_packages()
     cards = ""
     for module, module_info in modules.items():
         is_enabled = bool(module_info.get("enabled"))
@@ -238,7 +229,17 @@ def handle_request():
                     </form>"""
         else:
             controls = '<span class="cannot-load">This module cannot be loaded</span>'
-        cards += f"""<section class="module-card">
+        if module in installed and module.casefold() not in endpoints.BUILTIN_ENDPOINT_MODULES:
+            controls += f"""<form method="post"
+                data-uninstall-confirm="Uninstall this endpoint module? Its configured endpoints will be kept and cannot be used until the module is reinstalled and enabled.">
+                <input type="hidden" name="action" value="uninstall_module">
+                <input type="hidden" name="module" value="{h(module)}">
+                <input type="hidden" name="uninstall_csrf" value="{h(uninstall_csrf)}">
+                <button class="toggle-button enabled" type="submit">
+                    <i class="fa-solid fa-trash"></i> Uninstall
+                </button>
+            </form>"""
+        cards += f"""<section class="module-card" id="module-{h(module)}">
             <div class="module-head">
                 <div>
                     <div class="module-title">{h(module_info.get("name") or module)}</div>
@@ -247,6 +248,10 @@ def handle_request():
                     {status_html}
                 </div>
                 <div class="module-controls">
+                    <div data-market-module="{h(module)}" hidden>
+                        <span class="status-pill"><i class="fa-solid fa-rotate" aria-hidden="true"></i> Update available</span>
+                        <a class="module-settings-button" href="/admin/marketplace?view=updates">View</a>
+                    </div>
                     {controls}
                 </div>
             </div>
@@ -259,15 +264,25 @@ def handle_request():
         f'<input type="hidden" name="action" value="upload_module">'
         f'<input type="hidden" name="MAX_FILE_SIZE" value="{MAX_MODULE_UPLOAD_BYTES}">',
     )
+    template_section = http_template_admin.render_section(
+        template_web.templates(), template_csrf, values=template_values,
+        wizard_error=wizard_error, upload_error=upload_error, delete_error=delete_error, notice=template_notice,
+    )
     content = f"""{PACKAGE_UPLOAD_STYLE}
     <div class="header-actions">
         <h1>Manage Endpoint Modules</h1>
         <div class="toolbar">
             <button class="package-upload-button" type="button" data-package-upload-open="upload-modal"><i class="fa-solid fa-upload"></i> Upload</button>
+            <a class="back-link" href="/admin/marketplace?type=opsepm"><i class="fa-solid fa-store"></i> Marketplace</a>
             <a class="back-link" href="/admin/manage-endpoints"><i class="fa-solid fa-arrow-left"></i> Back</a>
         </div>
     </div>
     {notices}
     {cards}
-    {upload_modal}"""
-    return legacy_page("Manage Endpoint Modules", legacy_user_context(user), "endpoints", MODULE_SETTINGS_STYLE, content, PACKAGE_UPLOAD_SCRIPT)
+    {upload_modal}
+    {template_section}"""
+    return legacy_page(
+        "Manage Endpoint Modules", legacy_user_context(user), "endpoints",
+        MODULE_SETTINGS_STYLE + http_template_admin.STYLE, content,
+        http_template_admin.SCRIPT + PACKAGE_UPLOAD_SCRIPT + PACKAGE_UNINSTALL_SCRIPT,
+    )

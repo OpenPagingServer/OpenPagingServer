@@ -22,6 +22,11 @@ DASHBOARD_WARNING = (
     "Production use of this system is not recommended or supported. "
     "Please contact your system admin for info."
 )
+ADMIN_ROLE_VALUES = {"admin", "tempadmin"}
+
+
+def is_admin_user(user):
+    return str((user or {}).get("role") or "").strip().lower() in ADMIN_ROLE_VALUES
 
 
 def developer_mode_enabled():

@@ -1,4 +1,5 @@
-from datetime import datetime, timedelta
+from calendar import monthrange
+from datetime import date, datetime, timedelta
 
 from srv.web.app import h
 
@@ -35,10 +36,63 @@ def scheduled_time(form):
     return when
 
 
+def _monthly_time(when, offset):
+    years, month_index = divmod(when.month - 1 + offset, 12)
+    year, month = when.year + years, month_index + 1
+    return when.replace(year=year, month=month, day=min(when.day, monthrange(year, month)[1]))
+
+
+def scheduled_times(form):
+    when = scheduled_time(form)
+    repeat = form.get("repeat", "once")
+    if repeat == "once":
+        return (when,)
+    until = date.fromisoformat(form.get("repeat_until", ""))
+    if repeat == "monthly":
+        months = (until.year - when.year) * 12 + until.month - when.month
+        if _monthly_time(when, months).date() > until:
+            months -= 1
+        if months < 1:
+            raise ValueError
+        return (_monthly_time(when, offset) for offset in range(months + 1))
+    if repeat == "weekly":
+        weekdays = {int(day) for day in form.getlist("repeat_weekday")}
+        if not weekdays or not weekdays <= set(range(7)):
+            raise ValueError
+        offsets = sorted((day - when.isoweekday()) % 7 for day in weekdays)
+    elif repeat == "daily":
+        offsets = range(7)
+    else:
+        raise ValueError
+    days = (until - when.date()).days
+    if days < (offsets[1] if len(offsets) > 1 else offsets[0] + 7):
+        raise ValueError
+    return (when + timedelta(days=offset) for offset in range(days + 1) if offset % 7 in offsets)
+
+
 def schedule_dialog(token=None, error=""):
     label = "Schedule" if token else "Reschedule"
     fields = (f'<input type="hidden" name="review" value="{h(token)}"><input type="hidden" name="action" value="schedule">'
               if token else '<input type="hidden" name="action" value="reschedule">')
+    weekdays = "".join(
+        f'<label>{day}<br><input type="checkbox" name="repeat_weekday" value="{index}" disabled></label>'
+        for index, day in enumerate(("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"))
+    )
+    repeat_fields = f"""
+            <label class="schedule-time">Repeat
+                <select name="repeat">
+                    <option value="once">Once</option>
+                    <optgroup label="Recurring">
+                        <option value="daily">Daily</option>
+                        <option value="weekly">Weekly</option>
+                        <option value="monthly">Monthly</option>
+                    </optgroup>
+                </select>
+            </label>
+            <div class="schedule-days" data-weekdays role="group" aria-label="Weekdays" hidden>{weekdays}</div>
+            <label class="schedule-time" hidden>Repeat until
+                <input type="date" name="repeat_until" required disabled>
+            </label>""" if token else ""
     now = datetime.now()
     initial = now + timedelta(minutes=5)
     return f"""
@@ -56,6 +110,7 @@ def schedule_dialog(token=None, error=""):
             <label class="schedule-time"><span><i class="fa-regular fa-clock"></i> Server time</span>
                 <input type="time" name="send_time" required value="{initial:%H:%M}">
             </label>
+            {repeat_fields}
             <div role="alert">{h(error)}</div>
             <div class="schedule-controls">
                 <button type="button" data-cancel>Cancel</button>

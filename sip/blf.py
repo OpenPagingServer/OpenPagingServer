@@ -5,7 +5,7 @@ import time
 import uuid
 from xml.etree import ElementTree as xml
 
-from sip import phone_keys
+from sip import provisioning
 
 
 def message_target(template, groups):
@@ -19,7 +19,7 @@ class LineKeys:
         self.broadcasts = {}
 
     def track(self, origin, number):
-        if not phone_keys.ADDRESS.fullmatch(number):
+        if not provisioning.PHONE_KEY_ADDRESS.fullmatch(number):
             return None
 
         def started(broadcast_id):
@@ -35,7 +35,7 @@ class LineKeys:
             return server.build_response(headers, "489 Bad Event", extra_headers=["Allow-Events: dialog"])
         resource = server.sip_uri_from_header(get("To"))
         number = server.request_user_from_uri(resource).lower()
-        if not phone_keys.ADDRESS.fullmatch(number):
+        if not provisioning.PHONE_KEY_ADDRESS.fullmatch(number):
             return server.build_response(headers, "404 Not Found")
         username = server.extract_username_from_auth(headers)
         if not username or not server.ip_allowed("SUBSCRIBE", addr[0], headers=headers, allow_ip=False):
@@ -49,8 +49,8 @@ class LineKeys:
         with server.connect_db() as db, db.cursor() as cur:
             cur.execute("SELECT id FROM `sip-trunks` WHERE username=%s AND prov_token IS NOT NULL", (username,))
             row = cur.fetchone()
-            action = phone_keys.resolve(cur, row[0], number) if row else None
-            if not action:
+            action = provisioning.resolve_phone_key(cur, row[0], number) if row else None
+            if not action or action[1] == "panic":
                 return server.build_response(headers, "404 Not Found")
         target_message = None
         if action[1].startswith("message:"):

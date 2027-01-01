@@ -268,7 +268,10 @@
       if (pending || document.visibilityState === 'hidden') return;
       pending = true;
       try {
-        const response = await fetch('/broadcasts/response-notifications?after=' + encodeURIComponent(after), {cache: 'no-store'});
+        const response = await fetch('/broadcasts/response-notifications?after=' + encodeURIComponent(after), {
+          cache: 'no-store',
+          redirect: 'error'
+        });
         if (!response.ok) return;
         for (const item of (await response.json()).notifications) {
           if ('Notification' in window && Notification.permission === 'granted') {

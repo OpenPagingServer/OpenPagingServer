@@ -3,6 +3,8 @@ from datetime import datetime, timedelta
 from flask import Response, jsonify
 
 from active_broadcast_store import (
+    GROUP_DELIVERY_PREFIX,
+    broadcast_waiting_for_delivery,
     fetch_active_broadcast,
     list_active_broadcasts,
     mark_active_broadcast_delivery,
@@ -11,6 +13,7 @@ from active_broadcast_store import (
 from urllib.parse import quote
 
 from group_features import fetch_group_rows, record_is_bell, record_is_immediate, record_is_livepage, selected_group_ids
+from sip import night_ringer
 from srv.web.app import *
 from srv.web import scheduled_broadcasts
 from srv.web.schedule_picker import PICKER_STYLE, PICKER_SCRIPT, schedule_dialog, scheduled_time
@@ -158,7 +161,7 @@ def recently_finished_record(record, seconds=RECENT_FINISHED_SECONDS):
 
 
 def is_visible_record(record):
-    if not record or bool(record.get("monitor_child")):
+    if not record or record.get("monitor_child") or record.get("delivery_parent_id"):
         return False
     delivery = str((record or {}).get("delivery") or "").strip().lower()
     if delivery in {"expired", "failed"}:
@@ -186,6 +189,10 @@ def delivery_state_label(record):
         return "Broadcasting" if broadcasting else "Stopped"
     if delivery == "stopped":
         return "Stopped"
+    if broadcasting and broadcast_waiting_for_delivery(record):
+        return "Queued"
+    if broadcasting and delivery.startswith(GROUP_DELIVERY_PREFIX):
+        return "Delivering by group"
     if broadcasting and (delivery == "pending" or delivery.startswith("sending")):
         return "Broadcasting"
     return "In effect"
@@ -197,6 +204,8 @@ def kind_label(record):
         return "Sound card Line-in"
     if runtime_kind == "multicast_linein":
         return "Multicast Line-in"
+    if runtime_kind == "night_ringer":
+        return "Night Ringer"
     if record_is_livepage(record):
         return "Page"
     if record_is_bell(record):
@@ -219,7 +228,7 @@ def priority_badge(record):
 
 
 def title_label(record):
-    if str((record or {}).get("runtime_kind") or "").strip().lower() in {"linein", "multicast_linein"}:
+    if str((record or {}).get("runtime_kind") or "").strip().lower() in {"linein", "multicast_linein", "night_ringer"}:
         return str(record.get("name") or "Broadcast").strip()
     if record_is_livepage(record):
         return "Page"
@@ -233,6 +242,8 @@ def sender_label(record):
         return sender or "Sound card"
     if runtime_kind == "multicast_linein":
         return sender or "Multicast RTP"
+    if runtime_kind == night_ringer.RUNTIME_KIND:
+        return night_ringer.sender_name(str(record.get("name") or "").strip() or sender)
     if record_is_bell(record) and sender.lower() == "belld":
         return ""
     return sender or "System"
@@ -338,13 +349,21 @@ def sent_broadcast_records(user, *, include_expired=False):
     return records
 
 
-def render_broadcast_list(user, *, sent=False, include_expired=False):
+def render_broadcast_list(user, *, sent=False, include_expired=False, scheduled_tab=False, can_manage=False, can_send=False):
     conn = db()
     try:
         with conn.cursor() as cur:
             group_rows = fetch_group_rows(cur)
-            scheduled = scheduled_broadcasts.visible(user, cur, sent, broadcast_matches_scope)
-            visible = sent_broadcast_records(user, include_expired=include_expired) if sent else visible_records_for_user(user, cur)
+            scheduled = []
+            visible = []
+            if scheduled_tab:
+                scheduled = scheduled_broadcasts.visible(
+                    user, cur, can_manage, can_send, broadcast_matches_scope,
+                )
+            elif sent:
+                visible = sent_broadcast_records(user, include_expired=include_expired)
+            else:
+                visible = visible_records_for_user(user, cur)
     finally:
         conn.close()
     group_rows = filter_group_rows_for_user(user, group_rows)
@@ -353,25 +372,15 @@ def render_broadcast_list(user, *, sent=False, include_expired=False):
     policies = settings()
     allow_stop = not sent or policies.get("allow_senders_stop_broadcasts") == "1"
     empty_label = "No sent broadcasts." if sent else "No active broadcasts."
+    date_label = "Scheduled for" if scheduled_tab else "Started"
+    if scheduled_tab:
+        empty_label = "No scheduled broadcasts."
     manual_expirable_count = sum(1 for record in visible if can_expire_record(record))
     has_non_manual_visible = any(not can_expire_record(record) for record in visible)
     table_meta = (
         f'data-expire-all-count="{manual_expirable_count}" '
         f'data-expire-all-has-non-manual="{"1" if has_non_manual_visible else "0"}"'
     )
-    if not visible and not scheduled:
-        return f"""<div class="{table_class}" {table_meta}>
-<div class="broadcast-head">
-    <div>Broadcast</div>
-    <div>Type</div>
-    <div>Recipients</div>
-    {sender_head}
-    <div>Started</div>
-    <div>Actions</div>
-</div>
-<div class="empty-state">
-    <strong>{empty_label}</strong>
-</div></div>"""
     rows = [
         f"""<div class="{table_class}" {table_meta}>
 <div class="broadcast-head">
@@ -379,10 +388,12 @@ def render_broadcast_list(user, *, sent=False, include_expired=False):
     <div>Type</div>
     <div>Recipients</div>
     {sender_head}
-    <div>{"Started / Scheduled for" if scheduled else "Started"}</div>
+    <div>{date_label}</div>
     <div>Actions</div>
 </div>"""
     ]
+    if not visible and not scheduled:
+        rows.append(f'<div class="empty-state"><strong>{empty_label}</strong></div>')
     for record in scheduled:
         sender_cell = "" if sent else f'<div class="broadcast-cell" data-label="Sender">{h(sender_label(record))}</div>'
         label = "Failed to send" if record["schedule_failed"] else "Scheduled"
@@ -485,6 +496,8 @@ def broadcasts_header(active, can_manage, can_send=False):
     tabs = [("received", "/broadcasts/", "Received broadcasts")]
     if can_send:
         tabs.append(("sent", "/broadcasts/?tab=sent", "Sent Broadcasts"))
+    if can_send or can_manage:
+        tabs.append(("scheduled", "/broadcasts/?tab=scheduled", "Scheduled Broadcasts"))
     if can_manage:
         tabs.extend([
             ("manage", "/broadcasts/?tab=manage", "Manage Active Broadcasts"),
@@ -503,9 +516,10 @@ def broadcasts_header(active, can_manage, can_send=False):
 def handle_request():
     tab = request.args.get("tab", "received")
     sent = tab == "sent"
+    scheduled_tab = tab == "scheduled"
     guest = not current_user() and guest_receiver_enabled()
     if guest:
-        if request.method not in {"GET", "HEAD"} or tab in {"sent", "manage"} or request.args.get("fragment") == "1":
+        if request.method not in {"GET", "HEAD"} or tab in {"sent", "manage", "scheduled"} or request.args.get("fragment") == "1":
             abort(403)
         ctx = legacy_guest_context()
         user_id = GUEST_MEMBER_TOKEN
@@ -519,21 +533,21 @@ def handle_request():
         can_manage = is_admin_user(user) or can_manage_broadcasts(user)
         can_send = can_send_messages(user)
     show_expired = sent and request.args.get("show_expired") == "1"
+    can_view_tab = (can_send or can_manage) if scheduled_tab else (can_send if sent else can_manage)
     if request.method == "POST":
-        if sent and can_send:
+        if not can_view_tab:
+            abort(403)
+        if sent or scheduled_tab:
             expected = session.get("sent_broadcasts_csrf") or ""
             if not expected or not secrets.compare_digest(expected, request.headers.get("X-OPS-CSRF", "")):
                 abort(403)
-        elif sent or not can_manage:
-            abort(403)
         action = str(request.form.get("action") or "").strip().lower()
         broadcast_id = str(request.form.get("broadcast_id") or "").strip()
         if not action:
             return jsonify(ok=False, error="Missing action."), 400
-        if action in {"cancel_schedule", "reschedule"}:
-            expected = session.get("sent_broadcasts_csrf") or ""
-            if not expected or not secrets.compare_digest(expected, request.headers.get("X-OPS-CSRF", "")):
-                abort(403)
+        if scheduled_tab:
+            if action not in {"cancel_schedule", "reschedule"}:
+                return jsonify(ok=False, error="Unknown action."), 400
             when = None
             if action == "reschedule":
                 if settings().get("enable_scheduled_broadcasts", "1") != "1":
@@ -542,8 +556,9 @@ def handle_request():
                     when = scheduled_time(request.form)
                 except (ValueError, OverflowError, OSError):
                     return jsonify(ok=False, error="Choose a valid future date and time."), 400
-            if not scheduled_broadcasts.change_schedule(user, broadcast_id, sent, broadcast_matches_scope,
-                                                        when, request.form.get("original")):
+            if not scheduled_broadcasts.change_schedule(
+                user, broadcast_id, can_manage, can_send, broadcast_matches_scope, when, request.form.get("original"),
+            ):
                 if when:
                     return jsonify(ok=False, error="The schedule changed or is no longer available. Reopen it to try again."), 409
                 return jsonify(ok=False, error="This broadcast is no longer scheduled."), 409
@@ -610,12 +625,15 @@ def handle_request():
             return jsonify(ok=True)
         return jsonify(ok=False, error="Unknown action."), 400
 
+    list_options = dict(
+        sent=sent, include_expired=show_expired, scheduled_tab=scheduled_tab, can_manage=can_manage, can_send=can_send,
+    )
     if request.args.get("fragment") == "1":
-        if not (can_send if sent else can_manage):
+        if not can_view_tab:
             abort(403)
-        return Response(render_broadcast_list(user, sent=sent, include_expired=show_expired), mimetype="text/html")
+        return Response(render_broadcast_list(user, **list_options), mimetype="text/html")
 
-    if tab not in ("sent", "manage"):
+    if tab not in ("sent", "manage", "scheduled"):
         empty_html = (
             '<div class="broadcast-received-empty"><i class="fa-solid fa-check" aria-hidden="true"></i>'
             '<h1>You have no broadcasts</h1></div>'
@@ -638,9 +656,9 @@ def handle_request():
             broadcast_cards_script(digest, "/broadcasts/", guest=guest), MARKDOWN_STYLESHEET,
         )
 
-    if not (can_send if sent else can_manage):
+    if not can_view_tab:
         abort(403)
-    title = "Sent Broadcasts" if sent else "Manage Active Broadcasts"
+    title = {"sent": "Sent Broadcasts", "manage": "Manage Active Broadcasts", "scheduled": "Scheduled Broadcasts"}[tab]
     csrf = session.setdefault("sent_broadcasts_csrf", secrets.token_urlsafe(32))
     menu = """<div class="header-actions broadcast-management-actions">
     <div class="dropdown">
@@ -649,13 +667,13 @@ def handle_request():
             <button type="button" class="menu-action" onclick="performBroadcastAction('expire_all')"><i class="fa-solid fa-clock-rotate-left"></i> Expire All</button>
         </div>
     </div>
-</div>""" if not sent else ""
+</div>""" if tab == "manage" else ""
     expired_filter = f"""<form class="broadcast-expired-filter" method="get" action="/broadcasts/">
     <input type="hidden" name="tab" value="sent">
     <label><input type="checkbox" name="show_expired" value="1"{" checked" if show_expired else ""} onchange="this.form.submit()"> Show expired broadcasts</label>
 </form>""" if sent else ""
     content = broadcasts_header(tab, can_manage, can_send) + f"""<section aria-label="{title}">
-{menu}{expired_filter}<div id="broadcastListRoot">{render_broadcast_list(user, sent=sent, include_expired=show_expired)}</div></section>{schedule_dialog()}"""
+{menu}{expired_filter}<div id="broadcastListRoot">{render_broadcast_list(user, **list_options)}</div></section>{schedule_dialog()}"""
     management_path = "/broadcasts/?tab=" + tab + ("&show_expired=1" if show_expired else "")
     script = f"const broadcastManagementPath = {json.dumps(management_path)}; const broadcastManagementCsrf = {json.dumps(csrf)};" + r"""
 function toggleBroadcastMenu(button) {

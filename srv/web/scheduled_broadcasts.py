@@ -4,6 +4,7 @@ import threading
 import time
 from datetime import datetime
 from functools import lru_cache
+from uuid import uuid4
 
 from werkzeug.exceptions import Forbidden
 
@@ -26,43 +27,61 @@ def ensure_schema():
     """)
 
 
-def enqueue(user, review, when):
+def enqueue(user, review, times):
     ensure_schema()
     record = review["record"]
-    web.execute(
-        "INSERT INTO scheduled_broadcasts (id, sender_user_id, send_at, payload) VALUES (%s,%s,%s,%s)",
-        (record["id"], user["id"], when, json.dumps(record, ensure_ascii=False)),
+
+    def rows():
+        for index, when in enumerate(times):
+            broadcast_id = uuid4().hex if index else record["id"]
+            payload = json.dumps(dict(record, id=broadcast_id), ensure_ascii=False)
+            yield broadcast_id, user["id"], when, payload
+
+    with web.db() as conn, conn.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO scheduled_broadcasts (id, sender_user_id, send_at, payload) VALUES (%s,%s,%s,%s)", rows(),
+        )
+        conn.commit()
+
+
+def enqueue_plugin(cursor, package, record, when):
+    payload = dict(record, expires=record["expires_rule"], _plugin=[package.key, package.digest])
+    payload.pop("issued")
+    cursor.execute(
+        "INSERT INTO scheduled_broadcasts (id, sender_user_id, send_at, payload) VALUES (%s,0,%s,%s)",
+        (record["id"], when, json.dumps(payload, ensure_ascii=False)),
     )
 
 
-def visible(user, cursor, sent, matches):
+def visible(user, cursor, can_manage, can_send, matches):
     ensure_schema()
-    sql = "SELECT id, send_at, failed, payload FROM scheduled_broadcasts"
-    cursor.execute(sql + (" WHERE sender_user_id=%s" if sent else "") + " ORDER BY send_at",
-                   (user["id"],) if sent else ())
+    sql = "SELECT sender_user_id, send_at, failed, payload FROM scheduled_broadcasts"
+    cursor.execute(sql + ("" if can_manage else " WHERE sender_user_id=%s") + " ORDER BY send_at",
+                   () if can_manage else (user["id"],))
     result = []
-    if not sent:
+    if can_manage:
         groups = web.accessible_group_ids_for_user(user)
         templates = web.accessible_message_ids_for_user(user)
     for row in cursor.fetchall():
         record = json.loads(row["payload"])
-        if sent or matches(record, cursor, groups, templates):
+        owned = can_send and str(row["sender_user_id"]) == str(user["id"])
+        if owned or (can_manage and matches(record, cursor, groups, templates)):
             result.append(dict(record, scheduled_at=row["send_at"], schedule_failed=row["failed"]))
     return result
 
 
-def change_schedule(user, identifier, sent, matches, when=None, original=None):
+def change_schedule(user, identifier, can_manage, can_send, matches, when=None, original=None):
     ensure_schema()
     with web.db() as conn, conn.cursor() as cur:
         cur.execute("SELECT sender_user_id, payload, send_at, failed FROM scheduled_broadcasts WHERE id=%s FOR UPDATE", (identifier,))
         row = cur.fetchone()
         if not row:
             return False
-        if sent:
-            if str(row["sender_user_id"]) != str(user["id"]):
-                return False
-        elif not matches(json.loads(row["payload"]), cur, web.accessible_group_ids_for_user(user),
-                         web.accessible_message_ids_for_user(user)):
+        owned = can_send and str(row["sender_user_id"]) == str(user["id"])
+        if not owned and not (
+            can_manage and matches(json.loads(row["payload"]), cur, web.accessible_group_ids_for_user(user),
+                                   web.accessible_message_ids_for_user(user))
+        ):
             return False
         if when is None:
             cur.execute("DELETE FROM scheduled_broadcasts WHERE id=%s", (identifier,))
@@ -74,15 +93,20 @@ def change_schedule(user, identifier, sent, matches, when=None, original=None):
         return True
 
 
-def dispatch(row):
-    from srv.web.pages.messages.review import send_reviewed_message, validate_review
-
+def dispatch(row, cursor):
     if fetch_active_broadcast(row["id"]) or web.query_one("SELECT 1 FROM broadcasts WHERE id=%s LIMIT 1", (row["id"],)):
         return True
+    record = json.loads(row["payload"])
+    if "_plugin" in record:
+        from srv.plugins import dispatch_scheduled_broadcast
+
+        return dispatch_scheduled_broadcast(cursor, record)
+
+    from srv.web.pages.messages.review import send_reviewed_message, validate_review
+
     user = web.fetch_identity_user_by_id(row["sender_user_id"])
     if not user or web.user_account_is_expired(user) or not web.email_sign_in_allowed(user) or not web.can_send_messages(user):
         return False
-    record = json.loads(row["payload"])
     if not record.get("template_id") and (web.demo_mode_active() or web.is_receiver_user(user)):
         return False
     review = {"record": record, "groups": record["groups"].split(".")}
@@ -107,11 +131,13 @@ def run_due():
             row = cur.fetchone()
             if not row:
                 continue
+            cur.execute("SAVEPOINT scheduled_dispatch")
             try:
-                delivered = dispatch(row)
+                delivered = dispatch(row, cur)
             except web.pymysql.OperationalError:
                 raise
             except Exception:
+                cur.execute("ROLLBACK TO SAVEPOINT scheduled_dispatch")
                 logging.exception("Scheduled broadcast %s failed", row["id"])
                 delivered = False
             if delivered:

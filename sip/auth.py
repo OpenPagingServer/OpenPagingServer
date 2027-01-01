@@ -56,7 +56,7 @@ def passwords_for_user(username):
     conn = connect_db()
     try:
         with conn.cursor(pymysql.cursors.DictCursor) as cur:
-            cur.execute("SELECT password, ipaddr, prov_grace, prov_token, prov_rotate_after FROM `sip-trunks` WHERE auth='USERPASS' AND username=%s", (username,))
+            cur.execute("SELECT password, ipaddr, prov_grace, prov_token, prov_parent, prov_rotate_after FROM `sip-trunks` WHERE auth='USERPASS' AND username=%s", (username,))
             entries = cur.fetchall()
             if entries:
                 row = entries[0]
@@ -64,7 +64,7 @@ def passwords_for_user(username):
                     grace = json.loads(row.get("prov_grace") or "{}")
                     now = time.time()
                     rotate_after = row.get("prov_rotate_after")
-                    if row.get("prov_token") and rotate_after is not None and now >= rotate_after + 86400:
+                    if (row.get("prov_token") or row.get("prov_parent")) and rotate_after is not None and now >= rotate_after + 86400:
                         return [], row["ipaddr"]
                     return [row["password"], *(value for value, expiry in grace.items() if expiry > now)], row["ipaddr"]
         return [], None

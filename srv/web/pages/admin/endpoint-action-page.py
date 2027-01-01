@@ -1,4 +1,5 @@
 from srv.web.app import *
+from srv.web.endpoint_frames import ENDPOINT_FRAME_SCRIPT, endpoint_frame_response
 
 ACTION_STYLE = r"""
 body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; }
@@ -23,7 +24,7 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 .muted { color:#666; margin-top:0; }
 .endpoint-id { color:#555; font-size:0.92em; overflow-wrap:anywhere; }
 .frame-shell { background:#FFF; border:1px solid #EEE; border-radius:8px; box-shadow:0 2px 4px rgba(0,0,0,0.1); padding:12px; box-sizing:border-box; }
-.form-frame { width:100%; min-height:620px; border:0; border-radius:6px; background:#FFF; box-sizing:border-box; display:block; }
+.form-frame { width:100%; min-height:320px; border:0; border-radius:6px; background:#FFF; box-sizing:border-box; display:block; }
 @media(min-width:768px){ #mobile-header{ display:none; } }
 @media(prefers-color-scheme:dark){
 body,html{ background-color:#121212; color:#E0E0E0; }
@@ -40,104 +41,8 @@ body,html{ background-color:#121212; color:#E0E0E0; }
 }
 """
 
-FRAME_SCRIPT = r"""
-(function() {
-  const frame = document.getElementById('endpointActionFrame');
-  var heightLocked = false;
-  function applyHeight(height) {
-    if (!frame || heightLocked) return;
-    const numeric = Number(height);
-    if (!Number.isFinite(numeric) || numeric <= 0) return;
-    frame.style.height = Math.max(320, Math.ceil(numeric) + 8) + 'px';
-  }
-  window.addEventListener('message', function(event) {
-    if (event.origin !== window.location.origin) return;
-    if (!event.data) return;
-    if (event.data.type === 'ops-endpoint-saved' && frame && event.source === frame.contentWindow) {
-      window.location.replace('/admin/manage-endpoints');
-      return;
-    }
-    if (event.data.type === 'ops-frame-height-lock') {
-      heightLocked = true;
-      return;
-    }
-    if (event.data.type === 'ops-frame-height-unlock') {
-      heightLocked = false;
-      return;
-    }
-    if (event.data.type === 'sm-modal-overlay') {
-      if (frame) {
-        if (event.data.open) {
-          if (frame.getAttribute('data-sm-prev') === null) {
-            frame.setAttribute('data-sm-prev', frame.getAttribute('style') || '');
-            var host = frame.parentElement;
-            if (host) { host.setAttribute('data-sm-host-h', host.style.height || ''); host.style.height = host.offsetHeight + 'px'; }
-          }
-          heightLocked = true;
-          document.documentElement.style.overflow = 'hidden';
-          frame.style.position = 'fixed';
-          frame.style.top = '0'; frame.style.left = '0';
-          frame.style.width = '100vw'; frame.style.height = '100vh';
-          frame.style.right = 'auto'; frame.style.bottom = 'auto';
-          frame.style.margin = '0'; frame.style.border = '0';
-          frame.style.borderRadius = '0'; frame.style.background = 'transparent';
-          frame.style.zIndex = '2147483000';
-        } else {
-          frame.setAttribute('style', frame.getAttribute('data-sm-prev') || '');
-          frame.removeAttribute('data-sm-prev');
-          document.documentElement.style.overflow = '';
-          var host2 = frame.parentElement;
-          if (host2) { host2.style.height = host2.getAttribute('data-sm-host-h') || ''; host2.removeAttribute('data-sm-host-h'); }
-          heightLocked = false;
-        }
-      }
-      return;
-    }
-    applyHeight(event.data.height);
-  });
-  if (frame) {
-    frame.addEventListener('load', function() {
-      try {
-        applyHeight(frame.contentWindow.document.body.scrollHeight);
-      } catch (_error) {
-      }
-    });
-  }
-})();
-"""
-
-
 def safe_name(value):
     return re.fullmatch(r"[A-Za-z0-9_-]+", str(value or "")) is not None
-
-
-def action_frame_response(title, body, active="endpoints", user=None, status=200):
-    return Response(
-        f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{h(title)}</title><link rel="stylesheet" href="/assets/theme.css"><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"></head><body>{body}<script>
-(function() {{
-  function sendHeight() {{
-    const body = document.body;
-    const html = document.documentElement;
-    const height = body ? Math.max(body.scrollHeight, body.offsetHeight) : (html ? html.offsetHeight : 0);
-    if (window.parent && window.parent !== window) {{
-      window.parent.postMessage({{ type: 'ops-frame-height', height: height }}, window.location.origin);
-    }}
-  }}
-  window.addEventListener('load', sendHeight);
-  window.addEventListener('resize', sendHeight);
-  if (window.ResizeObserver) {{
-    const observer = new ResizeObserver(sendHeight);
-    observer.observe(document.documentElement);
-    if (document.body) observer.observe(document.body);
-  }} else {{
-    setInterval(sendHeight, 300);
-  }}
-  setTimeout(sendHeight, 0);
-}})();
-</script></body></html>""",
-        status=status,
-        mimetype="text/html",
-    )
 
 
 def render_endpoint_action_frame(action):
@@ -151,7 +56,7 @@ def render_endpoint_action_frame(action):
     if action not in {"edit", "delete"} or not safe_name(module) or endpoint_id == "" or len(endpoint_id) > 255:
         abort(400)
     mod = load_endpoint_web(module)
-    return mod.render_action(action, endpoint_id, request, db, action_frame_response, user)
+    return mod.render_action(action, endpoint_id, request, db, endpoint_frame_response, user)
 
 
 def render_endpoint_action_page(action):
@@ -180,9 +85,9 @@ def render_endpoint_action_page(action):
         <a class="back-link" href="/admin/manage-endpoints"><i class="fa-solid fa-arrow-left"></i> Endpoints</a>
     </div>
     <div class="frame-shell">
-        <iframe id="endpointActionFrame" class="form-frame" sandbox="allow-forms allow-modals allow-same-origin allow-scripts allow-top-navigation" src="{h(frame_src)}" title="{h(action_title)}"></iframe>
+        <iframe data-ops-endpoint-frame id="endpointActionFrame" class="form-frame" sandbox="allow-forms allow-modals allow-same-origin allow-scripts allow-top-navigation" src="{h(frame_src)}" title="{h(action_title)}"></iframe>
     </div>"""
-    return legacy_page(action_title, legacy_user_context(user), "endpoints", ACTION_STYLE, content, FRAME_SCRIPT)
+    return legacy_page(action_title, legacy_user_context(user), "endpoints", ACTION_STYLE, content, extra_after=ENDPOINT_FRAME_SCRIPT)
 
 
 def handle_request():

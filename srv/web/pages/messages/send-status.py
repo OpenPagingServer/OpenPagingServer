@@ -1,5 +1,5 @@
 from srv.web.app import *
-from active_broadcast_store import RUNTIME_DIR, fetch_active_broadcast
+from active_broadcast_store import GROUP_DELIVERY_PREFIX, QUEUED_DELIVERY_PREFIX, RUNTIME_DIR, fetch_active_broadcast
 from srv.web.pages.messages.navigation import message_return_path
 from srv.web.pages.progress import ICON_SPINNER, SPINNER_STYLE
 
@@ -81,8 +81,14 @@ def send_status_state(broadcast_id):
     if not record:
         return {"state": "failed", "detail": "The broadcast could not be found."}
     delivery = str(record.get("delivery") or "pending").lower()
+    if delivery.startswith(QUEUED_DELIVERY_PREFIX):
+        return {"state": "queued", "detail": "Waiting to send broadcast…"}
+    if delivery.startswith(GROUP_DELIVERY_PREFIX):
+        return {"state": "queued", "detail": "Delivering to recipient groups…"}
     if delivery == "pending":
         return {"state": "sending", "detail": ""}
+    if delivery in {"expired", "cancelled"}:
+        return {"state": "failed", "detail": "Delivery ended before the broadcast could be sent."}
     if delivery == "failed":
         append_send_status_debug(broadcast_id, f"delivery=failed record={json.dumps({k: str(v) for k, v in record.items() if k != 'payload'})}")
         return {"state": "failed", "detail": "The broadcast could not be delivered to any recipient."}
@@ -212,6 +218,12 @@ function poll() {{
     fetch(POLL_URL, {{credentials: 'same-origin'}})
         .then(function(resp) {{ return resp.json(); }})
         .then(function(data) {{
+            if (data.state === 'queued') {{
+                polls = 0;
+                document.getElementById('status-title').textContent = data.detail;
+                setTimeout(poll, 1000);
+                return;
+            }}
             if (data.state === 'sending') {{
                 if (polls >= 90) {{ finish('failed', data.debug); return; }}
                 setTimeout(poll, 1000);

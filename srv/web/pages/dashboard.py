@@ -1,4 +1,5 @@
 from srv.web.app import *
+from active_broadcast_store import broadcast_waiting_for_delivery
 from group_features import record_is_immediate
 from srv.broadcast_engagement import activity_for
 from srv.web.pages.broadcast_engagement import actions_html, is_audio_only
@@ -61,6 +62,8 @@ def _active_records_for(user_id, *, received=False):
     now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     records = []
     for record in list_active_broadcasts(limit=500):
+        if record.get("delivery_partitioned") or broadcast_waiting_for_delivery(record):
+            continue
         if str(record.get("delivery") or "") == "failed":
             continue
         if str(record.get("runtime_kind") or "").strip().lower() in {"livepage", "linein"} and str(record.get("delivery") or "").strip().lower() not in {"live", "pending"} and not str(record.get("delivery") or "").strip().lower().startswith("sending"):
