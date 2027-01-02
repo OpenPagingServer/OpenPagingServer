@@ -4864,7 +4864,8 @@ def sip_fetch_output_rows():
         f"t.connected_transport AS trunk_connected_transport "
         f"FROM `{SIP_OUTPUT_TABLE}` o "
         f"LEFT JOIN `{SIP_TRUNK_TABLE}` t ON t.id = o.trunk_id "
-        f"ORDER BY o.name ASC, o.id ASC"
+        f"WHERE o.trunk_id<>%s ORDER BY o.name ASC, o.id ASC",
+        (freepbx.DESTINATION_TRUNK_ID,),
     )
 
 
@@ -4877,25 +4878,28 @@ def sip_fetch_output_row(row_id):
         f"t.connected_transport AS trunk_connected_transport "
         f"FROM `{SIP_OUTPUT_TABLE}` o "
         f"LEFT JOIN `{SIP_TRUNK_TABLE}` t ON t.id = o.trunk_id "
-        f"WHERE o.id=%s LIMIT 1",
-        (row_id,),
+        f"WHERE o.id=%s AND o.trunk_id<>%s LIMIT 1",
+        (row_id, freepbx.DESTINATION_TRUNK_ID),
     )
     return rows[0] if rows else None
 
 
 def sip_output_endpoint_count():
-    rows = sip_query_all(f"SELECT COUNT(*) AS total FROM `{SIP_OUTPUT_TABLE}`")
+    rows = sip_query_all(f"SELECT COUNT(*) AS total FROM `{SIP_OUTPUT_TABLE}` WHERE trunk_id<>%s",
+                         (freepbx.DESTINATION_TRUNK_ID,))
     if not rows:
         return 0
     return int(rows[0].get("total") or 0)
 
 
-def sip_message_override_capabilities():
+def sip_message_override_capabilities(freepbx_destination=False):
+    trunk_match = "=" if freepbx_destination else "<>"
     rows = sip_query_all(
         f"SELECT "
         f"MAX(CASE WHEN allow_cid_override=1 THEN 1 ELSE 0 END) AS cid_enabled, "
         f"MAX(CASE WHEN allow_cnam_override=1 THEN 1 ELSE 0 END) AS cnam_enabled "
-        f"FROM `{SIP_OUTPUT_TABLE}`"
+        f"FROM `{SIP_OUTPUT_TABLE}` WHERE trunk_id{trunk_match}%s",
+        (freepbx.DESTINATION_TRUNK_ID,),
     )
     if not rows:
         return {"cid": False, "cnam": False}
@@ -4927,7 +4931,8 @@ def get_siptrunks_endpoint_status():
                     f"t.`name` AS trunk_name, t.`status` AS trunk_status, t.`connected_server` "
                     f"FROM `{SIP_OUTPUT_TABLE}` o "
                     f"LEFT JOIN `{SIP_TRUNK_TABLE}` t ON t.id = o.trunk_id "
-                    f"ORDER BY o.`name` ASC, o.`id` ASC"
+                    f"WHERE o.trunk_id<>%s ORDER BY o.`name` ASC, o.`id` ASC",
+                    (freepbx.DESTINATION_TRUNK_ID,),
                 )
                 output_rows = cur.fetchall()
             except pymysql.MySQLError as exc:
@@ -5656,9 +5661,9 @@ def sip_number_prompt_html(field, label, value, asset_fields, *, upload=False, e
 </div>"""
 
 
-def sip_number_form_html(values, error, submit_label):
+def sip_number_form_html(values, error, submit_label, *, freepbx_destination=False):
     error_html = f'<div class="error">{h(error)}</div>' if error else ""
-    trunk_options = "".join(
+    trunk_options = f'<option value="{freepbx.DESTINATION_TRUNK_ID}">FreePBX</option>' if freepbx_destination else "".join(
         f'<option value="{h(row.get("id"))}"{" selected" if str(row.get("id")) == str(values.get("trunk_id") or "") else ""}>{h(siptrunks_row_name(row))}</option>'
         for row in sip_trunk_output_choices()
     )
@@ -6747,6 +6752,8 @@ def sip_simple_form(request, page, user, row=None, action=""):
 
 
 class BuiltinSipTrunksWeb:
+    freepbx_destination = False
+    vendor_module = "siptrunks"
     def forms(self):
         return {
             "ip": {
@@ -6766,9 +6773,9 @@ class BuiltinSipTrunksWeb:
         }
 
     def render_message_vendor_specific(self, value="", field_name="", context=None):
-        if context and context.get("module") != "siptrunks":
+        if context and context.get("module") != self.vendor_module:
             return ""
-        capabilities = sip_message_override_capabilities()
+        capabilities = sip_message_override_capabilities(self.freepbx_destination)
         if not capabilities["cid"] and not capabilities["cnam"]:
             return ""
         current = sip_parse_json_object(value)
@@ -6783,7 +6790,8 @@ class BuiltinSipTrunksWeb:
             )
         if not html_parts:
             return ""
-        return {"title": "SIP Trunks", "html": '<div class="grid">' + "".join(html_parts) + "</div>"}
+        title = "FreePBX" if self.freepbx_destination else "SIP Trunks"
+        return {"title": title, "html": '<div class="grid">' + "".join(html_parts) + "</div>"}
 
     def render_form(self, form_type, request, conn_factory, page, user):
         if request.method == "GET" and request.args.get("sip_saved") == "1":
@@ -6909,7 +6917,7 @@ class BuiltinSipTrunksWeb:
             elif form_type == "number":
                 values = sip_number_form_values()
                 values["name"] = request.form.get("name", "").strip()
-                values["trunk_id"] = request.form.get("trunk_id", "").strip()
+                values["trunk_id"] = str(freepbx.DESTINATION_TRUNK_ID) if self.freepbx_destination else request.form.get("trunk_id", "").strip()
                 values["number"] = request.form.get("number", "").strip()
                 values["cid_number"] = request.form.get("cid_number", "").strip()
                 values["cnam_name"] = request.form.get("cnam_name", "").strip()
@@ -6929,11 +6937,10 @@ class BuiltinSipTrunksWeb:
                 values["alert_info_mode"] = sip_clean_alert_info_mode(request.form.get("alert_info_mode"))
                 values["alert_info_value"] = request.form.get("alert_info_value", "").strip()
                 values["headers"] = sip_collect_header_rows(request.form) or [{"name": "", "value": ""}]
-                valid_trunks = {str(item.get("id")): item for item in sip_trunk_output_choices()}
                 if not values["name"] or not values["number"]:
                     error = "Name and number are required."
-                elif values["trunk_id"] not in valid_trunks:
-                    error = "Choose a valid SIP trunk."
+                elif (destination_error := self.number_destination_error(values)):
+                    error = destination_error
                 elif sip_output_destination_exists(values["trunk_id"], values["number"], values["mode"]):
                     error = "An outbound dial endpoint already exists for that number, trunk, and mode."
                 elif values["amd_action"] not in SIP_OUTPUT_AMD_ACTIONS:
@@ -7055,7 +7062,8 @@ class BuiltinSipTrunksWeb:
         elif form_type == "outbound":
             body = sip_outbound_trunk_form_html(values, error, "Add Outbound-Authenticated SIP Trunk")
         elif form_type == "number":
-            body = sip_number_form_html(values, error, "Add SIP Number Endpoint")
+            label = "Add FreePBX Destination" if self.freepbx_destination else "Add SIP Number Endpoint"
+            body = sip_number_form_html(values, error, label, freepbx_destination=self.freepbx_destination)
         else:
             body = extension_form(values, request, "Add Extension", user)
         if error and form_type in {"ip", "auth", "dialplan"}:
@@ -7066,6 +7074,14 @@ class BuiltinSipTrunksWeb:
         if form_type == "auth" and hasattr(response, "headers"):
             response.headers["Cache-Control"] = "no-store"
         return response
+
+    def number_destination_error(self, values):
+        if self.freepbx_destination:
+            if not freepbx.DESTINATION_NUMBER.fullmatch(values["number"]):
+                return "Enter a FreePBX extension or phone number."
+        elif values["trunk_id"] not in {str(item.get("id")) for item in sip_trunk_output_choices()}:
+            return "Choose a valid SIP trunk."
+        return ""
 
     def render_action(self, action, endpoint_id, request, conn_factory, page, user):
         if request.method == "GET" and request.args.get("sip_saved") == "1":
@@ -7103,6 +7119,8 @@ class BuiltinSipTrunksWeb:
         if kind == "dialplan" and str(row.get("trigger") or "").startswith("nightringer:"):
             return page("Endpoint Action", "Endpoint not found.", "endpoints", user, status=404)
         if table == SIP_OUTPUT_TABLE and (row.get("mode") == SIP_OUTPUT_MODE_SIMPLE) != (kind == "simple"):
+            return page("Endpoint Action", "<h1>Endpoint not found</h1>", "endpoints", user, status=404)
+        if table == SIP_OUTPUT_TABLE and (row["trunk_id"] == freepbx.DESTINATION_TRUNK_ID) != self.freepbx_destination:
             return page("Endpoint Action", "<h1>Endpoint not found</h1>", "endpoints", user, status=404)
         if kind == "simple":
             return sip_simple_form(request, page, user, row, action)
@@ -7244,7 +7262,7 @@ class BuiltinSipTrunksWeb:
             elif kind == "number":
                 values = sip_number_form_values(row)
                 values["name"] = request.form.get("name", "").strip()
-                values["trunk_id"] = request.form.get("trunk_id", "").strip()
+                values["trunk_id"] = str(freepbx.DESTINATION_TRUNK_ID) if self.freepbx_destination else request.form.get("trunk_id", "").strip()
                 values["number"] = request.form.get("number", "").strip()
                 values["cid_number"] = request.form.get("cid_number", "").strip()
                 values["cnam_name"] = request.form.get("cnam_name", "").strip()
@@ -7264,11 +7282,10 @@ class BuiltinSipTrunksWeb:
                 values["alert_info_mode"] = sip_clean_alert_info_mode(request.form.get("alert_info_mode"))
                 values["alert_info_value"] = request.form.get("alert_info_value", "").strip()
                 values["headers"] = sip_collect_header_rows(request.form) or [{"name": "", "value": ""}]
-                valid_trunks = {str(item.get("id")): item for item in sip_trunk_output_choices()}
                 if not values["name"] or not values["number"]:
                     error = "Name and number are required."
-                elif values["trunk_id"] not in valid_trunks:
-                    error = "Choose a valid SIP trunk."
+                elif (destination_error := self.number_destination_error(values)):
+                    error = destination_error
                 elif (
                     (values["trunk_id"], values["number"], values["mode"])
                     != (str(row["trunk_id"]), str(row["number"]), sip_clean_output_mode(row.get("mode")))
@@ -7427,7 +7444,9 @@ class BuiltinSipTrunksWeb:
                 if error:
                     body = f'<div class="error">{h(error)}</div>' + body
         elif kind == "number":
-            body = sip_number_form_html(sip_number_form_values(row), error, "Save SIP Number Endpoint")
+            label = "Save FreePBX Destination" if self.freepbx_destination else "Save SIP Number Endpoint"
+            number_values = values if request.method == "POST" else sip_number_form_values(row)
+            body = sip_number_form_html(number_values, error, label, freepbx_destination=self.freepbx_destination)
         else:
             trigger_type, message_id = sip_split_dialplan_trigger(row.get("trigger"))
             trigger_type = row.get("trigger_type") or trigger_type
@@ -7484,13 +7503,13 @@ def sip_parse_datetime_value(value):
     return None
 
 
-def sip_output_vendor_overrides(metadata):
+def sip_output_vendor_overrides(metadata, module="siptrunks"):
     try:
         from broadcasts import parse_vendor_specific
     except Exception:
         return {}
     parsed = parse_vendor_specific((metadata or {}).get("vendor_specific") or "")
-    value = parsed.get("siptrunks") or {}
+    value = parsed.get(module) or {}
     return value if isinstance(value, dict) else {}
 
 
@@ -7509,12 +7528,12 @@ def sip_output_headers(row):
 
 
 def sip_output_caller_values(row, metadata):
-    if row.get("speaker_delay") is not None or row.get("trunk_id") == freepbx.TRUNK:
+    if row.get("speaker_delay") is not None or (row.get("trunk_id") == freepbx.TRUNK and not row.get("freepbx_destination")):
         metadata = metadata or {}
         sender = str(metadata.get("sender") or "").strip()
         name = " ".join(str(metadata.get("name") or "").splitlines()).strip()
         return urllib.parse.quote(sender, safe="+*._!-"), name.replace("\\", "").replace("\0", "")
-    overrides = sip_output_vendor_overrides(metadata)
+    overrides = sip_output_vendor_overrides(metadata, freepbx.MODULE if row.get("freepbx_destination") else "siptrunks")
     cid_number = str(row.get("cid_number") or "").strip()
     cnam_name = str(row.get("cnam_name") or "").strip()
     if str(row.get("allow_cid_override") or "0") in {"1", "true", "True"}:
@@ -8145,7 +8164,7 @@ class SipOutputSession:
         self.call = call
         if not getattr(call, "answered", False):
             return
-        if self.module_name == freepbx.MODULE and self.stop_event.wait(1.5):
+        if self.module_name == freepbx.MODULE and not self.row.get("freepbx_destination") and self.stop_event.wait(1.5):
             return
         if self.module_name in DEVICE_MODULES:
             from sip.intercom import await_media
@@ -8944,6 +8963,9 @@ def dispatch_sip_simple(row, metadata):
     from broadcasts import expand_broadcast_record_variables
     from sip.index import sip_server
 
+    if "freepbx_contacts" in row:
+        dispatch_freepbx_visual(row, metadata, sip_server)
+        return
     try:
         template = row["simple_template"] if row["simple_template"] is not None else "{longmessage}"
         fields = "|".join(SIP_SIMPLE_FIELDS)
@@ -8968,6 +8990,55 @@ def dispatch_sip_simple(row, metadata):
         sip_server.send_outbound_message(row["trunk_id"], row["number"], message, markdown=markdown)
     except Exception as exc:
         log(f"SIP SIMPLE delivery failed for endpoint {row['id']}: {exc}")
+
+
+def dispatch_freepbx_visual(row, metadata, server):
+    from srv import ua_visual
+
+    short, long = (filter_message_markdown(str(metadata.get(field) or "")) for field in ("shortmessage", "longmessage"))
+    body = ua_visual.simple_text(short, long)
+    sender = str(metadata.get("sender") or "").strip()
+    title = str(metadata.get("name") or sender).strip()
+    image_name = str(metadata.get("image") or "").strip()
+    image = None
+    if image_name and Path(image_name).name == image_name and not any(char in image_name for char in "/\\:"):
+        asset = Path(os.getenv("ASSET_PATH", "/var/lib/openpagingserver/assets")).resolve()
+        candidate = (asset / image_name).resolve()
+        if candidate.parent == asset and candidate.is_file():
+            image = candidate
+    with loaded_modules_lock:
+        modules = tuple(loaded_modules.values())
+
+    def send_contact(contact):
+        try:
+            instruction = ua_visual.ua_visual_instruct(modules, contact.get("ua"))
+            if instruction:
+                remote, _, _ = server.parse_sip_target(contact["uri"])
+                local = server.local_ip_for(remote)
+                local = f"[{local}]" if ":" in local else local
+                xml = ua_visual.popup(instruction, f"http://{local}:{freepbx.web_port}", title, body, image)
+                server.send_contact_visual(contact, xml, sender=sender, event=instruction["event"])
+                return True
+        except (OSError, ValueError, RuntimeError):
+            pass
+        if not body:
+            return True
+        try:
+            server.send_contact_visual(contact, body, sender=sender)
+            return True
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    contacts = {contact["uri"]: contact for contact in row["freepbx_contacts"]}
+    if not contacts:
+        return
+    with ThreadPoolExecutor(max_workers=min(8, len(contacts))) as workers:
+        delivered = list(workers.map(send_contact, contacts.values()))
+    if body and not any(delivered):
+        try:
+            server.send_outbound_message(row["trunk_id"], row["number"], body, sender=sender)
+        except (OSError, ValueError, RuntimeError) as exc:
+            log(f"FreePBX visual delivery failed for {row['id']}: {type(exc).__name__}")
 
 
 class BuiltinSipTrunksRuntime:
@@ -9086,34 +9157,72 @@ class BuiltinSipTrunksRuntime:
             state.stop_all()
 
 
+class FreePBXWeb(BuiltinSipTrunksWeb):
+    freepbx_destination = True
+    vendor_module = freepbx.MODULE
+
+    def forms(self):
+        return {"number": {"label": freepbx.DESTINATION_LABEL, "description": freepbx.DESTINATION_DESCRIPTION}}
+
+
+def freepbx_destination_rows():
+    return sip_query_all(
+        f"SELECT * FROM `{SIP_OUTPUT_TABLE}` WHERE trunk_id=%s ORDER BY name,id",
+        (freepbx.DESTINATION_TRUNK_ID,),
+    )
+
+
 class FreePBXRuntime(BuiltinSipTrunksRuntime):
     module = freepbx.MODULE
 
-    def get_endpoint_status(self):
+    @staticmethod
+    def trunk_online():
         from sip.index import sip_server
 
         trunk = freepbx.virtual_trunk()
-        online = bool(trunk and sip_server.registrations.get(trunk["username"], 0) > time.time())
+        return bool(trunk and sip_server.registrations.get(trunk["username"], 0) > time.time())
+
+    def get_endpoint_status(self):
+        online = self.trunk_online()
+        extensions = []
+        current = freepbx.inventory_current()
+        for key, row in sorted(freepbx.inventory.items()):
+            reachable = online and current and row.get("online")
+            status = ("Online" if reachable else "Offline") if key.startswith("ext-") else ""
+            extensions.append(dict(id=key, name=row["name"], address=row["address"], type=row["type"],
+                                   direction="Output", output_capable=True, bell_capable=True, read_only=True,
+                                   status=status, status_state=status.lower()))
+
         return dict(
             module=self.module, name="FreePBX", display_name="FreePBX",
             system_builtin=True, enabled=True, loaded=True, can_load=True, trusted=True,
             input_capable=False, output_capable=True,
             description="Extensions and page groups synchronized from FreePBX.",
-            endpoints=[
-                dict(id=key, name=row["name"], address=row["address"], type=row["type"],
-                     direction="Output", output_capable=True, bell_capable=True, read_only=True,
-                     status="Online" if online else "Offline", status_state="online" if online else "offline")
-                for key, row in sorted(freepbx.inventory.items())
+            endpoints=extensions + [
+                dict(id=f"number-{row['id']}", name=row["name"], address=row["number"], type="Custom Destination",
+                     direction="Output", output_capable=True, bell_capable=True,
+                     status="" if online else "Offline", status_state="" if online else "offline")
+                for row in freepbx_destination_rows()
             ],
         )
 
     def resolve_output_rows(self, sub_targets):
         from sip.intercom import speaker_headers
 
+        if not self.trunk_online():
+            return []
         targets = {str(target).strip().lower() for target in sub_targets}
         rows = []
-        for key, endpoint in freepbx.inventory.items():
+        inventory = freepbx.inventory
+        current = freepbx.inventory_current()
+        visual_targets = {}
+        for key, endpoint in inventory.items():
             if "all" not in targets and key not in targets:
+                continue
+            if not current or (key.startswith("ext-") and not endpoint.get("online")):
+                continue
+            members = [key] if key.startswith("ext-") else [f"ext-{member}" for member in endpoint.get("members", ())]
+            if members and not any(inventory.get(member, {}).get("online") for member in members):
                 continue
             row = {
                 "id": key, "number": key.replace("*", "s").replace("#", "h"),
@@ -9121,9 +9230,19 @@ class FreePBXRuntime(BuiltinSipTrunksRuntime):
                 "headers_json": speaker_headers("combined", False),
             }
             rows.append(row)
-            if endpoint["message"]:
-                rows.append({**row, "mode": SIP_OUTPUT_MODE_SIMPLE, "simple_template": "${shortmessage}\n${longmessage}",
-                             "simple_multiline": True})
+            for member in members:
+                device = inventory.get(member)
+                if device and device["message"] and device.get("online") and device.get("contacts"):
+                    visual_targets[member] = device["contacts"]
+        for key, contacts in visual_targets.items():
+            rows.append({"id": key, "number": key, "trunk_id": freepbx.TRUNK,
+                         "mode": SIP_OUTPUT_MODE_SIMPLE, "freepbx_contacts": contacts})
+        for row in freepbx_destination_rows():
+            key = f"number-{row['id']}"
+            if ("all" in targets or key in targets) and freepbx.DESTINATION_NUMBER.fullmatch(row["number"]):
+                number = row["number"].translate(str.maketrans("+*#", "psh"))
+                rows.append({**row, "id": key, "number": f"dest-{number}", "trunk_id": freepbx.TRUNK,
+                             "freepbx_destination": True})
         return rows
 
 
@@ -15999,6 +16118,8 @@ def ensure_builtin_modules_loaded():
 
 
 def load_endpoint_web_module(module, missing_ok=False):
+    if module == freepbx.MODULE and freepbx.enabled():
+        return FreePBXWeb()
     if module == night_ringer.MODULE:
         return NightRingerEndpoint()
     if module == "dialplan":
@@ -16573,7 +16694,7 @@ def output_module_names():
     names = []
     device_outputs = None
     for module_name, mod in modules_snapshot:
-        if module_name == freepbx.MODULE and not freepbx.inventory:
+        if module_name == freepbx.MODULE and not freepbx.inventory and not freepbx_destination_rows():
             continue
         if module_name in DEVICE_MODULES:
             if device_outputs is None:

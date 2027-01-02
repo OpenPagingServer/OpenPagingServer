@@ -99,7 +99,7 @@ def endpoint_display_line(endpoint):
         return model or "Local audio (Sound card)"
     if endpoint.get("module") in {"dialplan", "sipspeakers","sipatas","sipconsoles"}:
         return f"{endpoint_type} ({module})"
-    if endpoint.get("module") == "siptrunks":
+    if endpoint.get("module") in {"siptrunks", "freepbx"}:
         label = endpoint_type or model or "SIP Trunk"
         return f"{label} ({module})" if module else label
     model_suffix = model
@@ -144,6 +144,7 @@ def endpoint_rows(payload):
                     "status": endpoint.get("status") or "",
                     "status_state": endpoint.get("status_state") or "",
                     "type": endpoint.get("type") or "",
+                    "read_only": bool(endpoint.get("read_only")),
                 }
             )
     return rows, module_errors

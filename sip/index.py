@@ -3542,55 +3542,85 @@ class SipServer:
         text = str(value or "").strip().replace('"', "")
         return text[:100]
 
-    def send_outbound_message(self, trunk_id, destination, message, *, markdown=False):
+    def send_outbound_message(self, trunk_id, destination, message, *, markdown=False, sender=""):
         trunk = self.fetch_trunk_row(trunk_id)
         if not trunk:
             raise SipOutboundRouteError("SIP trunk not found")
         route, state = self.choose_outbound_route(trunk)
         if not route:
             raise SipOutboundRouteError("No reachable SIP server is configured for this trunk")
+        target = destination if destination.lower().startswith("sips:") else self.target_uri_for_number(destination, route)
+        self.send_sip_content(trunk, route, state, target, message, markdown=markdown, sender=sender)
+
+    def send_contact_visual(self, contact, message, *, sender="", event=""):
+        target = str(contact.get("uri") or "")
+        if not re.fullmatch(r"sips?:[^\s<>\x00-\x1f]+", target, re.I):
+            raise SipOutboundRouteError("Invalid SIP contact")
+        secure = target.lower().startswith("sips:")
+        host, port, transport = self.parse_sip_target(target, fallback_port=5061 if secure else 5060,
+                                                       fallback_transport="tls" if secure else "udp")
+        try:
+            address = ipaddress.ip_address(host or "")
+        except ValueError as exc:
+            raise SipOutboundRouteError("Invalid SIP contact address") from exc
+        if transport not in {"udp", "tcp", "tls"} or not 0 < port < 65536 or address.is_loopback or address.is_unspecified or address.is_multicast:
+            raise SipOutboundRouteError("Unsupported SIP contact address")
+        trunk = {"username": contact.get("device"), "password": contact.get("password"), "outbound_nat": "off"}
+        route = {"host": host, "port": port, "transport": transport}
+        self.send_sip_content(trunk, route, None, target, message, sender=sender, event=event)
+
+    def send_sip_content(self, trunk, route, state, target, message, *, markdown=False, sender="", event=""):
+        if event and not re.fullmatch(r"[A-Za-z0-9_-]+", event):
+            raise SipOutboundRouteError("Invalid SIP event")
+        method = "NOTIFY" if event else "MESSAGE"
         transport = route["transport"]
         temporary = state is None
         if temporary:
-            state = {"id": str(trunk_id), "conn": None, "send_lock": threading.Lock()}
+            state = {"id": str(trunk.get("id") or ""), "conn": None, "send_lock": threading.Lock()}
         try:
             if transport in {"tcp", "tls"} and state.get("conn") is None:
                 self.open_outbound_state_connection(state, route)
             host, port = self.local_signaling_address(route, state, nat_mode=trunk.get("outbound_nat"))
-            target = destination if destination.lower().startswith("sips:") else self.target_uri_for_number(destination, route)
             username = str(trunk.get("username") or "").strip()
-            from_user = str(trunk.get("callerid_number") or username or "openpagingserver")
-            from_uri = f"sip:{urllib.parse.quote(from_user, safe='+*')}@{self.route_domain(route)}"
+            from_user = str(sender or trunk.get("callerid_number") or username or "openpagingserver")
+            domain = host if event or sender else self.route_domain(route)
+            if ":" in domain and not domain.startswith("["):
+                domain = f"[{domain}]"
+            from_uri = f"sip:{urllib.parse.quote(from_user, safe='+*')}@{domain}"
+            display = self.caller_display_name(" ".join(str(sender or "").splitlines())).replace("\\", "")
+            from_value = f'"{display}" <{from_uri}>' if display else f"<{from_uri}>"
             call_id = f"{uuid.uuid4().hex}@{host}"
             tag = uuid.uuid4().hex[:12]
-            content_type = "text/markdown" if markdown else "text/plain"
+            content_type = "application/xml" if event else "text/markdown" if markdown else "text/plain"
             content_length = len(message.encode("utf-8"))
             auth_header = None
             for sequence in (1, 2):
                 branch = uuid.uuid4().hex
-                cseq = f"{sequence} MESSAGE"
+                cseq = f"{sequence} {method}"
                 lines = [
-                    f"MESSAGE {target} SIP/2.0",
+                    f"{method} {target} SIP/2.0",
                     f"Via: SIP/2.0/{transport.upper()} {host}:{port};branch=z9hG4bK{branch}{self.sip_via_params(transport)}",
                     "Max-Forwards: 70",
-                    f"From: <{from_uri}>;tag={tag}",
+                    f"From: {from_value};tag={tag}",
                     f"To: <{target}>",
                     f"Call-ID: {call_id}",
                     f"CSeq: {cseq}",
                     "User-Agent: OpenPagingServer",
                     *(f"Route: {value}" for value in self.initial_route_headers(route)),
                 ]
+                if event:
+                    lines.extend((f"Event: {event}", "Subscription-State: active", f"Contact: <{from_uri}>"))
                 if auth_header:
                     lines.append(auth_header)
                 lines.extend((f"Content-Type: {content_type}; charset=UTF-8", f"Content-Length: {content_length}", "", message))
                 txn = self.start_client_transaction(call_id, cseq)
                 try:
                     self.send_trunk_payload(state, route, "\r\n".join(lines))
-                    response, _ = self.wait_for_final_response(txn, 8.0)
+                    response, _ = self.wait_for_final_response(txn, 3.0 if event else 8.0)
                 finally:
                     self.finish_client_transaction(call_id, cseq)
                 if response is None:
-                    raise SipOutboundRouteError("SIP MESSAGE timed out")
+                    raise SipOutboundRouteError(f"SIP {method} timed out")
                 status = safe_int(response.get("status_code"), 0)
                 if 200 <= status < 300:
                     return
@@ -3599,11 +3629,11 @@ class SipServer:
                     header = "proxy-authenticate" if proxy else "www-authenticate"
                     auth_header = self.build_digest_header(
                         response.get("headers", {}).get(header, ""), username,
-                        str(trunk.get("password") or "").strip(), "MESSAGE", target, proxy=proxy,
+                        str(trunk.get("password") or "").strip(), method, target, proxy=proxy,
                     )
                     if auth_header:
                         continue
-                raise SipOutboundRouteError(f"SIP MESSAGE failed ({status})")
+                raise SipOutboundRouteError(f"SIP {method} failed ({status})")
         finally:
             if temporary:
                 self.close_outbound_state_connection(state)

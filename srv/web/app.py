@@ -635,6 +635,17 @@ def phone_provisioning(filename, token=None):
     return Response(data, mimetype=mime, headers={"Cache-Control": "private, no-store"})
 
 
+@app.get("/phoneprov/visual/<token>/<filename>")
+def phone_visual_broadcast(token, filename):
+    from srv.ua_visual import callback_content
+
+    result = callback_content(token, filename)
+    if not result:
+        abort(404)
+    body, content_type = result
+    return Response(body, mimetype=content_type, headers={"Cache-Control": "private, no-store"})
+
+
 BROWSER_GATE_EXEMPT_PREFIXES = ("/phoneprov/", "/api/", "/assets/", "/bundled-assets/", "/.well-known/")
 BROWSER_GATE_EXEMPT_PATHS = {"/favicon.ico", "/robots.txt"}
 
@@ -5908,6 +5919,12 @@ def builtin_endpoint_modules():
     service_monitor_web_mod, service_monitor_web_error = safe_load_endpoint_web_module(endpoints.SERVICE_MONITOR_MODULE, trusted=True)
     sound_card_web_mod, sound_card_web_error = safe_load_endpoint_web_module(endpoints.SOUND_CARD_MODULE, trusted=True)
     return {
+        **({endpoints.freepbx.MODULE: dict(
+            module=endpoints.freepbx.MODULE, name="FreePBX", description=endpoints.freepbx.DESTINATION_DESCRIPTION,
+            developer="Open Paging Server", version=endpoints.OPS_VERSION, input_type="Output",
+            enabled=True, loaded=True, trusted=True, can_load=True, system_builtin=True,
+            input_capable=False, output_capable=True, has_settings_page=False, has_forms=True,
+        )} if endpoints.freepbx.enabled() else {}),
         **{key: dict(module=key, name=name, description={"dialplan": "Manage extensions, outbound routes, transparent trunk routing and partitions",
                                   "sipconsoles": "Register an IP phone or analog phone console",
                                   "sipatas": "Register an analog telephone adapter"}.get(key, "Register devices for paging and intercom"),

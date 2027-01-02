@@ -1,17 +1,20 @@
-"""Local control channel and virtual SIP trunk for FreePBX."""
-
 import json
 import os
 import re
 import secrets
 import socket
 import threading
+import time
 from pathlib import Path
 
 
 MODULE = "freepbx"
 PARTITION = "FreePBX"
 TRUNK = "freepbx"
+DESTINATION_TRUNK_ID = -1
+DESTINATION_LABEL = "FreePBX Destination"
+DESTINATION_DESCRIPTION = "Send a broadcast to any FreePBX destination. Such as a external number using an outbound route."
+DESTINATION_NUMBER = re.compile(r"\+?[0-9*#]{1,32}")
 ORIGIN_PREFIX = "freepbx:"
 SOCKET = Path("/run/openpagingserver/freepbx.sock")
 CREDENTIALS = Path("/var/lib/openpagingserver/freepbx-trunk.json")
@@ -22,6 +25,8 @@ inventory = {}
 policies = {}
 caller_names = {}
 credentials = None
+web_port = 80
+inventory_updated = 0.0
 
 
 def enabled():
@@ -59,6 +64,10 @@ def inbound_caller(source):
     return {"cid": source, "cnam": name, "sender": name or source}
 
 
+def inventory_current():
+    return time.monotonic() - inventory_updated < 90
+
+
 def directory(cursor):
     cursor.execute("SELECT id,name FROM sip_partitions WHERE name<>%s ORDER BY id", (PARTITION,))
     partitions = [{"id": str(key), "name": name} for key, name in cursor.fetchall()]
@@ -85,7 +94,7 @@ def directory(cursor):
 
 
 def sync(request, connect_db):
-    global inventory, policies, caller_names
+    global inventory, policies, caller_names, web_port, inventory_updated
     with connect_db() as conn, conn.cursor() as cursor:
         config = directory(cursor)
     if request["action"] == "sync":
@@ -104,8 +113,13 @@ def sync(request, connect_db):
             elif mode == "custom":
                 access[number] = tuple(sorted(available.intersection(row["partitions"])))
             if row["available"]:
+                devices = row.get("devices") or {}
+                device_types = set(devices.values() if isinstance(devices, dict) else devices)
+                driver = next((tech for tech in ("pjsip", "iax2", "sip") if tech in device_types), "")
                 endpoints["ext-" + number] = {
-                    "name": names[number], "address": number, "type": "Extension",
+                    "name": names[number], "address": number,
+                    "type": f"{driver.upper()} Extension" if driver else "Extension",
+                    "online": row.get("online", True), "contacts": row.get("contacts") or [],
                     "message": bool(row["message"]),
                 }
         for row in request["groups"]:
@@ -113,9 +127,10 @@ def sync(request, connect_db):
             if NUMBER.fullmatch(number):
                 endpoints["page-" + number] = {
                     "name": str(row["name"])[:255], "address": number, "type": "Page Group",
-                    "message": bool(row["message"]),
+                    "message": bool(row["message"]), "members": row.get("members") or [],
                 }
-        inventory, policies, caller_names = endpoints, access, names
+        inventory, policies, caller_names, web_port = endpoints, access, names, config["web_port"]
+        inventory_updated = time.monotonic()
     return config if request["action"] == "directory" else {**config, **credentials}
 
 
