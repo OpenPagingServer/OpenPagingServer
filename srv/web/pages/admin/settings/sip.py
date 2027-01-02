@@ -1,7 +1,7 @@
 import hmac
 import json
 import endpoints
-from sip import moh
+from sip import moh, video
 from srv.web.pages.messages.form_common import AUDIO_PICKER_SCRIPT, MESSAGE_FORM_STYLE, audio_transfer_html, material_radio_group_html
 import ipaddress
 import os
@@ -395,19 +395,26 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
     docker_port_disabled = " disabled" if docker_mode else ""
     docker_port_style = ' style="background:rgba(0,0,0,0.05); color:#777;"' if docker_mode else ""
     docker_port_notice = '<div style="display:flex; align-items:center; gap:6px; margin-top:4px;"><svg width="16" height="16" viewBox="0 0 24 24" style="fill:var(--ops-accent)"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/></svg><span style="color:var(--ops-accent); font-size:0.85em;">Change port by editing .env in Docker</span></div>' if docker_mode else ""
-    codec_items_html = "".join(
-        f"""
-                    <div class="sip-codec-item" draggable="true" data-codec="{h(codec)}">
-                        <span class="sip-codec-drag" aria-hidden="true">&#9776;</span>
-                        <label class="md-checkbox-container">
-                            <input type="checkbox" class="sip-codec-checkbox" data-codec="{h(codec)}"{" checked" if codec in sip_codec_enabled else ""}>
-                            <span class="md-checkmark" aria-hidden="true"></span>
-                            <span class="md-checkbox-text">{h(codec)}</span>
-                        </label>
-                    </div>
-        """
-        for codec in sip_codec_order
-    )
+    video_order = video.codec_order(data.get("sip_video_codecs_order"))
+    video_enabled = video.enabled_codecs(data.get("sip_video_codecs_enabled"))
+    video_checked = " checked" if data.get("sip_video_require_both") == "1" else ""
+
+    def codec_items(order, enabled, labels):
+        return "".join(
+            f"""
+                        <div class="sip-codec-item" draggable="true" data-codec="{h(codec)}">
+                            <span class="sip-codec-drag" aria-hidden="true">&#9776;</span>
+                            <label class="md-checkbox-container">
+                                <input type="checkbox" class="sip-codec-checkbox" data-codec="{h(codec)}"{" checked" if codec in enabled else ""}>
+                                <span class="md-checkmark" aria-hidden="true"></span>
+                                <span class="md-checkbox-text">{h(labels.get(codec, codec))}</span>
+                            </label>
+                        </div>
+            """
+            for codec in order
+        )
+    codec_items_html = codec_items(sip_codec_order, sip_codec_enabled, {})
+    video_items_html = codec_items(video_order, video_enabled, video.CODECS)
     return f"""
     <style>
     .switch.locked {{
@@ -722,13 +729,29 @@ def sip_settings_body(ctx, data, detected_external_ipv4, user, unlock_page_token
                 <div class="sip-codec-section">
                     <div class="info-row" style="border-bottom:none; padding-bottom:0; align-items:flex-start;">
                         <span>
-                            <span class="info-label">Codecs</span>
+                            <span class="info-label">Audio Codecs</span>
                             <span class="info-description">Drag codecs to change priority order. Open Paging Server will negotiate the enabled codecs in this order using standard SIP SDP offers and answers.</span>
                         </span>
                     </div>
                     <div id="sipCodecList" class="sip-codec-list">{codec_items_html}</div>
                     <input type="hidden" name="sip_codecs_order" id="sipCodecsOrder" value="{h(",".join(sip_codec_order))}">
                     <input type="hidden" name="sip_codecs_enabled" id="sipCodecsEnabled" value="{h(",".join(codec for codec in sip_codec_order if codec in sip_codec_enabled))}">
+                </div>
+                <div class="sip-codec-section">
+                    <div class="info-row" style="border-bottom:none; padding-bottom:0; align-items:flex-start;">
+                        <span>
+                            <span class="info-label">Video Codecs</span>
+                            <span class="info-description">Drag codecs to change priority order. Open Paging Server will negotiate the enabled codecs in this order using standard SIP SDP offers and answers.</span>
+                        </span>
+                    </div>
+                    <div id="sipVideoCodecList" class="sip-codec-list">{video_items_html}</div>
+                    <input type="hidden" name="sip_video_codecs_order" id="sipVideoCodecsOrder" value="{h(",".join(video_order))}">
+                    <input type="hidden" name="sip_video_codecs_enabled" id="sipVideoCodecsEnabled" value="{h(",".join(codec for codec in video_order if codec in video_enabled))}">
+                    <label class="md-checkbox-container">
+                        <input type="checkbox" name="sip_video_require_both"{video_checked}>
+                        <span class="md-checkmark" aria-hidden="true"></span>
+                        <span class="md-checkbox-text">Only advertise video when both endpoints in a call can transmit video</span>
+                    </label>
                 </div>
                 <div class="sip-security-divider"></div>
                 <div class="info-row" style="border-bottom:none; padding-bottom:0;">
@@ -830,9 +853,6 @@ document.addEventListener('DOMContentLoaded', function() {
     const rtpPortStart = document.getElementById('rtpPortStart');
     const rtpPortEnd = document.getElementById('rtpPortEnd');
     const rtpPortError = document.getElementById('rtpPortError');
-    const sipCodecList = document.getElementById('sipCodecList');
-    const sipCodecsOrder = document.getElementById('sipCodecsOrder');
-    const sipCodecsEnabled = document.getElementById('sipCodecsEnabled');
     const blockScannersToggle = document.getElementById('blockScannersToggle');
     const blockScannersValue = document.getElementById('blockScannersValue');
     const intrusionPreventionToggle = document.getElementById('intrusionPreventionToggle');
@@ -880,7 +900,7 @@ __UNLOCK_RUNTIME_DECLARATIONS__
         }
     }
 
-    function syncSipCodecHiddenFields() {
+    function syncSipCodecHiddenFields(sipCodecList, sipCodecsOrder, sipCodecsEnabled) {
         if (!sipCodecList || !sipCodecsOrder || !sipCodecsEnabled) return;
         const items = Array.from(sipCodecList.querySelectorAll('.sip-codec-item'));
         const order = items.map(item => item.dataset.codec).filter(Boolean);
@@ -895,8 +915,12 @@ __UNLOCK_RUNTIME_DECLARATIONS__
         sipCodecsEnabled.value = enabled.join(',');
     }
 
-    function installSipCodecDnD() {
+    function installSipCodecDnD(prefix) {
+        const sipCodecList = document.getElementById(prefix + 'List');
+        const sipCodecsOrder = document.getElementById(prefix + 'sOrder');
+        const sipCodecsEnabled = document.getElementById(prefix + 'sEnabled');
         if (!sipCodecList) return;
+        const sync = () => syncSipCodecHiddenFields(sipCodecList, sipCodecsOrder, sipCodecsEnabled);
         let dragging = null;
         sipCodecList.querySelectorAll('.sip-codec-item').forEach(item => {
             item.addEventListener('dragstart', () => {
@@ -906,7 +930,7 @@ __UNLOCK_RUNTIME_DECLARATIONS__
             item.addEventListener('dragend', () => {
                 item.classList.remove('dragging');
                 dragging = null;
-                syncSipCodecHiddenFields();
+                sync();
             });
             item.addEventListener('dragover', event => {
                 event.preventDefault();
@@ -917,9 +941,9 @@ __UNLOCK_RUNTIME_DECLARATIONS__
             });
         });
         sipCodecList.querySelectorAll('.sip-codec-checkbox').forEach(input => {
-            input.addEventListener('change', syncSipCodecHiddenFields);
+            input.addEventListener('change', sync);
         });
-        syncSipCodecHiddenFields();
+        sync();
     }
 
     function validatePortInput(input, errorElement, minValue) {
@@ -1096,7 +1120,6 @@ __UNLOCK_RUNTIME_DECLARATIONS__
     }
 
     async function submitSettings() {
-        syncSipCodecHiddenFields();
         const formData = new FormData(form);
         saveBtn.disabled = true;
         setStatus('Saving...', 'inherit');
@@ -1209,7 +1232,8 @@ __UNLOCK_RUNTIME_DECLARATIONS__
 
     bindSensitiveToggle(blockScannersToggle, scannerCanDisable, scannerInitiallyEnabled, blockScannersValue);
     bindSensitiveToggle(intrusionPreventionToggle, intrusionCanDisable, intrusionInitiallyEnabled, intrusionPreventionValue);
-    installSipCodecDnD();
+    installSipCodecDnD("sipCodec");
+    installSipCodecDnD("sipVideoCodec");
 
     saveBtn.addEventListener('click', async function() {
         if (blockDemoSettingsChange()) return;
@@ -1389,6 +1413,13 @@ def handle_request():
         rtp_port_end = request.form.get("sip_rtp_port_end", SIP_RTP_DEFAULT_PORT_END).strip()
         sip_codecs_order = request.form.get("sip_codecs_order", str(data.get("sip_codecs_order", "") or "")).strip()
         sip_codecs_enabled = request.form.get("sip_codecs_enabled", str(data.get("sip_codecs_enabled", "") or "")).strip()
+        video_order = video.codec_order(request.form.get("sip_video_codecs_order", data.get("sip_video_codecs_order")))
+        video_enabled = video.enabled_codecs(request.form.get("sip_video_codecs_enabled", data.get("sip_video_codecs_enabled")))
+        video_settings = {
+            "sip_video_codecs_order": ",".join(video_order),
+            "sip_video_codecs_enabled": ",".join(codec for codec in video_order if codec in video_enabled),
+            "sip_video_require_both": "1" if request.form.get("sip_video_require_both") else "0",
+        }
         block_scanners = normalize_toggle_value(request.form.get(SIP_BLOCK_SCANNERS_SETTING, data.get(SIP_BLOCK_SCANNERS_SETTING, "1")), default="1")
         intrusion_prevention = normalize_toggle_value(request.form.get(SIP_INTRUSION_PREVENTION_SETTING, data.get(SIP_INTRUSION_PREVENTION_SETTING, "1")), default="1")
         platform_optimizations = normalize_toggle_value(request.form.get(PLATFORM_OPTIMIZATIONS_SETTING), default="0")
@@ -1471,6 +1502,7 @@ def handle_request():
                     "sip_rtp_port_end": rtp_port_end,
                     "sip_codecs_order": sip_codecs_order,
                     "sip_codecs_enabled": sip_codecs_enabled,
+                    **video_settings,
                     SIP_BLOCK_SCANNERS_SETTING: block_scanners,
                     SIP_INTRUSION_PREVENTION_SETTING: intrusion_prevention,
                     PLATFORM_OPTIMIZATIONS_SETTING: platform_optimizations,
@@ -1511,6 +1543,8 @@ def handle_request():
         save_setting("sip_rtp_port_end", rtp_port_end, "SIP RTP port range end")
         save_setting("sip_codecs_order", sip_codecs_order, "SIP codec priority order")
         save_setting("sip_codecs_enabled", sip_codecs_enabled, "Enabled SIP codecs")
+        for key, value in video_settings.items():
+            save_setting(key, value, "")
         save_setting(PLATFORM_OPTIMIZATIONS_SETTING, platform_optimizations, "Enable platform-specific optimizations (0/1)")
         save_setting(SIP_BLOCK_SCANNERS_SETTING, block_scanners, "WARNING!!! Disabling this setting WILL compromise the security of this server, especially if the SIP port is exposed to WAN. There's usually no reason to disable this in production. The Open Paging Server project is NOT responsible for any financial loss caused by abuse of telephone service by malicious bots. CONTINUE AT YOUR OWN RISK!!!")
         save_setting(

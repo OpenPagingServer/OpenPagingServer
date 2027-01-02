@@ -4,7 +4,7 @@ import time
 from array import array
 from collections import deque
 
-from sip import moh
+from sip import moh, video
 from sip.codec import decode_sip_rtp_payload, _ulaw_to_pcm16_bytes, _pcm16_to_ulaw_bytes
 from srv import print_developer_log
 
@@ -133,6 +133,9 @@ def session_type(base, server, argument, speaker_caller=None):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.signal = None
+            self.incoming_video = None
+            self.video_leg = None
+            self.video_require_both = False
             self.direct_offer = None
             self.direct_target = None
             self.on_answer = None
@@ -229,6 +232,7 @@ def session_type(base, server, argument, speaker_caller=None):
                         str(key), username, custom_headers=speaker_headers(method, mute),
                         answer_timeout=45, cancel_event=self.stop_event, on_progress=self.progress,
                         direct_offer=offer, caller_identity=identity,
+                        incoming_video=self.incoming_video, video_require_both=self.video_require_both,
                     )
 
                 call = dial_peer(self.direct_offer)
@@ -258,6 +262,14 @@ def session_type(base, server, argument, speaker_caller=None):
             for payload in receive(call):
                 audio.push(call.negotiated_codec, payload)
             return audio.pop()
+
+        def video_legs(self):
+            with self.lock:
+                if self.direct_target or self.caller_held:
+                    return []
+                peers = [peer.video_leg for peer in (self.participants or self.early).copy()
+                         if not getattr(peer, "on_hold", False) and not getattr(peer, "direct_offer", None)]
+                return [self.video_leg, *peers]
 
         def conference(self):
             from sip.triggers.paging import get_ringback_frame
@@ -336,10 +348,19 @@ def session_type(base, server, argument, speaker_caller=None):
                     server.send_outbound_rtp_frame(call, payload)
                 yield inbound
 
+        def stop(self):
+            super().stop()
+            if self.video_leg:
+                self.video_leg.close()
+
         def run(self):
+            if self.video_leg:
+                video.start_relay(self.stop_event, self.video_legs)
             try:
                 super().run()
             finally:
+                if self.video_leg:
+                    self.video_leg.close()
                 with self.lock:
                     self.stop_event.set()
                     calls = [*self.joined, *self.participants]

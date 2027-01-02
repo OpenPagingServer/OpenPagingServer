@@ -7,7 +7,7 @@
 </p>
 
 ### Open Paging Server is a free & open source public address, bell, and mass notification system that runs on existing VoIP infrastructure
-Open Paging Server can be used standalone or integrated via SIP with any PBX, Unified Communications stack, or service provider. It has a comprehensive endpoint ecosystem of official and third-party endpoint modules to support thousands of models of endpoints.
+Open Paging Server can be used standalone or integrated via SIP with any PBX, Unified Communications stack, or service provider. It supports SIP and Multicast paging and endpoint modules to add additional protocols.
 Open Paging Server is written in Python. Allowing for great flexibility, quick deployment, and support for many systems.
 
 ### Features:

@@ -871,7 +871,8 @@ def seed_defaults(cursor, webserver_http_port, insecure_sip_port, fresh_install=
     )
 
 
-def write_config(db_password):
+def write_config(db_password, web_port):
+    freepbx = str(os.getenv("FREEPBX", "")).lower() == "true"
     env_file = f"""DB_HOST='127.0.0.1'
 DB_USER='{DATABASE_USER}'
 DB_PASS={sql_string(db_password)}
@@ -883,6 +884,8 @@ API_REVERSE_PROXY_ALLOWED=127.0.0.1
 DEMO_MODE=false
 DEV_MODE=false
 WEB_HOST=0.0.0.0
+FREEPBX={str(freepbx).lower()}
+OPS_INSTALL_WEB_PORT={web_port}
 
 """
 
@@ -926,7 +929,7 @@ def main():
         seed_defaults(cursor, webserver_http_port, insecure_sip_port, fresh_install)
 
         conn.commit()
-        write_config(db_password)
+        write_config(db_password, webserver_http_port)
         install_project_root_ca()
         print("Database initialized successfully")
     except mysql.connector.Error as exc:

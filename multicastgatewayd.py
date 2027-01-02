@@ -83,6 +83,9 @@ def require_crypto():
 
 
 def default_ops_key_path():
+    configured_path = os.getenv("OPS_MULTICAST_GATEWAY_KEY_PATH")
+    if configured_path:
+        return Path(configured_path)
     if os.name == "nt":
         return BASE_DIR / "runtime" / ".mg.key"
     return Path("/etc/openpagingserver/.mg.key")

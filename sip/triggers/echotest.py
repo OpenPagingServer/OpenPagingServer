@@ -1,4 +1,4 @@
-from audio_utils import EchoRTPSession
+from sip.audio_utils import EchoRTPSession
 
 trigger_name = "#echotest"
 

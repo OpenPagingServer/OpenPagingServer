@@ -236,7 +236,11 @@ def handle_request():
                 status_html = f'<div class="endpoint-status">{endpoint_status_indicator(endpoint, status_class)}<span>{status_text}</span></div>'
             edit_href = "javascript:openDemoModePopup('manage-endpoints')" if demo else f"/admin/edit-endpoint?{h(query)}"
             delete_href = "javascript:openDemoModePopup('manage-endpoints')" if demo else f"/admin/delete-endpoint?{h(query)}"
-            delete_action = "" if managed_by else (
+            read_only = bool(endpoint.get("read_only"))
+            edit_action = "" if read_only else (
+                f'<a class="icon-action" href="{edit_href}" title="Edit"><i class="fa-solid fa-pen-to-square"></i></a>'
+            )
+            delete_action = "" if managed_by or read_only else (
                 f'<a class="icon-action delete" href="{delete_href}" title="Delete"><i class="fa-solid fa-trash"></i></a>'
             )
             rendered_rows.append(
@@ -250,7 +254,7 @@ def handle_request():
                             </div>
                         </div>
                         <div class="endpoint-actions">
-                            <a class="icon-action" href="{edit_href}" title="Edit"><i class="fa-solid fa-pen-to-square"></i></a>
+                            {edit_action}
                             {delete_action}
                         </div>
                     </li>"""

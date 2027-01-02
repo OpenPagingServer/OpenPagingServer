@@ -2,10 +2,12 @@
 
 import mimetypes
 
+from sip.video import FILE_FORMATS as VIDEO_FORMATS
+
 from srv.web.app import *
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
-ALLOWED_EXTS = {"txt", "jpg", "png", "bmp", "wav", "mp3"}
+ALLOWED_EXTS = {"txt", "jpg", "png", "bmp", "wav", "mp3"} | {ext[1:] for ext in VIDEO_FORMATS}
 
 ASSETS_STYLE = r"""
 body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#F8FAFD; height:100%; color:#202124; }
@@ -233,6 +235,15 @@ def asset_kind(path, name):
         has_frame = len(sample) >= 2 and sample[0] == 0xFF and (sample[1] & 0xE0) == 0xE0
         if sample.startswith(b"ID3") or has_frame:
             return "audio"
+    if "." + ext in VIDEO_FORMATS:
+        import av
+
+        try:
+            with av.open(str(path), options={"protocol_whitelist": "file"}, format=VIDEO_FORMATS["." + ext]) as source:
+                if source.streams.video:
+                    return "video"
+        except (ValueError, av.FFmpegError):
+            pass
     if ext == "txt" and looks_like_text(path):
         return "text"
     return "unsupported"
@@ -240,7 +251,7 @@ def asset_kind(path, name):
 
 def validate_asset_file(path, name):
     if asset_ext(name) not in ALLOWED_EXTS:
-        return "Only txt, jpg, png, bmp, wav, and mp3 files are allowed."
+        return "File type is not supported."
     if not path.is_file() or path.stat().st_size > MAX_UPLOAD_BYTES:
         return f"File is missing or too large. Current upload limit is {format_bytes(MAX_UPLOAD_BYTES)}."
     if asset_kind(path, name) == "unsupported":
@@ -318,6 +329,9 @@ def render_asset_card(asset, demo=False):
     elif asset["kind"] == "audio":
         preview = f'<audio controls src="{h(raw_url)}"></audio>'
         icon = "music"
+    elif asset["kind"] == "video":
+        preview = '<i class="fa-solid fa-video"></i>'
+        icon = "video"
     elif asset["kind"] == "text":
         preview = '<i class="fa-solid fa-file-lines"></i>'
         icon = "file-lines"
@@ -393,7 +407,7 @@ def handle_request():
         if not path.is_file():
             abort(404)
         kind = asset_kind(path, path.name)
-        if kind not in {"image", "audio", "text"}:
+        if kind not in {"image", "audio", "video", "text"}:
             abort(415)
         if not user_can_access_asset(user, path.name):
             abort(403)
@@ -529,7 +543,7 @@ def handle_request():
                     <div style="margin-top:10px;">Choose an asset to upload</div>
                     {"" if can_view_existing else '<div class="muted" style="margin-top:10px;">You will have temporary access to assets you upload for up to 48 hours. Add them where necessary within that timeframe.</div>'}
                     <div class="muted" style="margin-top:6px;">Allowed: txt, jpg, png, bmp, wav, mp3. Limit: {h(format_bytes(MAX_UPLOAD_BYTES))}.</div>
-                    <input class="control" type="file" name="asset_file" accept=".txt,.jpg,.png,.bmp,.wav,.mp3,text/plain,image/jpeg,image/png,image/bmp,audio/wav,audio/mpeg" required>
+                    <input class="control" type="file" name="asset_file" accept=".txt,.jpg,.png,.bmp,.wav,.mp3,.mp4,.m4v,.mov,.webm,.mkv,.avi,text/plain,image/jpeg,image/png,image/bmp,audio/wav,audio/mpeg" required>
                 </div>
             </div>
             <div class="modal-actions">

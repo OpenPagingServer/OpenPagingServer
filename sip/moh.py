@@ -67,9 +67,12 @@ def from_form(form, current):
     return encoded
 
 
-def decode(path):
+def decode(path, file_format=None):
     import av
-    with av.open(str(path), options={"protocol_whitelist": "file"}, format=path.suffix[1:].lower()) as source:
+    file_format = file_format or path.suffix[1:].lower()
+    with av.open(str(path), options={"protocol_whitelist": "file"}, format=file_format) as source:
+        if not source.streams.audio:
+            return
         resampler = av.AudioResampler(format="s16", layout="mono", rate=8000)
         pending = bytearray()
         for frame in source.decode(audio=0):

@@ -320,6 +320,29 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+### Additional declared packages
+
+The linked projects provide license texts and attribution notices. See the
+installed distribution for notices specific to its release and bundled libraries.
+
+| Package | License | Upstream |
+| --- | --- | --- |
+| psutil | BSD 3-Clause | [psutil](https://github.com/giampaolo/psutil) |
+| google-auth (with the Requests extra) | Apache License 2.0 | [Google Auth Library for Python](https://github.com/googleapis/google-auth-library-python) |
+| gssapi | ISC | [Python-GSSAPI](https://github.com/pythongssapi/python-gssapi) |
+| opentype-sanitizer | BSD-style | [Python distribution](https://github.com/fonttools/ots-python), [OpenType Sanitizer](https://github.com/khaledhosny/ots) |
+| markdown-it-py | MIT | [markdown-it-py](https://github.com/executablebooks/markdown-it-py) |
+| Pillow | MIT-CMU | [Pillow](https://github.com/python-pillow/Pillow/blob/main/LICENSE) |
+| ReportLab | BSD | [ReportLab package](https://pypi.org/project/reportlab/) |
+| cryptography | Apache License 2.0 or BSD 3-Clause | [cryptography](https://github.com/pyca/cryptography) |
+| webauthn | BSD 3-Clause | [py_webauthn](https://github.com/duo-labs/py_webauthn) |
+| wasmtime | Apache License 2.0 with LLVM exception | [Wasmtime Python bindings](https://github.com/bytecodealliance/wasmtime-py), [Wasmtime runtime](https://github.com/bytecodealliance/wasmtime) |
+| PyUSB | BSD 3-Clause | [PyUSB](https://github.com/pyusb/pyusb) |
+| regex | Apache License 2.0 and CNRI Python License | [regex](https://github.com/mrabarnett/mrab-regex) |
+| tzdata (Windows) | Apache License 2.0 for the Python package, with separate notices for IANA data | [Python tzdata](https://github.com/python/tzdata), [IANA Time Zone Database](https://www.iana.org/time-zones) |
+| convertdate | MIT | [convertdate](https://github.com/fitnr/convertdate) |
+| python-dateutil | BSD 3-Clause, with Apache License 2.0 also available for dual-licensed contributions | [python-dateutil](https://github.com/dateutil/dateutil) |
+
 ## Runtime dependency acknowledgments
 
 The Python resolver installs additional runtime packages for the declared
@@ -395,8 +418,7 @@ section, with the package-specific copyright notice above.
 
 ### Authlib runtime dependencies
 
-* cryptography — dual licensed under Apache License 2.0 or BSD 3-Clause:
-  https://github.com/pyca/cryptography
+* cryptography is also listed under declared Python dependencies.
 * joserfc — BSD 3-Clause, Copyright (c) Hsiaoming Yang:
   https://github.com/authlib/joserfc
 
@@ -426,6 +448,22 @@ lxml and xmlsec may link to libxml2, libxslt, and XML Security Library
 components. Their installed distribution and linked-library notices remain
 authoritative for the selected platform and release.
 
+### Additional Python runtime dependencies
+
+| Used by | Packages and upstream license notices |
+| --- | --- |
+| google-auth and webauthn | [pyasn1-modules](https://github.com/pyasn1/pyasn1-modules). Both packages also use dependencies acknowledged elsewhere in this file. |
+| google-auth, depending on release | [cachetools](https://github.com/tkem/cachetools) and [rsa](https://github.com/sybrenstuvel/python-rsa) |
+| google-auth Requests extra | [Requests](https://github.com/psf/requests) and its dependencies [certifi](https://github.com/certifi/python-certifi), [charset-normalizer](https://github.com/jawah/charset_normalizer), [idna](https://github.com/kjd/idna), and [urllib3](https://github.com/urllib3/urllib3) |
+| webauthn | [cbor2](https://github.com/agronholm/cbor2) and [pyOpenSSL](https://github.com/pyca/pyopenssl) |
+| gssapi | [decorator](https://github.com/micheles/decorator) |
+| markdown-it-py | [Python mdurl](https://github.com/executablebooks/mdurl) |
+| ReportLab | Pillow and charset-normalizer, listed above |
+| convertdate | [PyMeeus](https://github.com/architest/pymeeus) |
+| python-dateutil 2.x | [six](https://github.com/benjaminp/six) |
+| wasmtime, depending on release and Python version | [importlib-resources](https://github.com/python/importlib_resources) and its conditional dependency [zipp](https://github.com/jaraco/zipp) |
+| cryptography and pyOpenSSL, depending on Python version | [typing-extensions](https://github.com/python/typing_extensions) |
+
 ## Browser-side components
 
 ### Font Awesome Free 6.4.0
@@ -434,8 +472,10 @@ Source and license: https://github.com/FortAwesome/Font-Awesome/tree/6.x
 
 Copyright Fonticons, Inc. https://fontawesome.com
 
-The application loads Font Awesome Free 6.4.0 from cdnjs. Font Awesome Free's
-license applies as follows:
+The application serves bundled Font Awesome Free assets and also loads version
+6.4.0 from cdnjs on some pages. The bundled
+[Font Awesome license](srv/web/assets/fontawesome/LICENSE.txt) covers the local
+assets. Font Awesome Free's licenses are listed below.
 
 * Icons: Creative Commons Attribution 4.0 International
   (https://creativecommons.org/licenses/by/4.0/)
@@ -480,12 +520,44 @@ The error pages request Roboto from Google Fonts. Roboto is licensed under
 the Apache License 2.0. The complete text is available at
 https://www.apache.org/licenses/LICENSE-2.0.
 
+The bundled Roboto fonts are credited to the Roboto Project Authors and come
+with the [SIL Open Font License 1.1](srv/web/assets/roboto/OFL.txt).
+
+### Message Markdown editor
+
+The bundled editor uses [ProseMirror](https://prosemirror.net/) and
+[markdown-it](https://github.com/markdown-it/markdown-it). Its dependencies
+include the ProseMirror commands, history, input rules, keymap, Markdown, model,
+schema list, state, transform, and view packages, as well as argparse, entities,
+linkify-it, mdurl, orderedmap, punycode.js, rope-sequence, uc.micro, and w3c-keyname.
+The [editor's third-party notices](srv/web/markdown/THIRD-PARTY-LICENSES.txt)
+list the bundled versions and reproduce their license terms.
+
 ## Optional open-source runtime components
 
 These programs are not installed by this repository's Python dependency
 manifests, but Open Paging Server can detect, invoke, build against, or
 interoperate with them. A distributor that bundles any of them must include
 the notices and license text from the exact build being distributed.
+
+### Optional Python packages
+
+| Package | Server use | License and upstream |
+| --- | --- | --- |
+| bcrypt | SIP password verification | Apache License 2.0 ([bcrypt](https://github.com/pyca/bcrypt)) |
+| dnspython | SIP DNS resolution and diagnostics | ISC ([dnspython](https://github.com/rthalley/dnspython)) |
+| gpiod | Linux GPIO input | LGPL 2.1 or later ([libgpiod Python bindings](https://pypi.org/project/gpiod/)) |
+
+### Native libraries and system utilities
+
+| Component | Server use | Upstream |
+| --- | --- | --- |
+| libusb 1.0 | USB backend for server plugins | [libusb](https://github.com/libusb/libusb) |
+| GSSAPI implementations such as MIT Kerberos | Native backend for Python-GSSAPI | [MIT Kerberos](https://web.mit.edu/kerberos/) |
+| Fontconfig | System font discovery and cache management | [Fontconfig](https://gitlab.freedesktop.org/fontconfig/fontconfig) |
+| ALSA utilities | Mixer control, playback, and recording on Linux | [alsa-utils](https://github.com/alsa-project/alsa-utils) |
+| systemd | Linux service and clock management | [systemd](https://github.com/systemd/systemd) |
+| chrony | Time synchronization status through chronyc | [chrony](https://chrony-project.org/) |
 
 ### FFmpeg
 

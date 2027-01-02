@@ -15,6 +15,7 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
+from sip.video import start_relay
 from sip.codec import (
     SIP_CODEC_PAYLOADS, _pcm16_to_ulaw_bytes, _ulaw_to_pcm16_bytes,
     decode_sip_rtp_payload, encode_sip_rtp_payload,
@@ -395,6 +396,7 @@ class TransparentSession:
         self.outbound = outbound
         self.socket = inbound_socket
         self.legs = legs
+        self.video_leg = None
         self.recording = recording
         self.tone_enabled = tone_enabled
         self.stopped = threading.Event()
@@ -427,6 +429,8 @@ class TransparentSession:
         if not self.stopped.is_set() and self.thread is None:
             if self.answer_timer is not None:
                 self.answer_timer.cancel()
+            if self.video_leg and self.outbound.video_leg:
+                start_relay(self.stopped, lambda: [self.video_leg, self.outbound.video_leg] if self.legs else [])
             self.thread = threading.Thread(target=self.run, daemon=True)
             self.thread.start()
 
@@ -436,6 +440,8 @@ class TransparentSession:
             if self.answer_timer is not None:
                 self.answer_timer.cancel()
             self.socket.close()
+            if self.video_leg:
+                self.video_leg.close()
             self.server.finish_outbound_call(self.outbound.call_id)
             if self.thread is None and self.recording is not None:
                 self.recording.close()

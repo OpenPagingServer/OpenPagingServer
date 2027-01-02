@@ -5,6 +5,7 @@ import pymysql
 from dotenv import load_dotenv
 from pathlib import Path
 from ipaddress import ip_network, ip_address
+from srv import freepbx
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
@@ -53,6 +54,9 @@ def get_password_for_user(username):
 
 
 def passwords_for_user(username):
+    trunk = freepbx.virtual_trunk()
+    if trunk and username == trunk["username"]:
+        return [trunk["password"]], trunk["ipaddr"]
     conn = connect_db()
     try:
         with conn.cursor(pymysql.cursors.DictCursor) as cur:

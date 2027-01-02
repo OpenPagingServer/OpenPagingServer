@@ -11,6 +11,33 @@ Open Paging Server is a free & open source public address, bell, and mass notifi
 ### What is it programmed in?
 Open Paging Server's is written in Python.
 
+## Building the Windows executable
+
+From the repository root on Windows, run these commands in a Python virtual environment.
+
+```powershell
+python -m pip install -r requirements.txt PyInstaller
+python -m PyInstaller --noconfirm openpagingserver-windows.spec
+```
+
+Keep the `dist/OpenPagingServer` directory together when moving the build. Place the server `.env` beside `OpenPagingServer.exe` and configure it to use an initialized MariaDB or MySQL database. Launch `OpenPagingServer.exe` to start the server and its workers.
+
+## Building the Linux executable
+
+On Debian 13, install the build dependencies and run PyInstaller from the repository root.
+
+```sh
+sudo apt-get install --no-install-recommends libpython3.13 libusb-1.0-0 python3-gssapi python3-venv tzdata
+python3 -m venv --system-site-packages .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt PyInstaller
+python -m PyInstaller --noconfirm openpagingserver-linux.spec
+```
+
+The virtual environment uses Debian's prebuilt Kerberos bindings. Keep the `dist/OpenPagingServer` directory together and place the server `.env` next to its `OpenPagingServer` executable. Configure an initialized MariaDB or MySQL database before starting it. The Linux bundle uses the host's `tzdata`. Build on the oldest Linux release you intend to support so the bundle can use that release's glibc.
+
+For an unprivileged deployment, set `OPS_ENDPOINT_IPC_SOCKET_PATH` and `OPS_MULTICAST_GATEWAY_KEY_PATH` in `.env` to absolute paths in directories the service user owns. The defaults are `/run/openpagingserver/endpointmodules.sock` and `/etc/openpagingserver/.mg.key`. TFTP phone provisioning requires permission to bind UDP 69.
+
 ## How do I get involved and contribute?
 Our community is mainly on [Discord](https://discord.openpagingserver.org), and we will also expand to more places in the future.
 
@@ -20,6 +47,7 @@ Becoming an active contributor is as easy as submitting a pull request on the pr
 As an open-source project, support is provided by the community in the Discord server. At this time, Open Paging Server does not offer commercial support services.
 
 The [Open Paging Server Online Documentation](https://docs.openpagingserver.org/) may include answers to your questions.
+
 
 ## Reporting bugs or requests 
 > [!WARNING]
@@ -36,39 +64,9 @@ Please provide as much context as possible. Including how you found the bug and 
 1. You must have be the author or have the right to use the content.
 1. By contributing, you agree that the content you contribute will be provided under the Open Paging Server project's license (GPL 2.0).
 
-## Plugin dashboard widgets
+## AI Agents
+Guidlines for use of AI agents are defined in AGENTS.md for both users reading them and AI agents working on this repository. PRs made with agents that violate these guidelines will be rejected.
 
-Plugins using API 1 can declare dashboard widgets in `manifest.xml`. Widgets appear in the dashboard's Add widget menu for signed-in users with access to the enabled plugin. Each user can add, move, resize, rename and remove them from their personal layout.
-
-```xml
-<user-permissions>
-    <permission id="view-status" label="View service status" />
-</user-permissions>
-<widgets>
-    <widget id="status" title="Service status" roles="admin user" permission="view-status" />
-</widgets>
-```
-
-The `id` must be unique within the plugin's widgets. The `roles` attribute defaults to `admin`, and the optional `permission` must refer to a declared plugin user permission. Administrators have access to all widgets in enabled plugins. A plugin may declare widgets without declaring pages.
-
-When a widget is displayed, the host invokes `ops_handle` with a JSON event such as the following.
-
-```json
-{"widget":"status","method":"GET","fields":{},"user":{"role":"user","permissions":["view-status"]}}
-```
-
-Return a JSON object with any of the following fields.
-
-```json
-{
-  "summary": [{"label":"Service","value":"Online","detail":"Last check completed"}],
-  "paragraphs": ["All services are operational."],
-  "links": ["details"],
-  "refresh_seconds": 30
-}
-```
-
-The host renders summary cards and plain text, and resolves `links` to accessible plugin pages by their IDs. Widget requests use the same GET host operations and user permissions as plugin pages. The refresh interval defaults to 60 seconds and accepts whole numbers from 15 through 300. Removing a widget stops its refresh requests.
 
 ## Questions, Comments, Concerns? Contact the Open Paging Server project.
 

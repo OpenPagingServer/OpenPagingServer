@@ -66,11 +66,7 @@ def lin2ulaw(sample):
     return ~(sign | (exponent << 4) | mantissa) & 0xFF
 
 
-BEEP_CYCLE = bytearray()
-for i in range(8):
-    value = int(math.sin(2 * math.pi * i / 8) * 16000)
-    BEEP_CYCLE.append(lin2ulaw(value))
-BEEP_FRAME = bytes(BEEP_CYCLE * 20)
+BEEP_FRAME = bytes(lin2ulaw(int(math.sin(math.tau * i / 20) * 16000)) for i in range(20)) * 8
 SILENCE_FRAME = bytes([0xFF] * 160)
 
 

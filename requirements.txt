@@ -4,6 +4,7 @@ python-dotenv
 mysql-connector-python
 Flask>=3.1
 waitress
+websockets>=14,<17; platform_system == "Linux"
 argon2-cffi
 av
 miniaudio
@@ -11,7 +12,7 @@ ldap3
 authlib
 python3-saml
 google-auth[requests]
-gssapi
+gssapi; platform_system != "Windows"
 opentype-sanitizer
 markdown-it-py>=4,<5
 Pillow>=10

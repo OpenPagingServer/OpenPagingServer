@@ -102,6 +102,7 @@ from srv import (
     DASHBOARD_WARNING,
     PRODUCTION_WARNING,
     cleanup_old_debug_logs_if_disk_full,
+    configuration_directory,
     developer_mode_enabled,
     disk_usage_percentage,
     filter_developer_log,
@@ -131,6 +132,7 @@ from werkzeug.exceptions import HTTPException
 
 WEB_DIR = Path(__file__).resolve().parent
 BASE_DIR = WEB_DIR.parent.parent
+OOBE_TRIGGER_PATH = configuration_directory(BASE_DIR) / ".oobe"
 WEB_ROOT_DIR = BASE_DIR / "srv" / "web"
 WEB_PAGES_DIR = WEB_ROOT_DIR / "pages"
 WEB_STATIC_DIR = WEB_ROOT_DIR / "assets"
@@ -2083,7 +2085,7 @@ def fetch_login_history_rows(user_id, limit=50):
     if limit == "all":
         return query_all(
             """
-            SELECT id, auth_provider, session_id, session_type, ip, user_agent, login_time
+            SELECT id, auth_provider, session_type, ip, user_agent, login_time
             FROM loginhistory
             WHERE user_id=%s
             ORDER BY login_time DESC, id DESC
@@ -2096,7 +2098,7 @@ def fetch_login_history_rows(user_id, limit=50):
         numeric_limit = 50
     return query_all(
         """
-        SELECT id, auth_provider, session_id, session_type, ip, user_agent, login_time
+        SELECT id, auth_provider, session_type, ip, user_agent, login_time
         FROM loginhistory
         WHERE user_id=%s
         ORDER BY login_time DESC, id DESC

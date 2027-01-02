@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import re
+import runpy
 import secrets
 import shlex
 import shutil
@@ -18,9 +19,7 @@ from datetime import datetime
 import importlib.util
 from pathlib import Path
 
-from srv import developer_log_message
-
-import endpoints
+from srv import configuration_directory, developer_log_message
 from srv.bell_feature import read_bells_enabled
 
 try:
@@ -35,7 +34,10 @@ except Exception:
         return False
 
 BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
+FROZEN = getattr(sys, "frozen", False)
+if FROZEN:
+    sys.dont_write_bytecode = True
+load_dotenv(configuration_directory(BASE_DIR) / ".env")
 
 DB_HOST = os.getenv("DB_HOST")
 DB_USER = os.getenv("DB_USER")
@@ -43,7 +45,6 @@ DB_PASS = os.getenv("DB_PASS")
 DB_NAME = os.getenv("DB_NAME")
 
 MODULE_LOADER_PATH = BASE_DIR / "endpoints.py"
-MODULES_DIR = endpoints.MODULE_STORE_DIR
 
 loaded_modules = {}
 messaged_proc = None
@@ -88,6 +89,34 @@ def ensure_broadcast_shortmessage_schema():
         conn.close()
 
 
+WORKER_MODULES = {
+    "analyticsd": "analyticsd",
+    "belld": "belld",
+    "livepaged": "livepaged",
+    "messaged": "messaged",
+    "multicastgatewayd": "multicastgatewayd",
+    "plugins": "srv.plugins",
+    "webd": "webd",
+}
+
+
+def worker_command(worker):
+    module = WORKER_MODULES[worker]
+    if FROZEN:
+        return [sys.executable, "--worker", worker]
+    if worker == "plugins":
+        return [sys.executable, "-m", module]
+    script = BASE_DIR / f"{module}.py"
+    return [sys.executable, str(script)] if script.is_file() else None
+
+
+def start_worker(worker, **kwargs):
+    command = worker_command(worker)
+    if command:
+        return subprocess.Popen(command, cwd=BASE_DIR, **kwargs)
+    return None
+
+
 def sync_bell_worker():
     global belld_proc
     try:
@@ -97,9 +126,8 @@ def sync_bell_worker():
         return
     running = belld_proc is not None and belld_proc.poll() is None
     if enabled and not running:
-        path = BASE_DIR / "belld.py"
-        if path.is_file():
-            belld_proc = subprocess.Popen([sys.executable, str(path)], cwd=BASE_DIR)
+        belld_proc = start_worker("belld")
+        if belld_proc:
             core.log(f"bell scheduler worker started pid={belld_proc.pid}")
     elif not enabled and running:
         belld_proc.terminate()
@@ -150,10 +178,7 @@ def multicast_gateway_enabled():
 
 def start_analytics():
     global analytics_proc
-    analytics_path = BASE_DIR / "analyticsd.py"
     if analytics_proc and analytics_proc.poll() is None:
-        return
-    if not analytics_path.exists():
         return
 
     env = {
@@ -169,14 +194,14 @@ def start_analytics():
         "PYTHONUNBUFFERED": "1",
     }
     popen_kwargs = {
-        "cwd": BASE_DIR,
         "env": env,
         "close_fds": True,
     }
     if os.name == "posix":
         popen_kwargs["start_new_session"] = True
-    analytics_proc = subprocess.Popen([sys.executable, str(analytics_path)], **popen_kwargs)
-    core.log(f"analytics worker started pid={analytics_proc.pid}")
+    analytics_proc = start_worker("analyticsd", **popen_kwargs)
+    if analytics_proc:
+        core.log(f"analytics worker started pid={analytics_proc.pid}")
 
 
 def stop_analytics():
@@ -206,11 +231,13 @@ def db_enabled_modules():
 
 
 def discover_modules():
+    from endpoints import MODULE_STORE_DIR
+
     found = {}
-    if not MODULES_DIR.exists():
+    if not MODULE_STORE_DIR.exists():
         return found
 
-    for module_dir in MODULES_DIR.iterdir():
+    for module_dir in MODULE_STORE_DIR.iterdir():
         if not module_dir.is_dir():
             continue
 
@@ -265,6 +292,10 @@ def sync_modules():
 
 
 def load_endpoint_manager():
+    if FROZEN:
+        import endpoints
+
+        return endpoints
     spec = importlib.util.spec_from_file_location("endpoint_manager", MODULE_LOADER_PATH)
     if spec is None or spec.loader is None:
         return None
@@ -423,7 +454,7 @@ def _windows_running_python():
     script_path = str((BASE_DIR / "index.py").resolve()).replace("\\", "\\\\")
     ps_script = rf"""
 $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {{
-    $_.ProcessId -ne {os.getpid()} -and $_.CommandLine -and $_.CommandLine -like '*index.py*'
+    $_.ProcessId -ne {os.getpid()} -and $_.Name -match '^python(w|[0-9.]+)?\.exe$' -and $_.CommandLine -like '*index.py*'
 }} | Select-Object ProcessId, ExecutablePath, CommandLine
 $procs | ConvertTo-Json -Depth 4 -Compress
 """
@@ -489,6 +520,42 @@ def refuse_second_server_launch():
     return True
 
 
+def windows_server_mutex():
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_mutex = kernel32.CreateMutexW
+    create_mutex.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+    create_mutex.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+
+    handle = create_mutex(None, False, r"Global\OpenPagingServer")
+    error = ctypes.get_last_error()
+    if not handle:
+        raise ctypes.WinError(error)
+    if error == 183:
+        close_handle(handle)
+        return None
+    return lambda: close_handle(handle)
+
+
+def linux_server_lock():
+    import errno
+
+    lock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        lock.bind("\0openpagingserver.instance")
+    except OSError as exc:
+        lock.close()
+        if exc.errno == errno.EADDRINUSE:
+            return None
+        raise
+    return lock.close
+
+
 def gather_python_environment_from_interpreter(interpreter):
     if Path(interpreter).resolve() == Path(sys.executable).resolve():
         try:
@@ -536,6 +603,9 @@ def gather_python_environment_from_interpreter(interpreter):
 
 
 def choose_python_environment():
+    if FROZEN:
+        return sys.executable, gather_python_environment_from_interpreter(sys.executable)
+
     preferred_python = os.getenv("OPS_DEBUG_REPORT_PYTHON", "").strip()
     if preferred_python and Path(preferred_python).exists():
         info = gather_python_environment_from_interpreter(preferred_python)
@@ -899,6 +969,8 @@ def truthy_setting(value):
 
 
 def read_endpoint_modules():
+    import endpoints
+
     discovered = {}
     for module_name, package in endpoints.discover_endpoint_packages(extract_if_trusted=False).items():
         manifest = package.get("manifest") or {}
@@ -1137,30 +1209,27 @@ def handle_debug_report():
 
 
 def shutdown(sig, frame):
-    global messaged_proc, livepaged_proc, belld_proc, webd_proc, multicastgateway_proc, endpoint_manager
+    raise SystemExit(0)
+
+
+def stop_server():
     if endpoint_manager and hasattr(endpoint_manager, "shutdown_all"):
         endpoint_manager.shutdown_all()
 
     for mid in list(loaded_modules.keys()):
         unload_module(mid)
 
-    if messaged_proc:
-        messaged_proc.terminate()
-
-    if livepaged_proc:
-        livepaged_proc.terminate()
-
-    if belld_proc:
-        belld_proc.terminate()
-
-    if scheduled_plugins_proc:
-        scheduled_plugins_proc.terminate()
-
-    if webd_proc:
-        webd_proc.terminate()
-
-    if multicastgateway_proc:
-        multicastgateway_proc.terminate()
+    workers = (messaged_proc, livepaged_proc, belld_proc, scheduled_plugins_proc, webd_proc, multicastgateway_proc)
+    for worker in workers:
+        if worker and worker.poll() is None:
+            worker.terminate()
+    for worker in workers:
+        if worker:
+            try:
+                worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait()
 
     stop_analytics()
 
@@ -1170,20 +1239,20 @@ def shutdown(sig, frame):
         except Exception:
             pass
 
-    sys.exit(0)
-
 
 def main():
-    global messaged_proc, livepaged_proc, belld_proc, webd_proc, multicastgateway_proc, endpoint_manager, sip_server
+    global messaged_proc, livepaged_proc, webd_proc, multicastgateway_proc, endpoint_manager, sip_server
     global scheduled_plugins_proc
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
+    if os.name == "nt":
+        signal.signal(signal.SIGBREAK, shutdown)
 
     if all([DB_HOST, DB_USER, DB_NAME]):
         ensure_broadcast_shortmessage_schema()
 
     import sip.index as sip_module
-    from srv import plugin_sip, plugin_sound
+    from srv import freepbx, plugin_sip, plugin_sound
 
     plugin_sip.runtime_token = secrets.token_urlsafe(32)
     plugin_sound.runtime_token = secrets.token_urlsafe(32)
@@ -1193,31 +1262,29 @@ def main():
     endpoint_manager = load_endpoint_manager()
     if endpoint_manager and hasattr(endpoint_manager, "init"):
         endpoint_manager.init(core)
+    freepbx.start(get_db_connection, core.log)
 
-    messaged_path = BASE_DIR / "messaged.py"
-    if messaged_path.exists():
-        messaged_proc = subprocess.Popen([sys.executable, str(messaged_path)], cwd=BASE_DIR)
+    messaged_proc = start_worker("messaged")
+    if messaged_proc:
         core.log(f"message worker started pid={messaged_proc.pid}")
 
-    livepaged_path = BASE_DIR / "livepaged.py"
-    if livepaged_path.exists():
-        livepaged_proc = subprocess.Popen([sys.executable, str(livepaged_path)], cwd=BASE_DIR)
+    livepaged_proc = start_worker("livepaged")
+    if livepaged_proc:
         core.log(f"live paging websocket worker started pid={livepaged_proc.pid}")
 
     sync_bell_worker()
-    scheduled_plugins_proc = subprocess.Popen([sys.executable, "-m", "srv.plugins"], cwd=BASE_DIR)
+    scheduled_plugins_proc = start_worker("plugins")
 
-    webd_path = BASE_DIR / "webd.py"
-    if webd_path.exists():
-        web_env = {**os.environ, plugin_sip.TOKEN_ENV: plugin_sip.runtime_token,
-                   plugin_sound.TOKEN_ENV: plugin_sound.runtime_token}
-        webd_proc = subprocess.Popen([sys.executable, str(webd_path)], cwd=BASE_DIR, env=web_env)
+    web_env = {**os.environ, plugin_sip.TOKEN_ENV: plugin_sip.runtime_token,
+               plugin_sound.TOKEN_ENV: plugin_sound.runtime_token}
+    webd_proc = start_worker("webd", env=web_env)
+    if webd_proc:
         core.log(f"web worker started pid={webd_proc.pid}")
 
-    multicastgateway_path = BASE_DIR / "multicastgatewayd.py"
-    if multicastgateway_path.exists() and multicast_gateway_enabled():
-        multicastgateway_proc = subprocess.Popen([sys.executable, str(multicastgateway_path)], cwd=BASE_DIR)
-        core.log(f"multicast gateway worker started pid={multicastgateway_proc.pid}")
+    if multicast_gateway_enabled():
+        multicastgateway_proc = start_worker("multicastgatewayd")
+        if multicastgateway_proc:
+            core.log(f"multicast gateway worker started pid={multicastgateway_proc.pid}")
 
     sip_server.start()
     core.log("SIP server started")
@@ -1234,10 +1301,45 @@ def main():
         time.sleep(5)
 
 
-if __name__ == "__main__":
+def run():
+    if sys.argv[1:2] == ["--worker"]:
+        if len(sys.argv) < 3 or sys.argv[2] not in WORKER_MODULES:
+            raise SystemExit("Unknown Open Paging Server worker")
+        module = WORKER_MODULES[sys.argv[2]]
+        del sys.argv[1:3]
+        runpy.run_module(module, run_name="__main__", alter_sys=True)
+        return 0
+
     if "--debug-report" in sys.argv or "-Dr" in sys.argv:
-        maybe_rerun_debug_report_in_dotvenv()
-        raise SystemExit(handle_debug_report())
-    if refuse_second_server_launch():
-        raise SystemExit(0)
-    main()
+        if not FROZEN:
+            maybe_rerun_debug_report_in_dotvenv()
+        return handle_debug_report()
+
+    release_lock = None
+    if os.name == "nt":
+        acquire_lock = windows_server_mutex
+    elif sys.platform.startswith("linux"):
+        acquire_lock = linux_server_lock
+    else:
+        acquire_lock = None
+
+    if acquire_lock:
+        release_lock = acquire_lock()
+        if release_lock is None:
+            print(already_running_message())
+            return 0
+    elif refuse_second_server_launch():
+        return 0
+
+    try:
+        main()
+    finally:
+        try:
+            stop_server()
+        finally:
+            if release_lock:
+                release_lock()
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())

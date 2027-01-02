@@ -41,6 +41,12 @@ html[data-theme="dark"] .marketplace {
 .marketplace p { margin: 0; overflow-wrap: anywhere; }
 .marketplace a { color: var(--market-accent); }
 .marketplace :focus-visible { outline: 2px solid var(--ops-accent); outline-offset: 3px; }
+.market-catalog-header { margin-bottom: 1.25rem; }
+#content .market-catalog-header h1 { margin: 0; }
+.marketplace .market-updates {
+    margin-inline-start: auto;
+    color: var(--ops-on-accent);
+}
 .marketplace button {
     background: var(--ops-accent);
     color: var(--ops-on-accent);

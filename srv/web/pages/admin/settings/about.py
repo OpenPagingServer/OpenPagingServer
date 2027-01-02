@@ -6,6 +6,7 @@ import subprocess
 import urllib.request
 
 from srv.web.app import *
+from srv.freepbx import enabled as freepbx_enabled
 from srv.web.pages.admin.settings.common import settings_page
 
 
@@ -274,8 +275,10 @@ def handle_request():
     <div id="about" class="tab-content active">
         {about_logo}
         <p>Open Paging Server{(" " + h(version)) if version else ""}</p>
+        {"<p>Server installed alongside FreePBX</p>" if freepbx_enabled() else ""}
         <p>Open Paging Server is licensed under the GNU General Public License v2.0. Third-party components, modules, and software used by Open Paging Server are subject to their own licenses. <a href="/admin/settings/acknowledgments" target="_blank" rel="noopener noreferrer">Acknowledgments</a></p>
         <p>Open Paging Server is provided "as is" without any warranties, express or implied, including but not limited to fitness for a particular purpose or non-infringement.</p>
+        <p>©2027 Open Paging Server Project Maintainers & Contributors</p>
         <div class="info-card">
             <h2>Hardware & OS</h2>
             <div class="info-row"><span class="info-label">Hostname</span><span>{h(hostname)}</span></div>

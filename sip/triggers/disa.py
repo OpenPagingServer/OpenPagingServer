@@ -2,8 +2,8 @@ import math
 import re
 import time
 
-from audio_utils import generate_wav, linear2ulaw
-from rtp import RTPSession
+from sip.audio_utils import generate_wav, linear2ulaw
+from sip.rtp import RTPSession
 from sip.routes import accepts_prefix, matches
 
 

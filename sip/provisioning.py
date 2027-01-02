@@ -715,8 +715,7 @@ def fetch(connect, path, peer, head=False, web_root=None):
                 row["profile_url_base"] = profile_base if shared else f"{profile_base}{token}/"
         row["push_secret"] = row["push_secret"] or secrets.token_hex(16)
         if uses_dial_patterns(template):
-            legacy_limit = 2048 if ref["prov_template"] == "prov_cisco_3pcc" else None
-            max_size = template.get("dial_pattern_limit", legacy_limit)
+            max_size = template.get("dial_pattern_limit")
             row["dial_patterns"] = console_dial_patterns(db, row, max_size)
         generated = {}
         now = time.time()
@@ -918,6 +917,14 @@ def provisioning_registrations(server):
         return {username for username in server.registration_peers if server.registrations.get(username, 0) > now}
 
 
+def sync_device(server, template, username):
+    handler = template.get("sync_device")
+    if handler is not None:
+        handler(server, username)
+    else:
+        server.notify_check_sync(username, template.get("sync_event", "check-sync"))
+
+
 def sync_dialplans(server):
     online = provisioning_registrations(server)
     if not online:
@@ -948,12 +955,12 @@ def sync_dialplans(server):
         try:
             template = providers.get(provider, {})
             if template.get("check_sync"):
-                server.notify_check_sync(username, template.get("sync_event", "check-sync"))
+                sync_device(server, template, username)
         except (ValueError, OSError):
             logging.warning("Could not send dialplan check-sync to device %s", key)
 
 
-def request_sync(key):
+def request_sync(key, *, device_action=None):
     from endpoints import connect_endpoint_ipc, recv_line
     from srv.plugin_sip import TOKEN_ENV
     token = os.getenv(TOKEN_ENV)
@@ -961,7 +968,8 @@ def request_sync(key):
         raise ValueError("SIP runtime unavailable.")
     try:
         with connect_endpoint_ipc(timeout=5) as conn:
-            conn.sendall(f"PROVISION_SYNC {token} {int(key)}\n".encode())
+            operation = f" {device_action}" if device_action else ""
+            conn.sendall(f"PROVISION_SYNC {token} {int(key)}{operation}\n".encode())
             result = json.loads(recv_line(conn))
     except (OSError, ValueError) as exc:
         raise ValueError("Could not reach the SIP runtime.") from exc
@@ -973,14 +981,19 @@ def handle_sync(conn, parts):
     from endpoints import send_ipc_json, sip_query_all
     from srv.plugin_sip import runtime_token
     from sip.index import sip_server
-    if not runtime_token or len(parts) != 3 or not secrets.compare_digest(runtime_token,parts[1]):
+    if not runtime_token or len(parts) not in (3, 4) or not secrets.compare_digest(runtime_token, parts[1]):
         send_ipc_json(conn, {"ok":False})
         return
     try:
         key = int(parts[2])
         rows = sip_query_all("SELECT username,prov_template FROM `sip-trunks` WHERE id=%s AND speaker_delay IS NOT NULL", (key,))
         template = templates().get(rows[0]["prov_template"], {}) if rows else {}
-        if not template.get("check_sync"):
+        device_action = None
+        if len(parts) == 4:
+            device_action = template.get("device_actions", {}).get(parts[3])
+            if device_action is None:
+                raise ValueError("Unsupported device action.")
+        elif not template.get("check_sync"):
             raise ValueError("This device does not support reprovisioning.")
         username = rows[0]["username"]
         if template.get("port_extensions"):
@@ -988,7 +1001,10 @@ def handle_sync(conn, parts):
             if username not in online:
                 ports = sip_query_all("SELECT username FROM `sip-trunks` WHERE prov_parent=%s ORDER BY prov_port", (key,))
                 username = next((port["username"] for port in ports if port["username"] in online), username)
-        sip_server.notify_check_sync(username, template.get("sync_event", "check-sync"))
+        if device_action is None:
+            sync_device(sip_server, template, username)
+        else:
+            device_action["run"](sip_server, username)
     except (ValueError,OSError) as exc:
         send_ipc_json(conn, {"ok":False, "error":str(exc)})
     else:

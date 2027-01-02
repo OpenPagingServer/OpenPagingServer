@@ -2,6 +2,12 @@ from srv.web.app import *
 from srv.web.account_email import settings_panel as email_settings_panel
 from srv.web import passkeys
 from srv.web.passkey_views import PASSKEY_DIALOG_STYLE, passkey_script, render_passkey_list
+from srv.web.pages.settings_tabs import (
+    SETTINGS_TAB_SCRIPT,
+    SETTINGS_TAB_STYLE,
+    render_settings_tabs,
+    settings_tab_link,
+)
 from srv import notification_preferences as notifications
 from srv.email_delivery import broadcast_email_enabled, queue_account_security_email
 
@@ -92,10 +98,11 @@ def session_agent_label(row):
 
 
 USER_SETTINGS_STYLE = r"""
-body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-serif); font-weight:300; background-color:#FFF; height:100%; }
+body { --ops-ui-font:Roboto, Arial, sans-serif; }
+body, html { margin:0; padding:0; font-family:var(--ops-ui-font); font-weight:400; background-color:#FFF; height:100%; }
 #sidebar { width:220px; background-color:var(--ops-accent); color:#FFF; height:100vh; position:fixed; top:0; left:0; display:flex; flex-direction:column; box-shadow:2px 0 8px rgba(0,0,0,0.2); transition:transform 0.3s ease; z-index:1200; }
 @media (max-width:767px){ #sidebar{ transform:translateX(-100%); } #sidebar.open{ transform:translateX(0); } }
-#sidebar h2 { text-align:center; padding:20px 0; margin:0; font-weight:500; background-color:var(--ops-accent-hover); font-size:1.2em; color:#FFF; }
+#sidebar h2 { text-align:center; padding:20px 0; margin:0; background-color:var(--ops-accent-hover); font-size:1.2em; color:#FFF; }
 #sidebar a,.logout-btn,.logout-btn-mobile,.admin-only{ color:#FFF; padding:12px 20px; display:block; border-bottom:1px solid rgba(255,255,255,0.1); text-decoration:none; transition:background 0.3s; font-size:0.9em; text-align:left; box-sizing:border-box; }
 #sidebar a i,.logout-btn i,.logout-btn-mobile i,.admin-only i { margin-right:8px; width:20px; }
 #sidebar a:hover,#sidebar a.active{ background-color:var(--ops-accent-hover); }
@@ -111,15 +118,15 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 @media(max-width:767px){ #content{ margin-left:0; width:100%; padding-top:70px; } }
 .page-header { display:flex; align-items:flex-end; justify-content:space-between; gap:16px; margin-bottom:18px; flex-wrap:wrap; }
 .page-header h1 { margin:0; font-weight:400; }
+#content :where(h2, h3, b, strong, th, .settings-tab),
+body[data-page="user-settings"] :where(.sidebar-brand, .sidebar-demo-mode) { font-weight:400; }
+#content :where(button, .btn-primary, .btn-secondary) { font-weight:400 !important; }
 .page-header p { margin:6px 0 0 0; color:#666; }
 .card { background:#FFF; border:1px solid #EEE; border-radius:12px; box-shadow:0 2px 4px rgba(0,0,0,0.08); padding:18px; }
-.card h2 { margin:0 0 14px 0; font-size:1.1em; font-weight:500; color:var(--ops-accent); }
+.card h2 { margin:0 0 14px 0; font-size:1.1em; color:var(--ops-accent); }
 .flash, .error { padding:12px; border-radius:10px; margin-bottom:16px; }
 .flash.success { background:#E8F5E9; border:1px solid #A5D6A7; color:#1B5E20; }
 .flash.error, .error { background:#FFEBEE; border:1px solid #EF9A9A; color:#B71C1C; }
-.subtabs { display:flex; gap:10px; margin:0 0 18px 0; border-bottom:1px solid #EEE; flex-wrap:wrap; }
-.subtab-link { padding:10px 16px; border:1px solid transparent; border-bottom:none; border-radius:6px 6px 0 0; background:#F5F5F5; color:#555; text-decoration:none; }
-.subtab-link.active { background:var(--ops-accent); color:#FFF; border-color:var(--ops-accent); }
 .field-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; }
 .field { display:flex; flex-direction:column; gap:6px; margin-bottom:14px; }
 .field label { color:#555; font-size:0.9em; }
@@ -131,7 +138,7 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 .custom-css-settings summary::-webkit-details-marker { display:none; }
 .custom-css-settings summary::after { content:'\25BE'; margin-left:auto; transition:transform .2s ease; }
 .custom-css-settings[open] summary::after { transform:rotate(180deg); }
-.custom-css-status { font-weight:700; margin-left:auto; }
+.custom-css-status { margin-left:auto; }
 .custom-css-body { padding:0 10px 10px; }
 .custom-css-body textarea { width:100%; }
 .custom-css-settings.disabled { background:#F5F5F5; color:#777; }
@@ -158,13 +165,13 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 .token-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:8px; flex-wrap:wrap; }
 .token-delete { border:0; background:transparent; color:#B71C1C; cursor:pointer; border-radius:50%; width:36px; height:36px; font-size:1em; }
 .token-delete:hover { background:#FFEBEE; }
-.token-name { font-weight:500; color:#202124; }
+.token-name { color:#202124; }
 .token-meta { display:flex; flex-wrap:wrap; gap:12px; color:#666; font-size:0.9em; }
 .token-create-form { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:14px; }
 .token-modal-backdrop { display:none; position:fixed; inset:0; background:rgba(0,0,0,0.55); z-index:2200; align-items:center; justify-content:center; padding:20px; box-sizing:border-box; }
 .token-modal-backdrop.active { display:flex; }
 .token-modal { width:min(520px, 100%); background:#FFF; border-radius:18px; box-shadow:0 24px 60px rgba(0,0,0,0.25); padding:22px; }
-.token-modal h3 { margin:0 0 8px 0; font-weight:500; color:var(--ops-accent); }
+.token-modal h3 { margin:0 0 8px 0; color:var(--ops-accent); }
 .token-modal p { margin:0 0 16px 0; color:#666; }
 .token-display { display:flex; align-items:center; gap:10px; margin:16px 0; }
 .token-display input { flex:1; border:1px solid #CCC; border-radius:8px; padding:12px; font:inherit; background:#F8FAFC; }
@@ -180,7 +187,7 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
     border-radius:28px; padding:24px;
 }
 #passkey-password-title {
-    margin:0 0 18px; color:var(--ops-accent, #c8654c); font-size:20px; font-weight:500; line-height:1.4;
+    margin:0 0 18px; color:var(--ops-accent, #c8654c); font-size:20px; line-height:1.4;
 }
 #passkey-password {
     box-sizing:border-box; width:100%; min-height:52px; padding:12px 16px;
@@ -193,7 +200,7 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 }
 #passkey-password-dialog .token-actions button {
     min-height:40px; padding:0 20px; border:0; border-radius:999px;
-    font:inherit; font-weight:500; cursor:pointer;
+    font:inherit; cursor:pointer;
 }
 #passkey-password-dialog .btn-secondary { background:transparent; color:#202124; }
 #passkey-password-dialog .btn-secondary:hover { background:#2021240f; }
@@ -209,22 +216,23 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 .low-data-switch input:focus-visible + .slider { outline:2px solid #C8654C; outline-offset:4px; }
 .session-table { border:1px solid #E0E0E0; border-radius:12px; background:#FFF; overflow:hidden; }
 .session-head,.session-row { display:grid; grid-template-columns:minmax(120px,.8fr) minmax(120px,.85fr) minmax(130px,.8fr) minmax(260px,2fr) auto; gap:12px; align-items:start; padding:10px 14px; }
-.session-head { background:#F8F9FA; color:#5F6368; font-size:0.78em; font-weight:600; letter-spacing:.03em; text-transform:uppercase; }
+.session-head { background:#F8F9FA; color:#5F6368; font-size:0.78em; letter-spacing:.03em; text-transform:uppercase; }
 .session-row { border-top:1px solid #ECEFF1; }
 .session-cell { min-width:0; color:#202124; line-height:1.32; overflow-wrap:anywhere; font-size:0.92em; }
 .session-cell.muted { color:#5F6368; }
 .session-primary { min-width:0; }
-.session-title { font-weight:500; color:#202124; line-height:1.28; }
+.session-title { color:#202124; line-height:1.28; }
 .session-subtitle { margin-top:2px; color:#5F6368; font-size:0.86em; line-height:1.34; white-space:pre-wrap; }
 .session-actions { display:flex; gap:6px; justify-content:flex-end; flex-wrap:wrap; align-self:center; }
-.session-badge { display:inline-flex; align-items:center; padding:4px 8px; border-radius:999px; background:#E3F2FD; color:var(--ops-accent-hover); font-size:0.78em; font-weight:500; }
+.session-badge { display:inline-flex; align-items:center; padding:4px 8px; border-radius:999px; background:#E3F2FD; color:var(--ops-accent-hover); font-size:0.78em; }
 .session-badge.current { background:#E8F5E9; color:#1B5E20; }
 .session-footer { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-top:12px; flex-wrap:wrap; }
 .session-limit-form { display:flex; align-items:center; gap:8px; flex-wrap:wrap; color:#666; }
 .session-limit-form select { border:1px solid #CCC; border-radius:6px; padding:8px 10px; font:inherit; background:#FFF; }
 .session-empty { padding:22px; text-align:center; color:#777; }
 .session-history-card { margin-top:18px; }
-@media(max-width:767px){ .session-head{display:none;} .session-row{grid-template-columns:1fr;gap:10px;} .session-cell[data-label]::before,.session-actions[data-label]::before{content:attr(data-label);display:block;font-size:0.76em;font-weight:600;letter-spacing:.03em;text-transform:uppercase;color:#777;margin-bottom:4px;} .session-actions{justify-content:flex-start;} }
+.session-history-card :is(.session-head, .session-row) { grid-template-columns:minmax(0,.8fr) minmax(0,.85fr) minmax(0,.8fr) minmax(0,2fr); }
+@media(max-width:767px){ .session-head{display:none;} .session-row,.session-history-card .session-row{grid-template-columns:1fr;gap:10px;} .session-cell[data-label]::before,.session-actions[data-label]::before{content:attr(data-label);display:block;font-size:0.76em;letter-spacing:.03em;text-transform:uppercase;color:#777;margin-bottom:4px;} .session-actions{justify-content:flex-start;} }
 @media(min-width:768px){ #mobile-header{ display:none; } }
 @media(prefers-color-scheme:dark){
 body,html{ background-color:#121212; color:#E0E0E0; }
@@ -252,9 +260,6 @@ body,html{ background-color:#121212; color:#E0E0E0; }
 .btn-secondary { color:var(--ops-accent); border-color:var(--ops-accent); background:#1E1E1E; }
 .flash.success { background:#12301A; border-color:#2E7D32; color:#C8E6C9; }
 .flash.error,.error { background:#3B1515; border-color:#6D2A2A; color:#FFCDD2; }
-.subtabs { border-bottom-color:#333; }
-.subtab-link { background:#2A2A2A; color:#BBB; }
-.subtab-link.active { background:var(--ops-accent); color:#FFF; border-color:var(--ops-accent); }
 .token-item { border-color:#333; background:#171A1F; }
 .token-name { color:#EDEDED; }
 .token-modal { background:#1E1E1E; }
@@ -582,13 +587,19 @@ def handle_request():
                     return redirect("/index")
                 flash = '<div class="flash success">Session ended.</div>'
 
-    tabs = ['<a class="subtab-link' + (" active" if active_tab == "general" else "") + '" href="/user/settings?tab=general">General</a>']
+    tabs = [("general", "General", "gear")]
     if not forced_password_change:
-        tabs.append('<a class="subtab-link' + (" active" if active_tab == "notifications" else "") + '" href="/user/settings?tab=notifications">Notifications</a>')
-    tabs.append('<a class="subtab-link' + (" active" if active_tab == "sessions" else "") + '" href="/user/settings?tab=sessions">Sessions</a>')
+        tabs.append(("notifications", "Notifications", "bell"))
+    tabs.append(("sessions", "Sessions", "desktop"))
     if api_enabled:
-        tabs.append('<a class="subtab-link' + (" active" if active_tab == "api-keys" else "") + '" href="/user/settings?tab=api-keys">API Keys</a>')
-    tabs_html = '<div class="subtabs">' + "".join(tabs) + "</div>"
+        tabs.append(("api-keys", "API Keys", "key"))
+    tabs_html = render_settings_tabs(
+        "User settings",
+        (
+            settings_tab_link(f"/user/settings?tab={key}", label, icon, key == active_tab)
+            for key, label, icon in tabs
+        ),
+    )
     demo_form_attr = ' onsubmit="openDemoModePopup(\'user-settings\'); return false;"' if demo_mode_enabled() else ""
 
     password_modal = ""
@@ -866,7 +877,6 @@ def handle_request():
                 "login_time": now - timedelta(hours=3, minutes=12),
                 "ip": "203.0.113.42",
                 "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-                "session_id": "demo-session-chrome-windows",
             },
             {
                 "auth_provider": "local",
@@ -874,7 +884,6 @@ def handle_request():
                 "login_time": now - timedelta(days=1, hours=2),
                 "ip": "198.51.100.17",
                 "user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
-                "session_id": "demo-session-safari-iphone",
             },
             {
                 "auth_provider": "local",
@@ -882,7 +891,6 @@ def handle_request():
                 "login_time": now - timedelta(days=2, hours=6),
                 "ip": "192.0.2.88",
                 "user_agent": "OpenPagingServer Desktop Client/1.0 (Windows NT 10.0; Win64; x64)",
-                "session_id": "demo-session-desktop-client",
             },
             {
                 "auth_provider": "local",
@@ -890,7 +898,6 @@ def handle_request():
                 "login_time": now - timedelta(days=4, hours=9),
                 "ip": "203.0.113.105",
                 "user_agent": "Mozilla/5.0 (X11; Linux x86_64; rv:127.0) Gecko/20100101 Firefox/127.0",
-                "session_id": "demo-session-firefox-linux",
             },
             {
                 "auth_provider": "local",
@@ -898,7 +905,6 @@ def handle_request():
                 "login_time": now - timedelta(days=6, hours=1),
                 "ip": "198.51.100.203",
                 "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0",
-                "session_id": "demo-session-edge-mac",
             },
         ]
         history_total = len(history_rows)
@@ -959,7 +965,6 @@ def handle_request():
                     <div class="session-cell" data-label="Logged In">{h(format_datetime(row.get("login_time")))}</div>
                     <div class="session-cell" data-label="IP Address">{h(row.get("ip") or "Unknown")}</div>
                     <div class="session-cell" data-label="Client">{h(session_agent_label(row))}</div>
-                    <div class="session-cell muted" data-label="Session">{h(str(row.get("session_id") or "")[:18] + ('...' if len(str(row.get('session_id') or '')) > 18 else '')) or 'N/A'}</div>
                 </div>"""
             )
         history_render_rows = f"""<div class="session-table">
@@ -968,7 +973,6 @@ def handle_request():
                 <div>Logged In</div>
                 <div>IP Address</div>
                 <div>Client</div>
-                <div>Session</div>
             </div>
             {''.join(rendered_rows)}
         </div>"""
@@ -1083,11 +1087,18 @@ document.addEventListener('click', function(event) {
         <h1>User Settings</h1>
     </div>
 </div>
-{flash}{error_html}
 {tabs_html}
+{flash}{error_html}
 {general_panel if active_tab == "general" else ""}
 {notification_panel(user["id"], broadcast_email_enabled(ctx["settings"])) if active_tab == "notifications" else ""}
 {api_panel if active_tab == "api-keys" and api_enabled else ""}
 {sessions_panel if active_tab == "sessions" else ""}
 {script}"""
-    return legacy_page("User Settings", ctx, "user-settings", USER_SETTINGS_STYLE + PASSKEY_DIALOG_STYLE, content)
+    return legacy_page(
+        "User Settings",
+        ctx,
+        "user-settings",
+        SETTINGS_TAB_STYLE + USER_SETTINGS_STYLE + PASSKEY_DIALOG_STYLE,
+        content,
+        SETTINGS_TAB_SCRIPT,
+    )

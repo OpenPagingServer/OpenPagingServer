@@ -4,7 +4,9 @@ import html
 import os
 import secrets
 import stat
+import sys
 import threading
+import time
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from urllib.parse import unquote
@@ -77,8 +79,10 @@ document.getElementById('ignore-integrity').addEventListener('click', async () =
 """
 
 
-def project_fingerprints(root):
+def project_fingerprints(root, file_hashes=None):
     fingerprints = {}
+    current_hashes = {}
+    cache_before = time.time_ns() - 1_000_000_000 if file_hashes is not None else 0
 
     def walk(folder):
         with os.scandir(folder) as entries:
@@ -89,24 +93,41 @@ def project_fingerprints(root):
                     if entry.name == "runtime" or (root / entry.name / "pyvenv.cfg").is_file():
                         continue
                 path = folder / entry.name
+                relative = path.relative_to(root).as_posix()
                 if entry.is_symlink() or getattr(path, "is_junction", lambda: False)():
                     kind = b"link"
                     content = os.fsencode(os.readlink(path))
                 elif entry.is_dir(follow_symlinks=False):
                     walk(path)
                     continue
-                elif stat.S_ISREG(entry.stat(follow_symlinks=False).st_mode):
-                    kind = b"file"
-                    file_hash = hashlib.sha256()
-                    with path.open("rb") as source:
-                        for block in iter(lambda: source.read(256 * 1024), b""):
-                            file_hash.update(block)
-                    content = file_hash.digest()
                 else:
-                    continue
-                fingerprints[path.relative_to(root).as_posix()] = (kind, content)
+                    file_stat = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(file_stat.st_mode):
+                        continue
+                    kind = b"file"
+                    cacheable = file_hashes is not None and file_stat.st_ctime_ns < cache_before
+                    if cacheable:
+                        signature = (file_stat.st_dev, file_stat.st_ino, file_stat.st_mode,
+                                     file_stat.st_size, file_stat.st_mtime_ns, file_stat.st_ctime_ns)
+                        cached_signature, cached_hash = file_hashes.get(relative, (None, None))
+                    else:
+                        signature, cached_signature, cached_hash = None, None, None
+                    if cached_hash is not None and signature == cached_signature:
+                        content = cached_hash
+                    else:
+                        file_hash = hashlib.sha256()
+                        with path.open("rb") as source:
+                            for block in iter(lambda: source.read(256 * 1024), b""):
+                                file_hash.update(block)
+                        content = file_hash.digest()
+                    if cacheable:
+                        current_hashes[relative] = (signature, content)
+                fingerprints[relative] = (kind, content)
 
     walk(root)
+    if file_hashes is not None:
+        file_hashes.clear()
+        file_hashes.update(current_hashes)
     return fingerprints
 
 
@@ -117,8 +138,9 @@ class IntegrityGuard:
         self.token = secrets.token_urlsafe(32)
         self.compromised = threading.Event()
         self.ignored = threading.Event()
+        self.file_hashes = {} if sys.platform == "linux" and getattr(sys, "frozen", False) else None
         try:
-            self.baseline = project_fingerprints(root)
+            self.baseline = project_fingerprints(root, self.file_hashes)
         except OSError as exc:
             self.trip(str(exc))
         else:
@@ -131,7 +153,7 @@ class IntegrityGuard:
     def watch(self):
         while not self.compromised.wait(1):
             try:
-                current = project_fingerprints(self.root)
+                current = project_fingerprints(self.root, self.file_hashes)
             except OSError as exc:
                 self.trip(str(exc))
                 return

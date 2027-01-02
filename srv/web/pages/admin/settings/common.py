@@ -1,6 +1,12 @@
 
 from srv.web.app import demo_mode_enabled, h, legacy_page
 from srv.web.pages.settings_controls import SETTINGS_CONTROL_STYLE
+from srv.web.pages.settings_tabs import (
+    SETTINGS_TAB_SCRIPT,
+    SETTINGS_TAB_STYLE,
+    render_settings_tabs,
+    settings_tab_link,
+)
 
 
 def clock_settings_available():
@@ -42,28 +48,6 @@ strong { font-weight:700; }
 .tabs-container { margin-bottom: 20px; border-bottom: 1px solid #DDD; }
 .tab-link { padding: 10px 20px; cursor: pointer; border: 1px solid transparent; border-bottom: none; border-radius: 5px 5px 0 0; background: #f5f5f5; color: #555; transition: 0.3s; text-decoration: none; }
 .tab-link.active { background: var(--ops-accent); color: #FFF; border-color: var(--ops-accent); }
-.settings-tabs { display:flex; align-items:stretch; min-width:0; margin-bottom:20px; border-bottom:1px solid #DDD; }
-.settings-tab-scroll { flex:1 1 auto; min-width:0; overflow-x:auto; scrollbar-width:none; }
-.settings-tab-scroll::-webkit-scrollbar { display:none; }
-.settings-tab-list { display:flex; width:max-content; }
-.settings-tab {
-    display:inline-flex; align-items:center; justify-content:center; gap:9px;
-    flex:none; min-height:48px; box-sizing:border-box; padding:0 18px;
-    border-bottom:3px solid transparent; color:#555; text-decoration:none;
-    white-space:nowrap; font-size:0.875rem; font-weight:500; letter-spacing:0.035em;
-    text-transform:uppercase; transition:background-color .15s, color .15s;
-}
-.settings-tab i { font-size:1rem; }
-.settings-tab:hover { background:rgba(127,127,127,.09); color:var(--ops-accent); text-decoration:none; }
-.settings-tab.active { color:var(--ops-accent); border-bottom-color:var(--ops-accent); }
-.settings-tabs .settings-tab-arrow {
-    display:flex; align-items:center; justify-content:center; flex:0 0 40px;
-    padding:0; border:0; border-radius:0; background:transparent; color:#555;
-}
-.settings-tabs .settings-tab-arrow[hidden] { display:none; }
-.settings-tabs .settings-tab-arrow:hover:not(:disabled) { background:rgba(127,127,127,.09); color:var(--ops-accent); }
-.settings-tabs .settings-tab-arrow:disabled { opacity:.3; cursor:default; }
-.settings-tab:focus-visible, .settings-tab-arrow:focus-visible { outline:2px solid var(--ops-accent); outline-offset:-3px; }
 .tab-content { display: none; }
 .tab-content.active { display: block; }
 .login-settings button:where(:not(.message-audio-fields *)) { background:var(--ops-accent); color:#FFF; border:none; padding:10px 16px; border-radius:6px; font-size:14px; cursor:pointer; }
@@ -81,8 +65,6 @@ strong { font-weight:700; }
 .email-settings .switch input:focus-visible + .slider { outline:2px solid var(--ops-accent); outline-offset:3px; }
 @media(max-width:767px){
     .tabs-container { border-bottom:0; margin-bottom:16px; }
-    .settings-tabs { margin-bottom:16px; }
-    .settings-tab { padding:0 14px; }
 }
 @media(min-width:768px){ #mobile-header{ display:none; } }
 @media(prefers-color-scheme:dark){
@@ -101,68 +83,15 @@ h2,h3,h4{ color:var(--ops-accent); }
 .tabs-container { border-bottom-color: #333; }
 .tab-link { background: #333; color: #BBB; }
 .tab-link.active { background:var(--ops-accent); color:#FFF; }
-.settings-tabs { border-bottom-color:#444; }
-.settings-tab, .settings-tabs .settings-tab-arrow { color:#BBB; }
 .login-settings button:where(:not(.message-audio-fields *)) { background:var(--ops-accent); color:#FFF; }
 .login-settings button:where(:not(.message-audio-fields *)):hover { background:var(--ops-accent-hover); }
 .login-settings p { color: #AAA; }
 .port-error-text { color: #ff5252; }
 .invalid-port { border-color: #ff5252 !important; }
 }
-""" + SETTINGS_CONTROL_STYLE
+""" + SETTINGS_CONTROL_STYLE + SETTINGS_TAB_STYLE
 
-SETTINGS_SCRIPT = r"""
-document.addEventListener('DOMContentLoaded', function() {
-    const nav = document.querySelector('.settings-tabs');
-    if (!nav) return;
-    const scroll = nav.querySelector('.settings-tab-scroll');
-    const list = nav.querySelector('.settings-tab-list');
-    const previous = nav.querySelector('.settings-tab-previous');
-    const next = nav.querySelector('.settings-tab-next');
-    const active = list.querySelector('[aria-current="page"]');
-
-    function updateArrows() {
-        const overflowing = list.offsetWidth > nav.clientWidth + 1;
-        previous.hidden = next.hidden = !overflowing;
-        previous.disabled = scroll.scrollLeft <= 1;
-        next.disabled = scroll.scrollLeft + scroll.clientWidth >= scroll.scrollWidth - 1;
-    }
-
-    function revealActiveTab() {
-        if (!active) return;
-        const viewport = scroll.getBoundingClientRect();
-        const tab = active.getBoundingClientRect();
-        if (tab.left < viewport.left || tab.right > viewport.right) {
-            scroll.scrollLeft += tab.left - viewport.left - (viewport.width - tab.width) / 2;
-        }
-    }
-
-    function updateLayout() {
-        updateArrows();
-        revealActiveTab();
-        updateArrows();
-    }
-
-    function scrollTabs(direction) {
-        scroll.scrollBy({
-            left: direction * Math.max(100, scroll.clientWidth * 0.8),
-            behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
-        });
-    }
-
-    previous.addEventListener('click', () => scrollTabs(-1));
-    next.addEventListener('click', () => scrollTabs(1));
-    scroll.addEventListener('scroll', updateArrows, { passive:true });
-    updateLayout();
-    if (window.ResizeObserver) {
-        const observer = new ResizeObserver(updateLayout);
-        observer.observe(nav);
-        observer.observe(list);
-    } else {
-        window.addEventListener('resize', updateLayout);
-    }
-});
-
+SETTINGS_SCRIPT = SETTINGS_TAB_SCRIPT + r"""
 function blockDemoSettingsChange() {
     if (!document.querySelector('[data-demo-mode="1"]')) return false;
     if (window.openDemoModePopup) openDemoModePopup('settings');
@@ -253,25 +182,9 @@ def settings_tabs(active):
     for key, label, icon, url in items:
         protected = demo and key == "certificates"
         href = "/dashboard?demomodal=settings" if protected else url
-        active_class = " active" if key == active else ""
-        current = ' aria-current="page"' if key == active else ""
-        onclick = ' onclick="if(window.openDemoModePopup){openDemoModePopup(\'settings\');return false;}"' if protected else ""
-        links.append(
-            f'<a href="{h(href)}" class="settings-tab{active_class}"{current}{onclick}>'
-            f'<i class="fa-solid fa-{h(icon)}" aria-hidden="true"></i><span>{h(label)}</span></a>'
-        )
-    return f"""    <h1>Settings</h1>
-    <nav class="settings-tabs" aria-label="System settings">
-        <button type="button" class="settings-tab-arrow settings-tab-previous" aria-label="Scroll settings tabs left" aria-controls="settings-tab-scroll" hidden>
-            <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
-        </button>
-        <div class="settings-tab-scroll" id="settings-tab-scroll">
-            <div class="settings-tab-list">{"".join(links)}</div>
-        </div>
-        <button type="button" class="settings-tab-arrow settings-tab-next" aria-label="Scroll settings tabs right" aria-controls="settings-tab-scroll" hidden>
-            <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
-        </button>
-    </nav>"""
+        onclick = "if(window.openDemoModePopup){openDemoModePopup('settings');return false;}" if protected else ""
+        links.append(settings_tab_link(href, label, icon, key == active, onclick=onclick))
+    return "<h1>Settings</h1>\n" + render_settings_tabs("System settings", links)
 
 
 def settings_page(title, ctx, active, body, extra_script=""):

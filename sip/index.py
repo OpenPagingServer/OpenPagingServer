@@ -24,17 +24,17 @@ import ipaddress
 import json
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from srv import developer_log_message, print_developer_log
 
 import pymysql
 from dotenv import load_dotenv
-try:
-    from .codec import SIP_CODEC_PAYLOADS, encode_sip_rtp_payload, normalize_sip_codec_name
-except ImportError:
-    from codec import SIP_CODEC_PAYLOADS, encode_sip_rtp_payload, normalize_sip_codec_name
+from srv import freepbx
+from sip.codec import SIP_CODEC_PAYLOADS, encode_sip_rtp_payload, normalize_sip_codec_name
 
 try:
     import bcrypt
@@ -46,12 +46,12 @@ try:
 except Exception:
     dns = None
 
-import auth
-from audio_utils import generate_wav, chain_generators, generate_supervision_beeps
-from rtp import RTPSession
+from sip import auth
+from sip.audio_utils import EchoRTPSession, generate_wav, chain_generators, generate_supervision_beeps
+from sip.rtp import RTPSession
 from broadcasts import query_setting
 from sip.tls_config import hostname_matches
-from sip import blf, moh, night_ringer, provisioning, transparent, wakeup, routes as sip_routes
+from sip import blf, moh, night_ringer, provisioning, transparent, video, wakeup, routes as sip_routes
 from srv.optional_features import CALL_RECORDING, feature_enabled, feature_override
 
 
@@ -223,6 +223,7 @@ class PasscodeRTPSession(RTPSession):
     def __init__(self, target_ip, target_port, passcode, server, call_id, on_success=None, on_failure=None, on_finish=None, rtp_socket=None):
         super().__init__(target_ip, target_port, payload_generator=None, on_finish=on_finish, rtp_socket=rtp_socket)
         self.passcode = str(passcode).strip()
+        self.video_leg = None
         self.server = server
         self.call_id = call_id
         self.on_success = on_success
@@ -231,6 +232,11 @@ class PasscodeRTPSession(RTPSession):
         self._sequence = int(time.time() * 1000) & 0xFFFF
         self._timestamp = int(time.time() * 8000) & 0xFFFFFFFF
         self._ssrc = int(time.time() * 1000000) & 0xFFFFFFFF
+
+    def stop(self):
+        super().stop()
+        if self.video_leg:
+            self.video_leg.close()
 
     def _read_digits(self):
         try:
@@ -1387,7 +1393,7 @@ class SipServer:
                 return external
         return local_ip
 
-    def bind_rtp_socket(self):
+    def bind_rtp_socket(self, with_rtcp=False):
         start, end = self.sip_rtp_port_range()
         if start > end:
             raise SipCongestionError(f"No available even SIP RTP UDP ports in configured range {start}-{end}")
@@ -1401,13 +1407,19 @@ class SipServer:
         for offset in range(count):
             port = start + (((base_index + offset) % count) * 2)
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            control = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if with_rtcp else None
             try:
                 sock.bind(("0.0.0.0", port))
+                if control:
+                    control.bind(("0.0.0.0", port + 1))
+                    control.settimeout(.25)
                 sock.settimeout(0.25)
                 self.rtp_port_cursor = port + 2 if port + 2 <= end else start
                 sip_debug(f"rtp bind local={sip_sockname(sock)} range={start}-{end}")
-                return sock
+                return (sock, control) if control else sock
             except OSError:
+                if control:
+                    control.close()
                 try:
                     sock.close()
                 except Exception:
@@ -1616,6 +1628,8 @@ class SipServer:
         )
 
     def fetch_trunk_row(self, trunk_id):
+        if trunk_id == freepbx.TRUNK or str(trunk_id).startswith(freepbx.ORIGIN_PREFIX):
+            return freepbx.virtual_trunk()
         raw_trunk_id = trunk_id
         trunk_id_text = str(trunk_id or "").strip()
         trunk_id_int = safe_int(trunk_id_text, 0)
@@ -1915,6 +1929,12 @@ class SipServer:
         return behavior
 
     def ip_allowed(self, method, ipaddr, headers=None, allow_ip=True):
+        trunk = freepbx.virtual_trunk()
+        if trunk and headers:
+            field = "To" if method == "REGISTER" else "From"
+            account = self.request_user_from_uri(self.get_first(headers, field))
+            if trunk["username"] in (account, self.extract_username_from_auth(headers)):
+                allow_ip = False
         if allow_ip and auth.auth_ip(ipaddr):
             return True
 
@@ -1991,7 +2011,11 @@ class SipServer:
                         except:
                             pass
 
-                    device = sip_routes.device(cur, origin)
+                    pbx = str(origin).startswith(freepbx.ORIGIN_PREFIX)
+                    scope = freepbx.access_for(origin) if pbx else ()
+                    if pbx and scope == ():
+                        return "not_found", None, None, None, None
+                    device = None if pbx else sip_routes.device(cur, origin)
                     number = extension.replace("%23", "#")
                     outbound = None
                     caller_name = ""
@@ -2009,17 +2033,17 @@ class SipServer:
                         action = provisioning.resolve_phone_key(cur, origin, number)
                         if action:
                             return action
-                    if disa_outbound is True or (disa_outbound is None and device):
+                    if not pbx and (disa_outbound is True or (disa_outbound is None and device)):
                         route_access = (access or "") if device else sip_routes.origin_partitions(cur, origin)
                         if route_access is not None:
                             outbound = sip_routes.best(cur, route_access, number)
+                    join, scope_sql, scope_params = self.dialplan_scope(origin)
                     cur.execute(
                         f"SELECT d.`trigger`, {passcode_expr}, d.`group`, COALESCE(d.speaker_id,p.speaker_id), d.priority "
                         "FROM `endpoints-input-siptrunk` d LEFT JOIN `endpoints-input-siptrunk` p ON p.id=d.parent_id "
-                        "JOIN `sip-trunks` t ON t.id=%s WHERE d.extension IN (%s,%s) "
-                        "AND (COALESCE(t.partition_ids,'')='' OR FIND_IN_SET(d.partition_id,t.partition_ids)) "
+                        f"{join} WHERE {scope_sql} AND d.extension IN (%s,%s) "
                         "ORDER BY d.priority DESC,d.id",
-                        (origin, number, number.replace("#", "%23")),
+                        (*scope_params, number, number.replace("#", "%23")),
                     )
                     missing = "not_found"
                     for trigger, passcode, groups, speaker, priority in cur.fetchall():
@@ -2053,19 +2077,35 @@ class SipServer:
         except Exception:
             return "error", None, None, None, None
 
+    def dialplan_scope(self, origin):
+        if str(origin).startswith(freepbx.ORIGIN_PREFIX):
+            access = freepbx.access_for(origin)
+            join = "JOIN sip_partitions ops_partition ON ops_partition.id=d.partition_id"
+            scope = "ops_partition.name<>%s"
+            if access is None:
+                return join, scope, (freepbx.PARTITION,)
+            return join, scope + " AND FIND_IN_SET(d.partition_id,%s)", (freepbx.PARTITION, ",".join(access))
+        return (
+            "JOIN `sip-trunks` t ON t.id=%s",
+            "(COALESCE(t.partition_ids,'')='' OR FIND_IN_SET(d.partition_id,t.partition_ids))",
+            (origin,),
+        )
+
     def get_disa_extensions(self, entry_extension, origin, allow_outbound):
         try:
             conn = self.connect_db()
             try:
                 with conn.cursor() as cur:
+                    join, scope_sql, scope_params = self.dialplan_scope(origin)
                     cur.execute(
-                        "SELECT DISTINCT d.extension FROM `endpoints-input-siptrunk` d JOIN `sip-trunks` t ON t.id=%s "
-                        "WHERE (COALESCE(t.partition_ids,'')='' OR FIND_IN_SET(d.partition_id,t.partition_ids)) "
+                        f"SELECT DISTINCT d.extension FROM `endpoints-input-siptrunk` d {join} "
+                        f"WHERE {scope_sql} "
                         "AND d.extension NOT IN (%s, %s)",
-                        (origin, entry_extension, entry_extension.replace("#", "%23")),
+                        (*scope_params, entry_extension, entry_extension.replace("#", "%23")),
                     )
                     numbers = [row[0] for row in cur.fetchall()]
-                    access = sip_routes.origin_partitions(cur, origin) if allow_outbound else None
+                    pbx = str(origin).startswith(freepbx.ORIGIN_PREFIX)
+                    access = sip_routes.origin_partitions(cur, origin) if allow_outbound and not pbx else None
                     if access is not None:
                         for _, _, rules, _ in sip_routes.choices(cur, access):
                             numbers.extend(rules)
@@ -2879,6 +2919,9 @@ class SipServer:
         codec_names=None,
         payload_type_overrides=None,
         sdp_version=1,
+        video_media=None,
+        offer_body="",
+        telephone_event_payload=101,
     ):
         preferred_codecs = []
         if codec_names is None:
@@ -2912,7 +2955,12 @@ class SipServer:
         if not payloads:
             payloads = ["0"]
             rtpmap_lines = ["a=rtpmap:0 PCMU/8000\r\n"]
-        payloads.append("101")
+        if telephone_event_payload is not None:
+            payloads.append(str(telephone_event_payload))
+            rtpmap_lines.extend((
+                f"a=rtpmap:{telephone_event_payload} telephone-event/8000\r\n",
+                f"a=fmtp:{telephone_event_payload} 0-15\r\n",
+            ))
         sdp = (
             "v=0\r\n"
             + f"o=OpenPagingServer 1 {sdp_version} IN IP4 {local_ip}\r\n"
@@ -2921,13 +2969,13 @@ class SipServer:
             + "t=0 0\r\n"
             + f"m=audio {local_port} RTP/AVP {' '.join(payloads)}\r\n"
             + "".join(rtpmap_lines)
-            + "a=rtpmap:101 telephone-event/8000\r\n"
-            + "a=fmtp:101 0-15\r\n"
         )
         if direction:
             sdp += f"a={direction}\r\n"
-        if disable_video:
-            sdp += "m=video 0 RTP/AVP 31\r\n"
+        if video_media:
+            sdp += video.sdp(video_media)
+        elif disable_video:
+            sdp += video.reject(offer_body) or "m=video 0 RTP/AVP 31\r\n"
         return sdp
 
     def encode_sip_rtp_payload(self, codec_name, payload, encoder_state=None):
@@ -3595,13 +3643,14 @@ class SipServer:
         call.invite_branch = uuid.uuid4().hex[:10]
         call.invite_route_headers = self.initial_route_headers(route)
         direct_offer = getattr(call, "direct_offer", None)
+        video_offer = self.outbound_video_offer(call)
         if direct_offer:
             media_ip, media_port, payloads = direct_offer
-            sdp = self.build_invite_sdp(media_ip, media_port, codec_names=payloads, payload_type_overrides=payloads)
+            sdp = self.build_invite_sdp(media_ip, media_port, codec_names=payloads, payload_type_overrides=payloads, video_media=video_offer)
         else:
             sdp = self.build_invite_sdp(
                 call.advertised_media_ip, call.advertised_media_port,
-                codec_names=getattr(call, "codec_preferences", None),
+                codec_names=getattr(call, "codec_preferences", None), video_media=video_offer,
             )
         lines = [
             f"INVITE {target_uri} SIP/2.0",
@@ -3729,6 +3778,7 @@ class SipServer:
                 call.negotiated_codec = negotiated_codec
                 call.negotiated_payload_type = negotiated_payload_type
                 call.set_telephone_event_payload(body)
+                self.apply_video_answer(call, body)
                 call.rtp_latching_enabled = True
                 sip_debug(
                     f"outbound rtp target call={getattr(call, 'call_id', '')} "
@@ -4160,6 +4210,8 @@ class SipServer:
                 route, state = registration
                 state.setdefault("id", str(trunk.get("id")))
                 return dict(route), state
+            if trunk.get("id") == freepbx.TRUNK:
+                return None, None
             if trunk.get("speaker_delay") is not None:
                 return None, None
             host = str(trunk.get("connected_server") or "").strip()
@@ -4190,6 +4242,71 @@ class SipServer:
                 return dict(routes[0]), state
         return None, state
 
+    def inbound_video(self, body, source, trunk_id, nat_mode):
+        if "m=video " not in body or (self.fetch_trunk_row(trunk_id) or {}).get("device_kind") in video.ATA_KINDS:
+            return None
+        return video.read_media(self, body, source, video.preferences(self), nat_mode)
+
+    def inbound_video_leg(self, media, signal_ip, transport, nat_mode):
+        return video.Leg(self, lambda sock: self.inbound_media_address_for_source(
+            sock, media.ip, self.local_ip_for(media.ip), signal_ip, transport=transport, nat_mode=nat_mode,
+        ))
+
+    def echo_video_answer(self, session, body, source_ip, origin, nat_mode, signal_ip, transport):
+        incoming = self.inbound_video(body, source_ip, origin, nat_mode)
+        can_echo = incoming and incoming.sends and incoming.receives
+        if can_echo and not session.video_leg:
+            try:
+                session.video_leg = self.inbound_video_leg(incoming, signal_ip, transport, nat_mode)
+            except SipCongestionError:
+                return None
+        leg = session.video_leg
+        if not leg:
+            return None
+        answer = incoming.answer(leg.ip, leg.port, incoming.formats[:1], True, True) if can_echo else None
+        leg.set_remote(video.restrict(incoming, answer))
+        return answer
+
+    def outbound_video_offer(self, call, anchored=False):
+        leg = getattr(call, "video_leg", None)
+        if not leg:
+            return None
+        incoming = call.incoming_video
+        if getattr(call, "direct_offer", None) and not anchored:
+            media = incoming
+        else:
+            media = video.Media(leg.ip, leg.port, incoming.formats, incoming.sends, incoming.receives, profile=incoming.profile)
+        call.video_offer = media
+        return media
+
+    def apply_video_answer(self, call, body):
+        offer = getattr(call, "video_offer", None)
+        if not offer:
+            return
+        media = video.read_media(self, body, call.remote_sip_ip, [item.codec for item in offer.formats], call.video_nat_mode)
+        remote = video.accept_answer(offer, media)
+        if remote and call.video_require_both and not remote.sends:
+            remote = None
+        call.video_leg.set_remote(remote)
+
+    def call_video_answer(self, incoming, leg, peers, require_both, direct_peer=None):
+        if not incoming or not leg:
+            return None
+        address = (direct_peer.ip, direct_peer.port) if direct_peer else (leg.ip, leg.port)
+        if direct_peer:
+            incoming = video.Media(
+                incoming.ip, incoming.port,
+                tuple(item for item in incoming.formats if any(
+                    item.payload == other.payload and item.compatible(other) for other in direct_peer.formats
+                )),
+                incoming.sends, incoming.receives, incoming.rtcp, incoming.profile,
+            )
+        answer = video.answer_bridge(incoming, peers, *address, require_both)
+        leg.set_remote(video.restrict(incoming, answer))
+        if answer and direct_peer and direct_peer.rtcp:
+            return video.Media(answer.ip, answer.port, answer.formats, answer.sends, answer.receives, direct_peer.rtcp, answer.profile)
+        return answer
+
     def direct_caller(self, origin, body, source_ip, media_ip):
         trunk = self.fetch_trunk_row(origin) or {}
         if not trunk.get("direct_media"):
@@ -4211,9 +4328,13 @@ class SipServer:
         return (
             getattr(call, "remote_sdp_ip", "") == call.remote_sip_ip == call.remote_media_ip == call.direct_host
             and call.remote_media_port and call.direct_offer[2].get(call.negotiated_codec) == call.negotiated_payload_type
+            and (
+                not getattr(call, "video_leg", None) or not call.video_leg.remote
+                or call.video_leg.remote.ip == call.remote_media_ip
+            )
         )
 
-    def place_outbound_call(self, trunk_id, number, caller_id_number="", caller_id_name="", alert_info_value="", custom_headers=None, answer_timeout=45, trunk_fallback=None, direct_offer=None, cancel_event=None, max_forwards=70, codec_preferences=None, on_progress=None, caller_identity=None, transparent_call=False):
+    def place_outbound_call(self, trunk_id, number, caller_id_number="", caller_id_name="", alert_info_value="", custom_headers=None, answer_timeout=45, trunk_fallback=None, direct_offer=None, cancel_event=None, max_forwards=70, codec_preferences=None, on_progress=None, caller_identity=None, transparent_call=False, incoming_video=None, video_require_both=False):
         trunk = self.fetch_trunk_row(trunk_id)
         if not trunk and isinstance(trunk_fallback, dict):
             trunk = dict(trunk_fallback)
@@ -4267,10 +4388,24 @@ class SipServer:
                 self.connect_db, call.call_id, "outbound",
                 identity_number or caller_id_number or trunk.get("caller_id_number"), number,
             )
+        call.video_leg = None
+        call.incoming_video = incoming_video
+        call.video_require_both = video_require_both
+        call.video_nat_mode = nat_mode
+        if (incoming_video and trunk.get("device_kind") not in video.ATA_KINDS
+                and (incoming_video.sends or not video_require_both and incoming_video.receives)):
+            try:
+                call.video_leg = video.Leg(self, lambda sock: self.outbound_media_address_for_route(
+                    sock, route, local_media_ip, local_sip_ip, nat_mode=nat_mode,
+                ))
+            except SipCongestionError:
+                pass
         if direct_offer:
             host = route.get("host")
             if not trunk.get("direct_media"):
                 decision = "callee disabled"
+            elif call.video_leg and incoming_video.ip != direct_offer[0]:
+                decision = "separate video address"
             elif self.sip_nat_should_advertise(host, local_media_ip, nat_mode=nat_mode):
                 decision = "external NAT address"
             elif not transparent.local_media_path(
@@ -4437,6 +4572,8 @@ class SipServer:
             sip_debug(f"outbound hangup failed call={call.call_id}: {exc}")
         finally:
             try:
+                if getattr(call, "video_leg", None):
+                    call.video_leg.close()
                 call.rtp_socket.close()
             except OSError:
                 pass
@@ -4450,6 +4587,8 @@ class SipServer:
             self.connect_db, getattr(call, "cdr_id", None), status="failed", ended=True, detail=reason,
         )
         try:
+            if getattr(call, "video_leg", None):
+                call.video_leg.close()
             call.rtp_socket.close()
         except Exception:
             pass
@@ -4483,6 +4622,7 @@ class SipServer:
         sdp = self.build_invite_sdp(
             call.advertised_media_ip, call.advertised_media_port, codec_names=call.codec_preferences,
             sdp_version=session.sdp_versions[1] if session is not None else 2,
+            video_media=self.outbound_video_offer(call, anchored=True),
         )
         cseq = f"{sequence} INVITE"
         request = "\r\n".join([
@@ -4515,6 +4655,7 @@ class SipServer:
                 call.remote_media_port = media_port
                 call.negotiated_codec = codec
                 call.negotiated_payload_type = payload_type
+                self.apply_video_answer(call, response.get("body") or "")
                 self.send_outbound_ack(call, response=response)
                 return bool(media_port)
         finally:
@@ -4540,9 +4681,11 @@ class SipServer:
         ]
         session.sdp_versions[0] += 1
         codec = call["codec"]
+        leg = getattr(session, "video_leg", None)
+        video_offer = video.local_offer(leg)
         sdp = self.build_invite_sdp(
             *call["anchor"], codec_names=[codec], payload_type_overrides={codec: call["codec_payload_type"]},
-            sdp_version=session.sdp_versions[0],
+            sdp_version=session.sdp_versions[0], video_media=video_offer,
         )
         cseq = f"{sequence} INVITE"
         packet = "\r\n".join([
@@ -4576,6 +4719,10 @@ class SipServer:
                 answer = response.get("body") or ""
                 ip, port, _, answer_codec, pt = self.parse_sdp_offer(answer, call["remote_sip_ip"], codec_preferences=[codec])
                 if port and answer_codec == codec:
+                    if video_offer:
+                        remote = video.read_media(self, answer, call["remote_sip_ip"],
+                                                  [item.codec for item in video_offer.formats], call.get("nat_mode"))
+                        leg.set_remote(video.accept_answer(video_offer, remote))
                     return ip, port, answer_codec, pt
                 return None
         finally:
@@ -4653,11 +4800,11 @@ class SipServer:
             previous_ip, previous_port, codec, payload_type = selected
             peer = (previous_ip, previous_port)
             direction = "sendrecv"
-            video = False
+            has_video = False
             if body:
                 payloads = {}
                 preferences = list(dict.fromkeys([codec, session.media_parameters[1 - side][2], *self.sip_codec_preferences()]))
-                ip, port, video, codec, payload_type = self.parse_sdp_offer(
+                ip, port, has_video, codec, payload_type = self.parse_sdp_offer(
                     body, remote_ip, nat_mode=inbound["nat_mode"] if side == 0 else None,
                     codec_preferences=preferences, codec_payloads=payloads,
                 )
@@ -4672,7 +4819,18 @@ class SipServer:
             else:
                 port = previous_port
 
-            if not session.legs and (not body or direction != "sendrecv" or (*peer, codec, payload_type) != selected):
+            leg, other = (session.video_leg, outbound.video_leg) if side == 0 else (outbound.video_leg, session.video_leg)
+            previous_video = leg.remote if leg else None
+            offered_video = None
+            if body and leg and other and other.remote:
+                formats = (previous_video or other.remote).formats
+                offered_video = video.read_media(self, body, remote_ip, [item.codec for item in formats],
+                                                 inbound["nat_mode"] if side == 0 else outbound.video_nat_mode)
+            video_changed = offered_video is not None and (
+                previous_video is None or (offered_video.ip, offered_video.port, offered_video.rtcp)
+                != (previous_video.ip, previous_video.port, previous_video.rtcp)
+            )
+            if not session.legs and (not body or direction != "sendrecv" or (*peer, codec, payload_type) != selected or video_changed):
                 if side == 0:
                     if not self.reanchor_transparent_call(outbound, session.stopped):
                         send(answer("488 Not Acceptable Here"))
@@ -4709,13 +4867,24 @@ class SipServer:
                 outbound.remote_contact = self.get_first(headers, "Contact") or outbound.remote_contact
             session.sdp_versions[side] += 1
             answer_direction = {"sendonly": "recvonly", "recvonly": "sendonly", "inactive": "inactive"}.get(direction, "sendrecv")
+            answer_video = video.local_offer(leg) if not body else None
+            if leg and body:
+                remote_video = other.remote if other else None
+                if offered_video:
+                    answer_video = self.call_video_answer(
+                        offered_video, leg, [remote_video], outbound.video_require_both,
+                        remote_video if not session.legs else None,
+                    )
+                else:
+                    leg.set_remote(None)
             sdp = self.build_invite_sdp(
-                media_ip, media_port if port else 0, disable_video=video, direction=answer_direction,
+                media_ip, media_port if port else 0, disable_video=has_video, direction=answer_direction,
+                offer_body=body, video_media=answer_video,
                 codec_names=[codec], payload_type_overrides={codec: payload_type},
                 sdp_version=session.sdp_versions[side],
             )
             if not body:
-                session.pending_sdp_answers[side] = (sequence, time.monotonic() + 32)
+                session.pending_sdp_answers[side] = (sequence, time.monotonic() + 32, answer_video)
             response = answer("200 OK", sdp)
             session.reinvite_responses[side] = (sequence, response)
             send(response)
@@ -4738,6 +4907,11 @@ class SipServer:
                 return
             del session.pending_sdp_answers[side]
             if body and session.legs:
+                offer = pending[2]
+                if offer:
+                    leg = session.video_leg if side == 0 else session.outbound.video_leg
+                    remote = video.read_media(self, body, addr[0], [item.codec for item in offer.formats])
+                    leg.set_remote(video.accept_answer(offer, remote))
                 previous_ip, previous_port, codec, _ = session.media_parameters[side]
                 ip, port, _, selected, payload_type = self.parse_sdp_offer(body, addr[0], codec_preferences=[codec])
                 if port is not None and selected == codec:
@@ -5185,6 +5359,11 @@ class SipServer:
                     )
                 if isinstance(session, RTPSession):
                     session.inherit_dtmf_event(old_session)
+                if isinstance(session, EchoRTPSession):
+                    session.signaling_ip = call["remote_sip_ip"]
+                    if isinstance(old_session, PasscodeRTPSession):
+                        session.video_leg = old_session.video_leg
+                        old_session.video_leg = None
                 old_session.socket = None
                 old_session.on_finish = None
                 old_session.stop_event.set()
@@ -5253,16 +5432,28 @@ class SipServer:
     def password_failure(self, call_id):
         self.finish_call(call_id)
 
-    def direct_refresh(self, headers, body, source, transport, local_ip, local_port, tag, remote, target, signaling_ip=None):
+    def direct_refresh(self, headers, body, source, transport, local_ip, local_port, tag, remote, target, signaling_ip=None,
+                       video_leg=None, video_peer=None, require_both=False):
         ip, port, payloads = remote
         valid = source == (signaling_ip or ip)
-        video = False
+        has_video = False
+        answer_video = None
         if body:
-            media, audio_port, video, codec, payload = self.parse_sdp_offer(body, source, codec_preferences=list(payloads))
+            media, audio_port, has_video, codec, payload = self.parse_sdp_offer(body, source, codec_preferences=list(payloads))
             valid = (valid and self.sdp_audio_connection_ip(body) == media == ip and audio_port == port
                      and not self.sdp_offer_is_hold(body) and payloads.get(codec) == payload)
+            if valid and video_leg and video_peer and video_peer.remote:
+                previous = video_leg.remote
+                far = video_peer.remote
+                incoming = video.read_media(self, body, source, [item.codec for item in far.formats])
+                if incoming and previous and (incoming.ip, incoming.port, incoming.rtcp) == (
+                    previous.ip, previous.port, previous.rtcp
+                ):
+                    answer_video = self.call_video_answer(incoming, video_leg, [far], require_both, far)
+                elif incoming:
+                    valid = False
         answer = self.build_invite_sdp(
-            target[0], target[1], disable_video=video, codec_names=list(payloads), payload_type_overrides=payloads,
+            target[0], target[1], disable_video=has_video, offer_body=body, video_media=answer_video, codec_names=list(payloads), payload_type_overrides=payloads,
         ) if valid else ""
         return self.build_response(
             headers, "200 OK" if valid else "488 Not Acceptable Here", body=answer,
@@ -5300,6 +5491,7 @@ class SipServer:
             return self.direct_refresh(
                 headers, body, source_ip, transport, call["local_sip_ip"], call["local_sip_port"],
                 call["local_tag"], session.direct_offer, session.direct_target, call["remote_sip_ip"],
+                session.video_leg, session.direct_peer.video_leg, session.video_require_both,
             )
 
         cucm_narrowband = bool(call.get("cucm_narrowband")) and self.platform_specific_optimizations_enabled() and self.platform_specific_optimizations_enabled()
@@ -5380,11 +5572,40 @@ class SipServer:
                 session.sdp_versions[0] += 1
                 version = session.sdp_versions[0]
 
+        answer_video = None
+        leg = getattr(session, "video_leg", None)
+        echo = isinstance(session, EchoRTPSession)
+        guarded_echo = isinstance(session, PasscodeRTPSession) and self.parse_trigger(call.get("trigger"))[0] == "#echotest"
+        if echo or guarded_echo:
+            if body:
+                if echo:
+                    session.signaling_ip = source_ip
+                    session.set_audio_offer(body)
+                answer_video = self.echo_video_answer(
+                    session, body, source_ip, call["dialplan_origin"], nat_mode, call["local_sip_ip"], transport,
+                )
+            else:
+                negotiated_codec, negotiated_payload_type = call["codec"], call["codec_payload_type"]
+                answer_video = video.local_offer(leg)
+        elif body and leg:
+            original = session.incoming_video
+            offered = video.read_media(self, body, source_ip, [item.codec for item in original.formats], nat_mode)
+            if not offered:
+                leg.set_remote(None)
+            elif getattr(session, "video_asset", None):
+                answer_video = session.asset_video_answer(offered, session.video_require_both)
+            else:
+                peers = [peer.video_leg.remote for peer in session.participants.copy() if peer.video_leg]
+                answer_video = self.call_video_answer(offered, leg, peers, session.video_require_both)
+
         sdp = self.build_invite_sdp(
             local_ip,
             local_port,
             sdp_version=version,
             disable_video=disable_video,
+            offer_body=body,
+            video_media=answer_video,
+            telephone_event_payload=getattr(session, "telephone_event_payload", 101),
             direction=answer_direction,
             codec_names=[negotiated_codec],
             payload_type_overrides={negotiated_codec: negotiated_payload_type},
@@ -5418,6 +5639,11 @@ class SipServer:
                 ]
             username = registered[0] if len(registered) == 1 else None
         if username:
+            trunk = freepbx.virtual_trunk()
+            if trunk and username == trunk["username"]:
+                if source_ip == trunk["ipaddr"] and self.ip_allowed("INVITE", source_ip, headers=headers, allow_ip=False):
+                    return freepbx.TRUNK
+                return None
             with self.connect_db() as database, database.cursor() as cursor:
                 cursor.execute("SELECT id FROM `sip-trunks` WHERE auth='USERPASS' AND username=%s LIMIT 2", (username,))
                 rows = cursor.fetchall()
@@ -5456,7 +5682,11 @@ class SipServer:
             return response
         speaker = client_trunk_id is None and self.is_speaker_request(headers, "From")
         if (speaker or not trusted) and not self.ip_allowed(method, source_ip, headers=headers, allow_ip=not speaker):
-            if self.note_unauthorized_attempt(source_ip, method, conn=conn):
+            trunk = freepbx.virtual_trunk()
+            local_challenge = (trunk and source_ip == trunk["ipaddr"]
+                               and self.request_user_from_uri(self.get_first(headers, "From")) == trunk["username"]
+                               and not self.get_first(headers, "Authorization"))
+            if not local_challenge and self.note_unauthorized_attempt(source_ip, method, conn=conn):
                 return None
             nonce = uuid.uuid4().hex
             return self.build_response(headers, "401 Unauthorized", extra_headers=[f'WWW-Authenticate: Digest realm="OpenPagingServer", nonce="{nonce}", algorithm=MD5, qop="auth"'])
@@ -5472,6 +5702,16 @@ class SipServer:
         if not origin:
             return self.build_response(headers, "403 Ambiguous or unknown SIP origin")
         speaker_caller = {}
+        if origin == freepbx.TRUNK:
+            nat_mode = "no"
+            request = freepbx.SOURCE_URI.fullmatch(user)
+            if not request:
+                return self.build_response(headers, "404 Not Found")
+            source, user = request.groups()
+            origin = freepbx.ORIGIN_PREFIX + source
+            if freepbx.access_for(origin) == ():
+                return self.build_response(headers, "403 FreePBX extension has no access")
+            speaker_caller = freepbx.inbound_caller(source)
         db_status, trigger, passcode, trigger_groups, speaker_name = self.get_endpoint_trigger(user, origin, speaker_caller)
         if provisioning.PHONE_KEY_ADDRESS.fullmatch(user) and db_status == "not_found":
             return self.build_response(headers, "404 Not Found", transport=transport)
@@ -5603,10 +5843,15 @@ class SipServer:
                     self.connect_db, call.get("cdr_id"), status="answered", answered=True,
                 )
                 self.prime_inbound_media_path(call)
+                echo_video = self.echo_video_answer(
+                    session, body, source_ip, origin, nat_mode, local_sip_ip, transport,
+                ) if trigger_name == "#echotest" else None
                 sdp = self.build_invite_sdp(
                     local_media_ip,
                     local_media_port,
                     disable_video=has_video,
+                    offer_body=body,
+                    video_media=echo_video,
                     codec_names=[negotiated_codec],
                     payload_type_overrides={negotiated_codec: negotiated_payload_type},
                 )
@@ -5658,6 +5903,28 @@ class SipServer:
             traceback.print_exc()
             return self.build_503(headers, local_ip=local_sip_ip, local_port=local_sip_port, transport=transport)
         
+        asset_video = getattr(session, "video_asset", None)
+        incoming_video = None
+        video_answer = None
+        if isinstance(session, EchoRTPSession):
+            session.signaling_ip = source_ip
+            session.set_audio_offer(body)
+            video_answer = self.echo_video_answer(
+                session, body, source_ip, origin, nat_mode, local_sip_ip, transport,
+            )
+        elif trigger_name == "intercom" or asset_video:
+            incoming_video = self.inbound_video(body, source_ip, origin, nat_mode)
+            session.video_leg = None
+            session.incoming_video = incoming_video
+            session.video_require_both = bool(incoming_video and self.read_setting("sip_video_require_both") == "1")
+            if incoming_video:
+                try:
+                    session.video_leg = self.inbound_video_leg(incoming_video, local_sip_ip, transport, nat_mode)
+                except SipCongestionError:
+                    session.incoming_video = None
+                if asset_video and session.video_leg:
+                    video_answer = session.asset_video_answer(incoming_video, session.video_require_both)
+
         prime_call = None
         cdr_id = transparent.start_call_detail_record(
             self.connect_db, call_id, "inbound",
@@ -5733,6 +6000,9 @@ class SipServer:
             call["local_ip"],
             call["local_port"],
             disable_video=call["has_video"],
+            offer_body=body,
+            video_media=video_answer,
+            telephone_event_payload=getattr(session, "telephone_event_payload", 101),
             codec_names=[call.get("codec")],
             payload_type_overrides={call.get("codec"): call.get("codec_payload_type")},
         )
@@ -5750,9 +6020,19 @@ class SipServer:
                 if status == "200 OK":
                     path = f"direct {remote_media_ip}:{remote_media_port} to {peer.remote_media_ip}:{peer.remote_media_port}" if peer else "OPS relay"
                     sip_debug(f"intercom RTP call={call_id} path={path}")
-                call["answer_sdp"] = sdp if peer is None else self.build_invite_sdp(
-                    peer.remote_media_ip, peer.remote_media_port, disable_video=has_video, codec_names=[peer.negotiated_codec],
-                    payload_type_overrides={peer.negotiated_codec: peer.negotiated_payload_type},
+                with session.lock:
+                    peers = [peer] if peer else list(session.participants or session.early)
+                media = [item.video_leg.remote for item in peers if item.video_leg]
+                direct_video = peer.video_leg.remote if peer and peer.video_leg else None
+                answer_video = self.call_video_answer(
+                    incoming_video, session.video_leg, media, session.video_require_both, direct_video,
+                )
+                ip, port = (peer.remote_media_ip, peer.remote_media_port) if peer else (call["local_ip"], call["local_port"])
+                audio_codec = peer.negotiated_codec if peer else call["codec"]
+                audio_payload = peer.negotiated_payload_type if peer else call["codec_payload_type"]
+                call["answer_sdp"] = self.build_invite_sdp(
+                    ip, port, disable_video=has_video, codec_names=[audio_codec],
+                    payload_type_overrides={audio_codec: audio_payload}, video_media=answer_video, offer_body=body,
                 )
                 self.intercom_progress(call, status)
 
@@ -5899,6 +6179,7 @@ class SipServer:
         def worker():
             outbound = None
             inbound_socket = None
+            inbound_video_leg = None
             recording = None
             installed = False
             local_tag = uuid.uuid4().hex[:10]
@@ -5910,6 +6191,7 @@ class SipServer:
             early_codec = None
             early_payload_type = None
             early_direct = False
+            early_video = None
 
             def stop_early_relay():
                 if early_thread is not None:
@@ -5929,7 +6211,7 @@ class SipServer:
                     return
                 inbound_payloads = {}
                 preferred = self.sip_codec_preferences()
-                media_ip, media_port, video, codec, payload_type = self.parse_sdp_offer(
+                media_ip, media_port, has_video, codec, payload_type = self.parse_sdp_offer(
                     body, source_ip, nat_mode=nat_mode, codec_preferences=preferred, codec_payloads=inbound_payloads,
                 )
                 if not media_port or not inbound_payloads:
@@ -5962,16 +6244,23 @@ class SipServer:
                             args=(self.connect_db, rule["custom_message"], rule["recipients"], profile["name"], caller_number, target, destination),
                             daemon=True,
                         ).start()
+                incoming_video = self.inbound_video(body, source_ip, profile["inbound_trunk"], nat_mode)
+                require_both = bool(incoming_video and self.read_setting("sip_video_require_both") == "1")
+                if incoming_video:
+                    try:
+                        inbound_video_leg = self.inbound_video_leg(incoming_video, signal_ip, transport, nat_mode)
+                    except SipCongestionError:
+                        incoming_video = None
                 direct_offer = None
                 if (
-                    profile["direct_media"] and common_candidates and not record and not video
+                    profile["direct_media"] and common_candidates and not record
                     and self.effective_nat_mode(nat_mode) != "yes"
                     and self.direct_caller(profile["inbound_trunk"], body, source_ip, media_ip)
                 ):
                     direct_offer = (media_ip, media_port, {candidate: inbound_payloads[candidate] for candidate in common_candidates})
 
                 def on_progress(call, response, media_ready):
-                    nonlocal early_thread, early_sdp, early_codec, early_payload_type, early_direct
+                    nonlocal early_thread, early_sdp, early_codec, early_payload_type, early_direct, early_video
                     status_code = safe_int(response.get("status_code"), 0)
                     if cancel.is_set() or status_code not in {180, 183}:
                         return
@@ -6003,8 +6292,12 @@ class SipServer:
                             transparent.MediaLeg(call.rtp_socket, call.remote_media_ip, call.remote_media_port,
                                                  call.negotiated_codec, call.negotiated_payload_type, call.remote_sip_ip),
                         ))
+                    remote_video = call.video_leg.remote if call.video_leg else None
+                    early_video = self.call_video_answer(
+                        incoming_video, inbound_video_leg, [remote_video], require_both, remote_video if early_direct else None,
+                    )
                     early_sdp = self.build_invite_sdp(
-                        early_ip, early_port, disable_video=video, codec_names=[early_codec],
+                        early_ip, early_port, disable_video=has_video, codec_names=[early_codec], video_media=early_video, offer_body=body,
                         payload_type_overrides={early_codec: early_payload_type},
                     )
                     respond(status, early_sdp)
@@ -6012,12 +6305,15 @@ class SipServer:
                         call.media_path_primed = True
                         early_thread = threading.Thread(target=transparent.relay_early_media, args=(*early_legs, early_stop), daemon=True)
                         early_thread.start()
+                        if early_video:
+                            video.start_relay(early_stop, lambda: [inbound_video_leg, call.video_leg])
 
                 def dial(media_offer):
                     return self.place_outbound_call(
                         rule["outbound_trunk"], destination, caller_identity=caller_identity,
                         direct_offer=media_offer, cancel_event=cancel, max_forwards=max_forwards - 1,
                         codec_preferences=outbound_preferences, on_progress=on_progress, transparent_call=True,
+                        incoming_video=incoming_video, video_require_both=require_both,
                     )
 
                 outbound = dial(direct_offer)
@@ -6092,8 +6388,13 @@ class SipServer:
                     (outbound.remote_media_ip, outbound.remote_media_port, outbound.negotiated_codec, outbound.negotiated_payload_type),
                 ]
                 session.remote_sequences = [safe_int(cseq[0], 0) if cseq else 0, 0]
-                sdp = early_sdp if early_sdp and early_direct == direct else self.build_invite_sdp(
-                    local_media_ip, local_media_port, disable_video=video, codec_names=[codec],
+                session.video_leg = inbound_video_leg
+                remote_video = outbound.video_leg.remote if outbound.video_leg else None
+                answer_video = self.call_video_answer(
+                    incoming_video, inbound_video_leg, [remote_video], require_both, remote_video if direct else None,
+                )
+                sdp = early_sdp if early_sdp and early_direct == direct and early_video == answer_video else self.build_invite_sdp(
+                    local_media_ip, local_media_port, disable_video=has_video, codec_names=[codec], video_media=answer_video, offer_body=body,
                     payload_type_overrides={codec: payload_type},
                 )
                 answer = self.build_response(headers, "200 OK", body=sdp, local_ip=signal_ip, local_port=signal_port,
@@ -6161,6 +6462,8 @@ class SipServer:
                         self.connect_db, cdr_id, status="failed", ended=True,
                         detail="Transparent call setup did not complete",
                     )
+                    if inbound_video_leg:
+                        inbound_video_leg.close()
                     if inbound_socket is not None:
                         inbound_socket.close()
                     if outbound is not None:
@@ -6345,8 +6648,11 @@ class SipServer:
                     send_invite_response(self.direct_refresh(
                         headers, body, addr[0], transport, outbound_call.local_sip_ip, outbound_call.local_sip_port,
                         outbound_call.local_tag, remote, outbound_call.direct_offer,
+                        video_leg=outbound_call.video_leg, video_peer=intercom.video_leg if intercom else None,
+                        require_both=outbound_call.video_require_both,
                     ))
                     return None
+                video_source_matches = addr[0] == outbound_call.remote_sip_ip
                 outbound_call.remote_sip_ip = str(addr[0] or outbound_call.remote_sip_ip or "")
                 outbound_call.remote_sip_port = safe_int(addr[1], outbound_call.remote_sip_port or 5060)
                 outbound_call.transport = transport or outbound_call.transport
@@ -6370,11 +6676,24 @@ class SipServer:
                             f"outbound rtp target call={getattr(outbound_call, 'call_id', '')} "
                             f"remote={remote_media_ip}:{remote_media_port} local={sip_sockname(outbound_call.rtp_socket)}"
                         )
+                answer_video = None
+                leg = outbound_call.video_leg
+                if body and leg and intercom and video_source_matches:
+                    remote_video = intercom.video_leg.remote if intercom.video_leg else None
+                    offered = video.read_media(self, body, addr[0], [item.codec for item in outbound_call.incoming_video.formats],
+                                               outbound_call.video_nat_mode)
+                    if offered:
+                        answer_video = self.call_video_answer(offered, leg, [remote_video], outbound_call.video_require_both)
+                    else:
+                        leg.set_remote(None)
                 sdp = self.build_invite_sdp(
                     outbound_call.advertised_media_ip,
                     outbound_call.advertised_media_port,
                     direction=direction,
                     sdp_version=version,
+                    disable_video="m=video " in body,
+                    offer_body=body,
+                    video_media=answer_video,
                     codec_names=[outbound_call.negotiated_codec],
                     payload_type_overrides={outbound_call.negotiated_codec: outbound_call.negotiated_payload_type},
                 )
@@ -6501,6 +6820,8 @@ class SipServer:
                     )
                 finally:
                     try:
+                        if getattr(outbound_call, "video_leg", None):
+                            outbound_call.video_leg.close()
                         outbound_call.rtp_socket.close()
                     except Exception:
                         pass

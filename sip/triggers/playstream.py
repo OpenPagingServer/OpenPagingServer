@@ -1,5 +1,5 @@
 from endpoints import StandbySourceChain, endpoint_pcm_to_ulaw, multicast_rtp_clean_source_list
-from rtp import RTPSession
+from sip.rtp import RTPSession
 
 
 trigger_name = "playstream"

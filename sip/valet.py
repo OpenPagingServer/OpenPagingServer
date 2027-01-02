@@ -11,7 +11,7 @@ from sip.codec import decode_sip_rtp_payload_to_pcm_s16le_48k_stereo
 from sip.triggers.paging import BEEP_FRAME, SILENCE_FRAME
 
 try:
-    from rtp import RTPSession
+    from sip.rtp import RTPSession
 except ImportError:
     from sip.rtp import RTPSession
 

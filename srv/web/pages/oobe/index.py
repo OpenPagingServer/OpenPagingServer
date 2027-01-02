@@ -16,7 +16,7 @@ h1{color:var(--ops-accent);font-weight:500;margin:0 0 12px}.lead{line-height:1.5
 
 
 def oobe_trigger_enabled():
-    trigger = BASE_DIR / ".oobe"
+    trigger = OOBE_TRIGGER_PATH
     return trigger.is_file() and trigger.stat().st_size == 0
 
 
@@ -196,7 +196,7 @@ def handle_request():
                     conn.close()
                 session.pop("oobe_user", None)
                 try:
-                    (BASE_DIR / ".oobe").unlink(missing_ok=True)
+                    OOBE_TRIGGER_PATH.unlink(missing_ok=True)
                 except OSError:
                     pass
                 stage = "complete"

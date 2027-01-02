@@ -281,7 +281,6 @@ def catalog(host, category, sort):
         f'<a href="{h(listing_url(type=key, sort=sort))}"{" aria-current=page" if category == key else ""}>{h(label)}</a>'
         for key, label in CATEGORIES.items()
     )
-    tabs += f'<a href="{h(listing_url(view="updates"))}">Updates</a>'
     if category:
         options = "".join(
             f'<option value="{h(key)}"{" selected" if sort == key else ""}>{h(label)}</option>'
@@ -306,7 +305,10 @@ def catalog(host, category, sort):
             if packages:
                 sections += f'<section class="market-ranking"><h2>{h(heading)}</h2><div class="market-grid">{packages}</div></section>'
     return f"""
-    <h1>Marketplace</h1>
+    <header class="market-title market-catalog-header">
+        <h1>Marketplace</h1>
+        <a class="button market-updates" href="{h(listing_url(view="updates"))}">Updates</a>
+    </header>
     {hero}
     <div class="market-controls">
         <nav class="market-tabs" aria-label="Package type">{tabs}</nav>

@@ -73,7 +73,7 @@ from group_features import (
     regular_group_targets,
 )
 from srv import developer_log_message, developer_mode_enabled, developer_short_message
-from srv import cap, cap_endpoint, cap_inbound, save_to_file, web_widget
+from srv import cap, cap_endpoint, cap_inbound, freepbx, save_to_file, web_widget
 from srv.bell_feature import read_bells_enabled
 from sip import night_ringer, night_ringer_schedule, wakeup, provisioning
 from broadcasts import filter_message_markdown, public_message_values
@@ -196,7 +196,7 @@ DEVELOPER_MODULE_DIR = Path("/var/lib/openpagingserver/devepm")
 MODULE_CACHE_DIR = Path(os.getenv("ENDPOINT_MODULE_CACHE_PATH", str(MODULE_STORE_DIR / ".cache")))
 TRUSTED_CA_DIR = Path(os.getenv("OPS_TRUSTED_CA_DIR", "/etc/openpagingserver/trustedca"))
 MODULE_LOG_DIR = Path(os.getenv("OPS_ENDPOINT_MODULE_LOG_DIR", "/var/log/openpagingserver/endpointmodules"))
-ENDPOINT_IPC_SOCKET_PATH = Path("/run/openpagingserver/endpointmodules.sock")
+ENDPOINT_IPC_SOCKET_PATH = Path(os.getenv("OPS_ENDPOINT_IPC_SOCKET_PATH", "/run/openpagingserver/endpointmodules.sock"))
 LOG_FILE = MODULE_LOG_DIR / "endpoint_dispatch.log"
 VALID_MESSAGE_PRIORITIES = {"Low", "Normal", "High", "Emergency"}
 LIST_ENDPOINTS_STATUS_TIMEOUT = max(0.25, float(os.getenv("OPS_LIST_ENDPOINTS_STATUS_TIMEOUT", "1.5")))
@@ -973,7 +973,7 @@ def discover_endpoint_modules(extract_if_trusted=False):
     if not developer_mode_enabled() or not DEVELOPER_MODULE_DIR.is_dir():
         return modules
 
-    reserved = {"siptrunks", "sipspeakers", "sipatas", "sipconsoles", "dialplan", MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE, cap.MODULE, save_to_file.MODULE, web_widget.MODULE, night_ringer.MODULE}
+    reserved = {"siptrunks", "sipspeakers", "sipatas", "sipconsoles", "dialplan", freepbx.MODULE, MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE, cap.MODULE, save_to_file.MODULE, web_widget.MODULE, night_ringer.MODULE}
     reserved.update(name.casefold() for name, info in modules.items() if info.get("trusted"))
     for folder in sorted(DEVELOPER_MODULE_DIR.iterdir()):
         name = folder.name
@@ -4576,6 +4576,8 @@ def ensure_siptrunks_schema():
             dialplan_columns = sip_table_columns(cur, SIP_DIALPLAN_TABLE)
             cur.execute("CREATE TABLE IF NOT EXISTS sip_partitions (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL UNIQUE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
             cur.execute("INSERT IGNORE INTO sip_partitions (id,name) VALUES (1,'Default')")
+            if freepbx.enabled():
+                cur.execute("INSERT IGNORE INTO sip_partitions (name) VALUES (%s)", (freepbx.PARTITION,))
             if "passocde" in dialplan_columns and "passcode" not in dialplan_columns:
                 cur.execute(f"ALTER TABLE `{SIP_DIALPLAN_TABLE}` CHANGE COLUMN passocde passcode VARCHAR(64) DEFAULT NULL")
                 dialplan_columns.add("passcode")
@@ -5094,8 +5096,21 @@ def sip_play_stream_trigger(source_kind, source_value):
     return trigger
 
 
+def sip_play_asset_path(name):
+    from sip.video import FILE_FORMATS
+
+    if not name or name.startswith(".") or any(char in name for char in "\0/\\:"):
+        return None
+    root = Path(os.getenv("ASSET_PATH", "/var/lib/openpagingserver/assets")).resolve()
+    path = root / name
+    if path.suffix.lower() in {".wav", ".mp3", ".ogg"} | FILE_FORMATS.keys() and not path.is_symlink() and path.is_file():
+        return path
+    return None
+
+
 def sip_dialplan_trigger(trigger_type, message_id, wakeup_trunk_id="", disa_frequency="",
-                         play_stream_kind="", play_stream_source="", *, disa_outbound=False, paging_mode="live"):
+                         play_stream_kind="", play_stream_source="", *, disa_outbound=False, paging_mode="live",
+                         asset_name="", user=None):
     if trigger_type == "page" and paging_mode == "valet":
         return "page:valet"
     if trigger_type in {"intercom","manualbell"}:
@@ -5106,6 +5121,12 @@ def sip_dialplan_trigger(trigger_type, message_id, wakeup_trunk_id="", disa_freq
         return "wakeup:" + (wakeup_trunk_id or wakeup.ORIGIN_TRUNK)
     if trigger_type == "playstream":
         return sip_play_stream_trigger(play_stream_kind, play_stream_source)
+    if trigger_type == "playasset":
+        from srv.web.app import user_can_access_asset
+
+        if not sip_play_asset_path(asset_name) or not user_can_access_asset(user, asset_name):
+            raise ValueError("Choose an available audio asset.")
+        return "playasset:" + asset_name
     if trigger_type == "disa":
         trigger = "disa"
         if disa_frequency in {"2600", "2400"}:
@@ -5126,8 +5147,9 @@ def sip_split_dialplan_trigger(value):
     value = str(value or "page").strip()
     if value.startswith("message:"):
         return "message", value.split(":", 1)[1]
-    if value.startswith("playstream:"):
-        return "playstream", value.split(":", 1)[1]
+    if value.startswith(("playstream:", "playasset:")):
+        trigger_type, _, arg = value.partition(":")
+        return trigger_type, arg
     if value == "wakeup" or value.startswith("wakeup:"):
         return "wakeup", value.partition(":")[2] or wakeup.ORIGIN_TRUNK
     if value == "disa" or value.startswith("disa:"):
@@ -5162,7 +5184,9 @@ def sip_form_frame(body):
     )
 
 
-def sip_dialplan_fields(values):
+def sip_dialplan_fields(values, user):
+    from srv.web.app import visible_asset_paths_for_user
+
     selected_groups = set(str(values["group"] or "").split(".")) if values.get("group") else set()
     group_options = "".join(
         f"""<label class="check md-checkbox-container"><input type="checkbox" class="group-check" value="{h(row.get("id"))}" data-label="{h("All Recipients" if str(row.get("id")) == "0" else row.get("name") or row.get("id"))}"{" checked" if str(row.get("id")) in selected_groups else ""}><span class="md-checkmark"></span><span class="md-checkbox-text">{h("All Recipients" if str(row.get("id")) == "0" else str(row.get("id")) + (" - " + str(row.get("name")) if row.get("name") else ""))}</span></label>"""
@@ -5174,9 +5198,14 @@ def sip_dialplan_fields(values):
         f'<option value="{h(row.get("id"))}"{" selected" if str(row.get("id")) == values["message_id"] else ""}>{h(row.get("id"))} - {h(row.get("name") or "")}</option>'
         for row in sip_fetch_messages()
     )
+    asset_options = "".join(
+        f'<option value="{h(path.name)}"{" selected" if path.name == values.get("asset_name") else ""}>{h(path.name)}</option>'
+        for path in visible_asset_paths_for_user(user)
+        if sip_play_asset_path(path.name)
+    )
     wakeup_available = wakeup.enabled(get_db_connection)
     trigger_choices = [("page", "Paging"), ("intercom", "Group Intercom"), ("manualbell", "Manual Bell"), ("message", "Send Message"), ("panic", "Panic Button"),
-                       ("playstream", "Play Stream"), ("#testtone", "Milliwatt Test Tone"),
+                       ("playasset", "Play Asset"), ("playstream", "Play Stream"), ("#testtone", "Milliwatt Test Tone"),
                        ("#echotest", "Echo Test"), ("disa", "DISA")]
     if wakeup_available or values["trigger_type"] == "wakeup":
         trigger_choices.append(("wakeup", "Wake Up Calls" if wakeup_available else "Wake Up Calls (disabled)"))
@@ -5204,7 +5233,7 @@ def sip_dialplan_fields(values):
   <label for="pagingMode">Paging Mode</label>
   <select class="control" name="paging_mode" id="pagingMode">
     <option value="live">Live</option>
-    <option value="valet"{" selected" if values.get("paging_mode") == "valet" else ""}>Valet</option>
+    <option value="valet"{" selected" if values.get("paging_mode") == "valet" else ""}>Valet (Ad-Hoc)</option>
   </select>
 </div>
 {routing_fields(values)}
@@ -5226,6 +5255,10 @@ def sip_dialplan_fields(values):
 </div>
 <div class="row trigger-extra" id="messageRow"><label>Message</label><select class="control" name="message_id"><option value="">Choose a message</option>{message_options}</select></div>
 <div class="row trigger-extra" id="wakeupTrunkRow"><label for="wakeupTrunk">Callback route</label><select class="control" name="wakeup_trunk_id" id="wakeupTrunk">{trunk_options}</select></div>
+<div class="row trigger-extra" id="playAssetRow">
+  <label for="playAsset">Asset</label>
+  <select class="control" name="asset_name" id="playAsset"><option value="">Choose an asset</option>{asset_options}</select>
+</div>
 <div class="row trigger-extra" id="playStreamRow">
   <label for="playStreamKind">Stream source</label>
   <select class="control" name="play_stream_kind" id="playStreamKind">
@@ -5245,6 +5278,7 @@ const triggerType = document.getElementById('triggerType');
 const groupRow = document.getElementById('groupRow');
 const messageRow = document.getElementById('messageRow');
 const wakeupTrunk = document.getElementById('wakeupTrunk');
+const playAsset = document.getElementById('playAsset');
 const playStreamRow = document.getElementById('playStreamRow');
 const playStreamKind = document.getElementById('playStreamKind');
 const playStreamNetwork = document.getElementById('playStreamNetwork');
@@ -5272,6 +5306,10 @@ function syncTrigger() {{
   messageRow.style.display = value === 'message' ? 'grid' : 'none';
   document.getElementById('wakeupTrunkRow').style.display = isWakeup ? 'grid' : 'none';
   wakeupTrunk.required = isWakeup;
+  const isPlayAsset = value === 'playasset';
+  document.getElementById('playAssetRow').style.display = isPlayAsset ? 'grid' : 'none';
+  playAsset.required = isPlayAsset;
+  playAsset.disabled = !isPlayAsset;
   playStreamRow.style.display = value === 'playstream' ? 'grid' : 'none';
   syncPlayStreamSource();
   passcodeToggleRow.style.display = isPanicButton ? 'none' : 'flex';
@@ -6195,7 +6233,7 @@ def extension_form(values, request, button, user):
                       priority=request.form.get("priority", "0"),
                       recipient=",".join(request.form.getlist("recipient")),
                       isolate=request.form.get("isolate"))
-    return (f'<form method="post" class="grid form-surface" id="dialplanForm">{sip_dialplan_fields(values)}'
+    return (f'<form method="post" class="grid form-surface" id="dialplanForm">{sip_dialplan_fields(values, user)}'
             f'<button class="button" type="submit">{button}</button></form>')
 
 
@@ -6429,6 +6467,8 @@ def manage_sip_device(kind, key, action, request, page, user, template_id=None):
         if not rows or (not partition and (rows[0]["speaker_delay"] is None or rows[0]["device_kind"] != kind)):
             return page(title, "Endpoint not found.", "endpoints", user, status=404)
         row = rows[0]
+        if partition and freepbx.enabled() and row.get("name", "").casefold() == freepbx.PARTITION.casefold():
+            return page(title, "This partition is managed by the FreePBX integration.", "endpoints", user, status=409)
         if row.get("prov_parent"):
             if action == "delete":
                 return page(title, "To remove this port, edit the ATA and clear its extension.", "endpoints", user, status=400)
@@ -6465,7 +6505,14 @@ def manage_sip_device(kind, key, action, request, page, user, template_id=None):
     notice = ""
     if request.method == "POST":
         try:
-            if form.get("reprovision") and key and action == "edit" and template and template.get("check_sync"):
+            if form.get("device_action") and key and action == "edit" and template:
+                action_id = form["device_action"]
+                device_action = template.get("device_actions", {}).get(action_id)
+                if device_action is None:
+                    raise ValueError("Unsupported device action.")
+                provisioning.request_sync(key, device_action=action_id)
+                notice = device_action.get("notice", "")
+            elif form.get("reprovision") and key and action == "edit" and template and template.get("check_sync"):
                 provisioning.request_sync(key)
                 notice = "Reprovision request sent to the ATA." if per_port else "Reprovision request sent to the phone."
             elif action == "delete":
@@ -6483,6 +6530,8 @@ def manage_sip_device(kind, key, action, request, page, user, template_id=None):
             elif not name or len(name) > 100:
                 raise ValueError("Enter a name of up to 100 characters.")
             elif partition:
+                if freepbx.enabled() and name.casefold() == freepbx.PARTITION.casefold():
+                    raise ValueError("FreePBX is reserved for the FreePBX integration.")
                 if key:
                     sip_execute("UPDATE sip_partitions SET name=%s WHERE id=%s", (name,key))
                 else:
@@ -6595,6 +6644,12 @@ box.onchange=()=>fields.hidden=fields.disabled=!box.checked;box.onchange()</scri
         if key and template and template.get("check_sync"):
             device = "ATA" if per_port else "phone"
             body += f'<button type="submit" name="reprovision" value="1" formnovalidate>Reprovision {device}</button>'
+        if key and template:
+            for action_id, device_action in template.get("device_actions", {}).items():
+                body += (
+                    f'<button type="submit" name="device_action" value="{h(action_id)}" formnovalidate>'
+                    f'{h(device_action["label"])}</button>'
+                )
     response = page(title, sip_form_frame(body + "</form>"), "endpoints", user)
     if not partition and hasattr(response, "headers"):
         response.headers["Cache-Control"] = "no-store"
@@ -6764,7 +6819,7 @@ class BuiltinSipTrunksWeb:
             "auth": {"name": "", "username": "", "password": "", "ipaddr": "0.0.0.0"},
             "outbound": sip_outbound_trunk_form_values(),
             "dialplan": {"name": "", "extension": "", "group": "", "trigger_type": "page", "message_id": "", "wakeup_trunk_id": "",
-                         "paging_mode": "live",
+                         "paging_mode": "live", "asset_name": "",
                          "play_stream_kind": "network", "play_stream_source": "",
                          "require_passcode": "", "passcode": "", "disa_supervision": "", "disa_frequency": "2600"},
             "number": sip_number_form_values(),
@@ -6948,6 +7003,7 @@ class BuiltinSipTrunksWeb:
                         values["play_stream_kind"], values["play_stream_source"],
                         disa_outbound=values["disa_outbound"],
                         paging_mode=values["paging_mode"],
+                        asset_name=values["asset_name"], user=user,
                     )
                 except ValueError as exc:
                     trigger = ""
@@ -6962,7 +7018,7 @@ class BuiltinSipTrunksWeb:
                     error = "Name and extension are required."
                 elif not re.fullmatch(r"[0-9*#]+", values["extension"]):
                     error = "Extension can only contain 0-9, *, and #."
-                elif values["trigger_type"] not in {"page", "message", "panic", "playstream", "#testtone", "#echotest", "wakeup", "disa", "intercom", "manualbell"}:
+                elif values["trigger_type"] not in {"page", "message", "panic", "playasset", "playstream", "#testtone", "#echotest", "wakeup", "disa", "intercom", "manualbell"}:
                     error = "Choose a valid trigger."
                 elif values["trigger_type"] == "disa" and values["disa_supervision"] and disa_frequency not in {"2600", "2400"}:
                     error = "Choose a valid DISA supervision frequency."
@@ -7268,6 +7324,7 @@ class BuiltinSipTrunksWeb:
                 extension = request.form.get("extension", "").strip()
                 trigger_type = request.form.get("trigger_type", "page").strip()
                 paging_mode = request.form.get("paging_mode", "live").strip()
+                asset_name = request.form.get("asset_name", "").strip()
                 message_id = request.form.get("message_id", "").strip()
                 group = sip_clean_groups(request.form.get("group", "") or request.form.getlist("group_item"))
                 passcode = request.form.get("passcode", "").strip().upper() if request.form.get("require_passcode") else ""
@@ -7290,6 +7347,7 @@ class BuiltinSipTrunksWeb:
                         play_stream_kind, play_stream_source,
                         disa_outbound=disa_outbound,
                         paging_mode=paging_mode,
+                        asset_name=asset_name, user=user,
                     )
                 except ValueError as exc:
                     trigger = ""
@@ -7305,7 +7363,7 @@ class BuiltinSipTrunksWeb:
                     error = "Enter a name and extension."
                 elif not re.fullmatch(r"[0-9*#]+", extension):
                     error = "Extension can only contain 0-9, *, and #."
-                elif trigger_type not in {"page", "message", "panic", "playstream", "#testtone", "#echotest", "wakeup", "disa", "intercom", "manualbell"}:
+                elif trigger_type not in {"page", "message", "panic", "playasset", "playstream", "#testtone", "#echotest", "wakeup", "disa", "intercom", "manualbell"}:
                     error = "Choose a valid trigger."
                 elif trigger_type == "disa" and disa_supervision and disa_frequency not in {"2600", "2400"}:
                     error = "Choose a valid DISA supervision frequency."
@@ -7328,7 +7386,7 @@ class BuiltinSipTrunksWeb:
                     return sip_endpoint_saved(request, page, user)
                 row.update({"name": name, "extension": extension, "group": group, "trigger": trigger,
                             "trigger_type": trigger_type, "message_id": message_id, "passcode": passcode,
-                            "paging_mode": paging_mode,
+                            "paging_mode": paging_mode, "asset_name": asset_name,
                             "play_stream_kind": play_stream_kind, "play_stream_source": play_stream_source,
                             "disa_supervision": disa_supervision, "disa_frequency": disa_frequency,
                             "disa_outbound": disa_outbound})
@@ -7388,6 +7446,7 @@ class BuiltinSipTrunksWeb:
                 "trigger_type": trigger_type,
                 "paging_mode": row.get("paging_mode", "valet" if row.get("trigger") == "page:valet" else "live"),
                 "message_id": message_id if trigger_type == "message" else "",
+                "asset_name": row.get("asset_name", message_id if trigger_type == "playasset" else ""),
                 "wakeup_trunk_id": message_id if trigger_type == "wakeup" else "",
                 "play_stream_kind": play_stream_kind,
                 "play_stream_source": play_stream_source,
@@ -7450,7 +7509,7 @@ def sip_output_headers(row):
 
 
 def sip_output_caller_values(row, metadata):
-    if row.get("speaker_delay") is not None:
+    if row.get("speaker_delay") is not None or row.get("trunk_id") == freepbx.TRUNK:
         metadata = metadata or {}
         sender = str(metadata.get("sender") or "").strip()
         name = " ".join(str(metadata.get("name") or "").splitlines()).strip()
@@ -8086,6 +8145,8 @@ class SipOutputSession:
         self.call = call
         if not getattr(call, "answered", False):
             return
+        if self.module_name == freepbx.MODULE and self.stop_event.wait(1.5):
+            return
         if self.module_name in DEVICE_MODULES:
             from sip.intercom import await_media
             delay = 0 if self.row.get("device_kind") == "phone" else self.row["speaker_delay"]
@@ -8313,7 +8374,7 @@ DEVICE_MODULES = set(DEVICE_MODULE.values())
 SIP_MODULES = {"dialplan":"Dialplan", "sipspeakers":"SIP Speakers and Intercoms", "sipconsoles":"SIP Consoles",
                "sipatas":"SIP ATAs"}
 BUILTIN_ENDPOINT_MODULES = {
-    *SIP_MODULES, "siptrunks", MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE,
+    *SIP_MODULES, "siptrunks", freepbx.MODULE, MULTICAST_RTP_MODULE, HTTP_REQUEST_MODULE, SERVICE_MONITOR_MODULE,
     SOUND_CARD_MODULE, cap.MODULE, save_to_file.MODULE, web_widget.MODULE, night_ringer.MODULE,
 }
 
@@ -8799,7 +8860,8 @@ def sip_directory_status(module):
             names = ", ".join(partition_names.get(key, key) for key in row["partition_ids"].split(","))
             add(row, "route", "Outbound Route", f"{row['patterns']} → {row['trunk']} · {names} · Priority {row['priority']}")
         for row in partition_rows:
-            add(row, "partition", "Partition", "")
+            read_only = freepbx.enabled() and row["name"].casefold() == freepbx.PARTITION.casefold()
+            add(row, "partition", "Partition", "", read_only=read_only)
         for row in sip_query_all(
             f"SELECT d.*, (SELECT GROUP_CONCAT(p.name ORDER BY p.name SEPARATOR ', ') "
             f"FROM `{SIP_DIALPLAN_TABLE}` a JOIN sip_partitions p ON p.id=a.partition_id "
@@ -9022,6 +9084,47 @@ class BuiltinSipTrunksRuntime:
             self.streams.clear()
         for state in states:
             state.stop_all()
+
+
+class FreePBXRuntime(BuiltinSipTrunksRuntime):
+    module = freepbx.MODULE
+
+    def get_endpoint_status(self):
+        from sip.index import sip_server
+
+        trunk = freepbx.virtual_trunk()
+        online = bool(trunk and sip_server.registrations.get(trunk["username"], 0) > time.time())
+        return dict(
+            module=self.module, name="FreePBX", display_name="FreePBX",
+            system_builtin=True, enabled=True, loaded=True, can_load=True, trusted=True,
+            input_capable=False, output_capable=True,
+            description="Extensions and page groups synchronized from FreePBX.",
+            endpoints=[
+                dict(id=key, name=row["name"], address=row["address"], type=row["type"],
+                     direction="Output", output_capable=True, bell_capable=True, read_only=True,
+                     status="Online" if online else "Offline", status_state="online" if online else "offline")
+                for key, row in sorted(freepbx.inventory.items())
+            ],
+        )
+
+    def resolve_output_rows(self, sub_targets):
+        from sip.intercom import speaker_headers
+
+        targets = {str(target).strip().lower() for target in sub_targets}
+        rows = []
+        for key, endpoint in freepbx.inventory.items():
+            if "all" not in targets and key not in targets:
+                continue
+            row = {
+                "id": key, "number": key.replace("*", "s").replace("#", "h"),
+                "trunk_id": freepbx.TRUNK, "mode": SIP_OUTPUT_MODE_PAGE,
+                "headers_json": speaker_headers("combined", False),
+            }
+            rows.append(row)
+            if endpoint["message"]:
+                rows.append({**row, "mode": SIP_OUTPUT_MODE_SIMPLE, "simple_template": "${shortmessage}\n${longmessage}",
+                             "simple_multiline": True})
+        return rows
 
 
 class SpeakerRuntime(BuiltinSipTrunksRuntime):
@@ -15853,6 +15956,8 @@ def ensure_builtin_modules_loaded():
         siptrunks_runtime = BuiltinSipTrunksRuntime()
     with loaded_modules_lock:
         loaded_modules["siptrunks"] = siptrunks_runtime
+        if freepbx.enabled() and freepbx.MODULE not in loaded_modules:
+            loaded_modules[freepbx.MODULE] = FreePBXRuntime()
         loaded_modules.setdefault("dialplan", DialplanRuntime())
         loaded_modules.setdefault(night_ringer.MODULE, NightRingerEndpoint())
         for module in DEVICE_MODULES:
@@ -16415,7 +16520,7 @@ def module_info_type(module_name):
         return "Input+Output"
     if module_name in {MULTICAST_RTP_MODULE, cap.MODULE}:
         return "Input+Output"
-    if module_name in {HTTP_REQUEST_MODULE, save_to_file.MODULE, web_widget.MODULE}:
+    if module_name in {HTTP_REQUEST_MODULE, save_to_file.MODULE, web_widget.MODULE, freepbx.MODULE}:
         return "Output"
     if module_name == SERVICE_MONITOR_MODULE:
         return "Input"
@@ -16468,6 +16573,8 @@ def output_module_names():
     names = []
     device_outputs = None
     for module_name, mod in modules_snapshot:
+        if module_name == freepbx.MODULE and not freepbx.inventory:
+            continue
         if module_name in DEVICE_MODULES:
             if device_outputs is None:
                 device_outputs = {DEVICE_MODULE[row["device_kind"]] for row in speakers() if broadcast_device(row)}

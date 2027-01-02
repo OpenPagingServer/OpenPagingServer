@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pymysql
 from dotenv import load_dotenv
-from audio_utils import generate_wav
+from sip.audio_utils import generate_wav
 from broadcasts import (
     insert_broadcast_record,
     expand_broadcast_record_variables,

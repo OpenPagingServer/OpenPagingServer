@@ -25,6 +25,12 @@ DASHBOARD_WARNING = (
 ADMIN_ROLE_VALUES = {"admin", "tempadmin"}
 
 
+def configuration_directory(source_directory):
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return source_directory
+
+
 def is_admin_user(user):
     return str((user or {}).get("role") or "").strip().lower() in ADMIN_ROLE_VALUES
 

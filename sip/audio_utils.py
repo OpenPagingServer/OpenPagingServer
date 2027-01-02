@@ -4,9 +4,12 @@ import math
 import os
 import struct
 import time
-import socket
+import random
+import re
 import select
 import wave
+
+from sip.rtp import RTPSession
 
 ULAW_TO_LINEAR = []
 for i in range(256):
@@ -18,10 +21,6 @@ for i in range(256):
     sample <<= exponent
     sample -= 0x84
     ULAW_TO_LINEAR.append(-sample if sign else sample)
-
-def detect_dtmf_hash_inband(payload):
-    return False
-
 def linear2ulaw(sample):
     bias = 0x84
     clip = 32635
@@ -115,197 +114,122 @@ def chain_generators(*generators):
         if gen:
             yield from gen
 
-class EchoRTPSession:
-    def __init__(self, remote_ip, remote_port, generator=None, on_finish=None):
-        self.remote_ip = remote_ip
-        self.remote_port = remote_port
-        self.on_finish = on_finish
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("0.0.0.0", 0))
-        self.local_port = self.sock.getsockname()[1]
-        self.stopped = False
-        self.seq = 0
-        self.ts = 0
-        self.ssrc = 0x12345678
-        self.dtmf_event_flag = False
-        self.last_dtmf_time = 0.0
-        self.answer_beeps = ()
+class EchoRTPSession(RTPSession):
+    accepts_rtp_socket = True
+    telephone_event_payload = 101
+    signaling_ip = None
 
-    def start(self):
-        import threading
-        threading.Thread(target=self._run, daemon=True).start()
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.answer_beeps = ()
+        self.video_leg = None
+        self.sequence = random.randrange(65536)
+        self.timestamp = random.getrandbits(32)
+        self.ssrc = random.getrandbits(32)
+        self.video_ssrc = struct.pack("!I", random.getrandbits(32))
+        self.echo_source = None
+        self.echo_offset = 0
+
+    def set_audio_offer(self, body):
+        media = re.search(r"(?im)^m=audio [^\r\n]+[\s\S]*?(?=^m=|\Z)", body)
+        self.telephone_event_payload = None
+        if media:
+            payloads = media[0].splitlines()[0].split()[3:]
+            for match in re.finditer(r"(?im)^a=rtpmap:([0-9]{1,3})[ \t]+telephone-event/8000\b", media[0]):
+                pt = int(match[1])
+                if 96 <= pt <= 127 and match[1] in payloads and pt != self.codec_info["payload_type"]:
+                    self.telephone_event_payload = pt
+                    break
 
     def stop(self):
-        self.stopped = True
-        try:
-            self.sock.close()
-        except:
-            pass
+        super().stop()
+        if self.video_leg:
+            self.video_leg.close()
 
-    def _send_rtp(self, payload, pt=0):
-        header = bytearray(12)
-        header[0] = 0x80
-        header[1] = pt & 0x7F
-        struct.pack_into(">H", header, 2, self.seq)
-        struct.pack_into(">I", header, 4, self.ts)
-        struct.pack_into(">I", header, 8, self.ssrc)
-        self.seq = (self.seq + 1) & 0xFFFF
-        try:
-            self.sock.sendto(header + payload, (self.remote_ip, self.remote_port))
-        except:
-            pass
+    def send_audio(self, payload, marker=0):
+        packet = self.build_packet(self.sequence, self.timestamp, self.ssrc, payload)
+        if marker:
+            packet = packet[:1] + bytes([packet[1] | marker]) + packet[2:]
+        self.socket.sendto(packet, (self.target_ip, self.target_port))
+        self.sequence = (self.sequence + 1) & 0xFFFF
+        self.timestamp = (self.timestamp + self.codec_info["samples_per_frame"]) & 0xFFFFFFFF
 
-    def _learn_source(self, addr, data=b""):
-        if not getattr(self, "rtp_latching_enabled", False):
+    def receive_audio(self, echo):
+        packet, sender = self.socket.recvfrom(65535)
+        if len(packet) < 12 or packet[0] >> 6 != 2 or sender[0] not in (self.target_ip, self.signaling_ip):
             return
-        if not addr or len(addr) < 2:
+        if packet[0] & 32:
+            padding = packet[-1]
+            if not padding or len(packet) - padding < 12:
+                return
+            packet = packet[:-padding]
+        pt, payload = self._parse_rtp(packet)
+        if not payload:
             return
-        source_ip = str(addr[0] or "").strip()
-        try:
-            source_port = int(addr[1] or 0)
-        except Exception:
-            source_port = 0
-        packet_type = data[1] if len(data) > 1 else 0
-        if (
-            not source_ip
-            or source_port <= 0
-            or 192 <= packet_type <= 223
-            or ((data[:1] or b"\x00")[0] >> 6) != 2
-            or (self.remote_port > 0 and self.remote_port % 2 == 0 and source_port == self.remote_port + 1 and source_port % 2 == 1)
-        ):
-            return
-        self.remote_ip = source_ip
-        self.remote_port = source_port
+        if pt == self.codec_info["payload_type"]:
+            self._learn_packet_source(sender, packet)
+            if echo and not self.rtp_paused:
+                source = (packet[8:12], self.codec_name)
+                timestamp = self._last_rtp_timestamp
+                if self.echo_source != source:
+                    self.echo_source = source
+                    self.echo_offset = self.timestamp - timestamp
+                self.timestamp = (timestamp + self.echo_offset) & 0xFFFFFFFF
+                self.send_audio(payload, packet[1] & 128)
+        elif pt == self.telephone_event_payload and len(payload) >= 4:
+            self._handle_dtmf(pt, payload)
 
-    def _check_dtmf(self, data=None):
-        is_dtmf = False
-        if self.dtmf_event_flag:
-            self.dtmf_event_flag = False
-            is_dtmf = True
+    def receive_video(self, leg):
+        packet, sender = leg.socket.recvfrom(65535)
+        remote = leg.remote
+        if (remote and not self.rtp_paused and sender[0] == remote.ip and len(packet) > 12
+                and packet[0] >> 6 == 2 and packet[1] & 127 == remote.formats[0].payload):
+            leg.socket.sendto(packet[:8] + self.video_ssrc + packet[12:], sender)
 
-        if not is_dtmf and data:
-            try:
-                if len(data) >= 12:
-                    pt = data[1] & 0x7F
-                    if 96 <= pt <= 127:
-                        cc = data[0] & 0x0F
-                        ext = (data[0] & 0x10) >> 4
-                        offset = 12 + cc * 4
-                        if ext and len(data) >= offset + 4:
-                            ext_len = struct.unpack_into(">H", data, offset + 2)[0]
-                            offset += 4 + ext_len * 4
-                        if len(data) >= offset + 1:
-                            event = data[offset]
-                            if event == 11:
-                                is_dtmf = True
-                    elif pt == 0:
-                        cc = data[0] & 0x0F
-                        ext = (data[0] & 0x10) >> 4
-                        offset = 12 + cc * 4
-                        if ext and len(data) >= offset + 4:
-                            ext_len = struct.unpack_into(">H", data, offset + 2)[0]
-                            offset += 4 + ext_len * 4
-                        payload = data[offset:]
-                        if detect_dtmf_hash_inband(payload):
-                            is_dtmf = True
-            except:
-                pass
-
-        if is_dtmf:
-            now = time.time()
-            if now - self.last_dtmf_time > 0.5:
-                self.last_dtmf_time = now
-                print_developer_log("[EchoRTPSession] DTMF '#' detected, ending session.")
+    def receive_until(self, deadline, echo):
+        while not self.stop_event.is_set() and "#" not in self.get_digits():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return True
-            self.last_dtmf_time = now
+            leg = self.video_leg
+            sockets = [self.socket]
+            if leg and leg.remote:
+                sockets.append(leg.socket)
+            ready, _, _ = select.select(sockets, [], [], remaining)
+            if self.socket in ready:
+                self.receive_audio(echo)
+            if leg and leg.socket in ready:
+                self.receive_video(leg)
         return False
 
-    def _play_intro(self):
-        gen = chain_generators(self.answer_beeps, generate_wav("./audio/echotest.wav"))
-        next_time = time.time()
-        for chunk in gen:
-            if self.stopped:
-                return
-            if self._check_dtmf():
-                return
+    def play_prompt(self, frames):
+        deadline = time.monotonic()
+        for frame in frames:
+            if self.stop_event.is_set():
+                return False
+            if not self.rtp_paused:
+                payload = self.encode_payload(frame)
+                if payload:
+                    self.send_audio(payload)
+            deadline += .02
+            if not self.receive_until(deadline, False):
+                return False
+        return True
 
-            self._send_rtp(chunk, pt=0)
-            self.ts = (self.ts + len(chunk)) & 0xFFFFFFFF
-            next_time += 0.02
-
-            while not self.stopped:
-                now = time.time()
-                timeout = next_time - now
-                if timeout <= 0:
-                    break
-                try:
-                    r, _, _ = select.select([self.sock], [], [], timeout)
-                    if r:
-                        data, addr = self.sock.recvfrom(4096)
-                        self._learn_source(addr, data)
-                        if self._check_dtmf(data):
-                            return
-                except:
-                    break
-
-    def _echo_loop(self):
-        while not self.stopped:
-            if self._check_dtmf():
-                return
-            try:
-                r, _, _ = select.select([self.sock], [], [], 0.05)
-                if r:
-                    data, addr = self.sock.recvfrom(4096)
-                    self._learn_source(addr, data)
-                    if self._check_dtmf(data):
-                        return
-                    pt = data[1] & 0x7F
-                    if pt == 0:
-                        cc = data[0] & 0x0F
-                        ext = (data[0] & 0x10) >> 4
-                        offset = 12 + cc * 4
-                        if ext and len(data) >= offset + 4:
-                            ext_len = struct.unpack_into(">H", data, offset + 2)[0]
-                            offset += 4 + ext_len * 4
-                        payload = data[offset:]
-                        self._send_rtp(payload, pt=0)
-                        self.ts = (self.ts + len(payload)) & 0xFFFFFFFF
-            except Exception:
-                pass
-
-    def _play_outro(self):
-        gen = generate_wav("./audio/echotestdone.wav")
-        next_time = time.time()
-        for chunk in gen:
-            if self.stopped:
-                return
-
-            self._send_rtp(chunk, pt=0)
-            self.ts = (self.ts + len(chunk)) & 0xFFFFFFFF
-            next_time += 0.02
-
-            while not self.stopped:
-                now = time.time()
-                timeout = next_time - now
-                if timeout <= 0:
-                    break
-                try:
-                    r, _, _ = select.select([self.sock], [], [], timeout)
-                    if r:
-                        data, addr = self.sock.recvfrom(4096)
-                        if self._check_dtmf(data):
-                            return
-                except:
-                    break
-
-    def _run(self):
-        self._play_intro()
-
-        if not self.stopped:
-            self._echo_loop()
-
-        if not self.stopped:
-            self._play_outro()
-
-        if self.on_finish and not self.stopped:
-            self.on_finish()
+    def run(self):
+        try:
+            intro = chain_generators(self.payload_generator, generate_wav("audio/echotest.wav"))
+            if self.play_prompt(intro):
+                while self.receive_until(time.monotonic() + .1, True):
+                    pass
+            if not self.stop_event.is_set():
+                self.clear_digits()
+                self.play_prompt(generate_wav("audio/echotestdone.wav"))
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.stop()
+            if self.codec_encoder:
+                self.codec_encoder.close()
+            if self.on_finish:
+                self.on_finish()

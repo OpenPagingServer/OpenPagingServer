@@ -31,12 +31,16 @@ body, html { margin:0; padding:0; font-family:var(--ops-ui-font, "Tahoma",sans-s
 .field{ display:flex; flex-direction:column; gap:6px; margin-bottom:14px; }
 .field label{ color:#555; font-size:0.9em; font-weight:500; }
 .field select{ border:1px solid #CCC; border-radius:4px; padding:10px; font:inherit; background:#FFF; color:#202124; width:100%; }
-.paging-modes{ display:flex; margin-bottom:14px; }
-.paging-modes button{ flex:1; min-height:40px; border:1px solid var(--ops-accent); background:transparent; color:inherit; font:inherit; font-size:0.875rem; font-weight:500; letter-spacing:0.04em; cursor:pointer; }
-.paging-modes button:first-child{ border-radius:20px 0 0 20px; }
-.paging-modes button:last-child{ border-left:0; border-radius:0 20px 20px 0; }
-.paging-modes button[aria-pressed="true"]{ background:var(--ops-accent); color:#FFF; }
-.paging-modes button:focus-visible{ outline:2px solid currentColor; outline-offset:-4px; }
+.paging-modes{ display:flex; gap:8px; margin-bottom:14px; }
+.paging-modes button{
+    --ops-button-radius:6px;
+    display:inline-flex; align-items:center; justify-content:center; gap:8px;
+    min-width:88px; min-height:40px; padding:0 12px; border:0; border-radius:var(--ops-button-radius);
+    background:#E8EAED; color:inherit; font:inherit; font-size:0.875rem;
+    font-weight:500; letter-spacing:0.04em; cursor:pointer;
+}
+.paging-modes button[aria-pressed="true"]{ background:var(--ops-accent); color:var(--ops-on-accent, #FFF); }
+.paging-modes button:focus-visible{ outline:2px solid var(--ops-accent); outline-offset:2px; }
 .paging-modes button:disabled{ cursor:default; opacity:0.65; }
 .tips-card{ margin-top:18px; }
 .tips-card p{ color:#555; line-height:1.5; margin:0 0 12px; }
@@ -86,6 +90,7 @@ body,html{ background-color:#121212; color:#E0E0E0; }
 #content{ background-color:#121212; }
 .card{ border-color:#333; background-color:#1E1E1E; }
 .card h2{ color:#EDEDED; }
+.paging-modes button{ background:#424242; }
 .info-row{ border-bottom-color:#333; }
 .field label,.md-checkbox-container,.status,.helper{ color:#BBB; }
 .permission-title{ color:#EDEDED; }
@@ -616,8 +621,12 @@ def handle_request():
             <div class="card">
                 <h2>Microphone</h2>
                 <div class="paging-modes" role="group" aria-label="Paging Mode">
-                    <button type="button" value="live" aria-pressed="true">LIVE</button>
-                    <button type="button" value="valet" aria-pressed="false">VALET</button>
+                    <button type="button" value="live" aria-pressed="true">
+                        <i class="fa-solid fa-microphone" aria-hidden="true"></i> LIVE
+                    </button>
+                    <button type="button" value="valet" aria-pressed="false">
+                        <i class="fa-solid fa-circle" aria-hidden="true"></i> VALET
+                    </button>
                 </div>
                 <div class="field">
                     <label for="microphoneSelect">Input device</label>

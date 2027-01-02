@@ -319,7 +319,7 @@ def handle_request():
     try:
         ctx = product_context()
         data = ctx["settings"]
-        if (BASE_DIR / ".oobe").is_file():
+        if OOBE_TRIGGER_PATH.is_file():
             row = query_one("SELECT COUNT(*) AS count FROM users")
             if row and int(row["count"]) == 0:
                 return redirect("/oobe/")
